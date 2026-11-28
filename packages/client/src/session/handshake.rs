@@ -114,6 +114,7 @@ pub async fn connect_session_with_confirmation(
                 | removent_proto::feature_bits::SYSTEM_ACCOUNT_AUTH
                 | removent_proto::feature_bits::DYNAMIC_VIDEO
                 | removent_proto::feature_bits::AUTOMATION_HANDOVER
+                | removent_proto::feature_bits::AUTOMATION_DRIVER
                 | removent_proto::feature_bits::AUTOMATION
                 | if cfg.pairing_code.is_some() {
                     removent_proto::feature_bits::PAIRING_INVITATION

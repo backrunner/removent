@@ -15,6 +15,10 @@ pub type Outcome = Result<Value, Failure>;
 pub trait Provider {
     fn execute(&mut self, command: &Command, cancel: &CancellationToken) -> Outcome;
     fn invalidate_observations(&mut self) {}
+    fn has_idle_work(&self) -> bool {
+        false
+    }
+    fn service_idle(&mut self) {}
 }
 
 struct Job {
@@ -22,6 +26,13 @@ struct Job {
     revision: u64,
     cancel: CancellationToken,
     reply: oneshot::Sender<Outcome>,
+}
+
+enum Wake {
+    Job(Job),
+    Invalidate,
+    Service,
+    Shutdown,
 }
 
 #[derive(Clone)]
@@ -32,29 +43,56 @@ pub struct Executor {
 
 impl Executor {
     #[cfg(not(target_os = "macos"))]
-    pub fn native(_session: CancellationToken) -> Result<Self, Failure> {
+    pub async fn native(_session: CancellationToken) -> Result<Self, Failure> {
         Err(Failure::new(
             "unsupported",
             "Native Computer Use is not implemented on this platform",
         ))
     }
+    #[cfg(not(target_os = "macos"))]
+    pub async fn native_with_settings(
+        session: CancellationToken,
+        _settings: &removent_core::Settings,
+        _existing_profiles: bool,
+    ) -> Result<Self, Failure> {
+        Self::native(session).await
+    }
+    #[cfg(target_os = "macos")]
+    pub async fn native(session: CancellationToken) -> Result<Self, Failure> {
+        Self::native_with_settings(session, &removent_core::Settings::default(), false).await
+    }
     /// At most one native worker per host process, including a stalled previous session.
     /// A cancelled native OS call cannot be killed safely; never accumulate threads.
     #[cfg(target_os = "macos")]
-    pub fn native(session: CancellationToken) -> Result<Self, Failure> {
+    pub async fn native_with_settings(
+        session: CancellationToken,
+        settings: &removent_core::Settings,
+        existing_profiles: bool,
+    ) -> Result<Self, Failure> {
         static SLOT: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
             std::sync::OnceLock::new();
-        let permit = std::sync::Arc::new(
-            SLOT.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| Failure::new("busy", "Native worker is still stopping"))?,
-        );
+        let slot = SLOT
+            .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .clone();
+        // A previous session may have closed RVP before its driver and
+        // listener exit. Admit a fast reconnect after they finish cleanup.
+        let acquire = tokio::time::timeout(std::time::Duration::from_secs(3), slot.acquire_owned());
+        let permit = tokio::select! { biased;
+            _ = session.cancelled() => return Err(Failure::new("session_closed", "Automation session ended")),
+            result = acquire => result.ok().and_then(Result::ok)
+                .ok_or_else(|| Failure::new("busy", "Native worker is still stopping"))?,
+        };
+        let permit = std::sync::Arc::new(permit);
         let runtime = tokio::runtime::Handle::current();
         let control = control::Control::default();
         control.require_monitor();
         let monitor_control = control.clone();
         let monitor_session = session.clone();
+        let driver = native::driver::Driver::new(
+            settings.automation_cua_driver.clone().into(),
+            settings.automation_browser_enabled,
+            settings.automation_browser_enabled && existing_profiles,
+        );
         Self::spawn_control(session, control, move || {
             let monitor = native::monitor::start(
                 monitor_control.clone(),
@@ -63,7 +101,7 @@ impl Executor {
                 permit.clone(),
             );
             (
-                native::Native::new(runtime, monitor_control),
+                native::Native::new(runtime, monitor_control, driver),
                 (monitor, permit),
             )
         })
@@ -84,34 +122,79 @@ impl Executor {
         let (tx, mut rx) = mpsc::channel::<Job>(4);
         let runtime = tokio::runtime::Handle::current();
         let worker_control = control.clone();
-        std::thread::Builder::new().name("removent-automation".into()).spawn(move || {
-            let (mut provider, _guard) = factory();
-            let mut ledger = Ledger::default();
-            let mut observed_revision = 0;
-            loop {
-                let job = runtime.block_on(async {
-                    tokio::select! { biased; _ = session.cancelled() => None, job = rx.recv() => job }
-                });
-                let Some(job) = job else { break };
-                let revision = worker_control.revision();
-                if observed_revision != revision { provider.invalidate_observations(); observed_revision = revision; }
-                let result = ledger.run(&job.request, &job.cancel, || {
-                    if let Command::ResumeControl { revision } = job.request.command {
-                        return worker_control.resume(revision);
+        std::thread::Builder::new()
+            .name("removent-automation".into())
+            .spawn(move || {
+                // Keep the monitor and singleton lease alive until the provider
+                // has finished shutting down its driver, including on unwind.
+                let (provider, guard) = factory();
+                let _guard = guard;
+                let mut provider = provider;
+                let mut ledger = Ledger::default();
+                let mut observed_revision = 0;
+                loop {
+                    let service_idle = provider.has_idle_work();
+                    let next = runtime.block_on(async {
+                        tokio::select! { biased;
+                            _ = session.cancelled() => Wake::Shutdown,
+                            _ = worker_control.observations_changed() => Wake::Invalidate,
+                            job = rx.recv() => job.map_or(Wake::Shutdown, Wake::Job),
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(250)), if service_idle => Wake::Service,
+                        }
+                    });
+                    let job = match next {
+                        Wake::Shutdown => break,
+                        Wake::Service => {
+                            provider.service_idle();
+                            continue;
+                        }
+                        Wake::Invalidate => {
+                            let revision = worker_control.revision();
+                            if observed_revision != revision {
+                                provider.invalidate_observations();
+                                observed_revision = revision;
+                            }
+                            continue;
+                        }
+                        Wake::Job(job) => job,
+                    };
+                    let revision = worker_control.revision();
+                    if observed_revision != revision {
+                        provider.invalidate_observations();
+                        observed_revision = revision;
                     }
-                    if job.request.command.mutates() {
-                        if job.revision != worker_control.revision() { return Err(control::changed()); }
-                        let active = worker_control.begin(&job.request.operation_id, job.request.control_revision.unwrap_or(0), job.cancel.clone())?;
-                        let outcome = provider.execute(&job.request.command, &job.cancel);
-                        if active.interrupted() { Err(control::changed()) } else { outcome }
-                    } else {
-                        let outcome = provider.execute(&job.request.command, &job.cancel);
-                        if worker_control.revision() != revision { Err(control::changed()) } else { outcome }
-                    }
-                });
-                let _ = job.reply.send(result);
-            }
-        }).map_err(|_| Failure::new("unavailable", "Cannot start native worker"))?;
+                    let result = ledger.run(&job.request, &job.cancel, || {
+                        if let Command::ResumeControl { revision } = job.request.command {
+                            return worker_control.resume(revision);
+                        }
+                        if job.request.command.mutates() {
+                            if job.revision != worker_control.revision() {
+                                return Err(control::changed());
+                            }
+                            let active = worker_control.begin(
+                                &job.request.operation_id,
+                                job.request.control_revision.unwrap_or(0),
+                                job.cancel.clone(),
+                            )?;
+                            let outcome = provider.execute(&job.request.command, &job.cancel);
+                            if active.interrupted() {
+                                Err(control::changed())
+                            } else {
+                                outcome
+                            }
+                        } else {
+                            let outcome = provider.execute(&job.request.command, &job.cancel);
+                            if worker_control.revision() != revision {
+                                Err(control::changed())
+                            } else {
+                                outcome
+                            }
+                        }
+                    });
+                    let _ = job.reply.send(result);
+                }
+            })
+            .map_err(|_| Failure::new("unavailable", "Cannot start native worker"))?;
         Ok(Self { tx, control })
     }
 
@@ -158,8 +241,12 @@ impl Ledger {
         execute: impl FnOnce() -> Outcome,
     ) -> Outcome {
         request.validate()?;
+        let mut command = serde_json::to_value(&request.command).expect("validated command");
+        // The driver argument object may arrive in a different key order on a
+        // retry, including builds where serde_json preserves insertion order.
+        command.sort_all_objects();
         let digest: [u8; 32] =
-            Sha256::digest(serde_json::to_vec(&request.command).expect("validated command")).into();
+            Sha256::digest(serde_json::to_vec(&command).expect("JSON value serializes")).into();
         if let Some((previous, outcome)) = self.completed.get(&request.operation_id) {
             return if previous == &digest {
                 outcome.clone()

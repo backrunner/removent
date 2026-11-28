@@ -53,10 +53,16 @@ struct State {
 pub(crate) struct Control {
     state: Arc<Mutex<State>>,
     settled: Arc<Notify>,
+    revised: Arc<Notify>,
 }
 impl Control {
     pub fn revision(&self) -> u64 {
         self.state.lock().unwrap().revision
+    }
+    // Only the automation worker waits here. notify_one retains a permit if
+    // a handover arrives while the worker is processing an operation.
+    pub async fn observations_changed(&self) {
+        self.revised.notified().await;
     }
     pub fn status(&self) -> serde_json::Value {
         status(&self.state.lock().unwrap())
@@ -81,13 +87,13 @@ impl Control {
         };
         if at.elapsed() > HANDOVER_TIMEOUT {
             state.monitor = Monitor::Unavailable("startup_timeout");
-            pause(&mut state, "monitor");
+            self.pause(&mut state, "monitor");
             return;
         }
         state.monitor = Monitor::Ready(Instant::now());
         state.local_held = held;
         if held {
-            pause(&mut state, "local");
+            self.pause(&mut state, "local");
         }
     }
     pub fn monitor_heartbeat(&self) -> bool {
@@ -96,7 +102,7 @@ impl Control {
         if let Monitor::Ready(at) = state.monitor {
             if at.elapsed() > MONITOR_MAX_AGE {
                 state.monitor = Monitor::Unavailable("monitor_unresponsive");
-                pause(&mut state, "monitor");
+                self.pause(&mut state, "monitor");
             } else {
                 state.monitor = Monitor::Ready(Instant::now());
                 return true;
@@ -110,17 +116,17 @@ impl Control {
             return;
         }
         state.monitor = Monitor::Unavailable(reason);
-        pause(&mut state, "monitor");
+        self.pause(&mut state, "monitor");
     }
     pub fn expire_monitor(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         if matches!(state.monitor, Monitor::Ready(at) if at.elapsed() > MONITOR_MAX_AGE) {
             state.monitor = Monitor::Unavailable("monitor_unresponsive");
-            pause(&mut state, "monitor");
+            self.pause(&mut state, "monitor");
         }
         if matches!(state.monitor, Monitor::Starting(at) if at.elapsed() > HANDOVER_TIMEOUT) {
             state.monitor = Monitor::Unavailable("startup_timeout");
-            pause(&mut state, "monitor");
+            self.pause(&mut state, "monitor");
         }
         matches!(state.monitor, Monitor::Unavailable(_))
     }
@@ -129,7 +135,7 @@ impl Control {
     pub fn local_input(&self, held: bool) {
         let mut state = self.state.lock().unwrap();
         state.local_held = held;
-        pause(&mut state, "local");
+        self.pause(&mut state, "local");
     }
     pub fn local_state(&self) -> LocalHeld {
         self.state.lock().unwrap().local_state
@@ -138,7 +144,7 @@ impl Control {
         let mut state = self.state.lock().unwrap();
         state.local_held = input.held();
         state.local_state = input;
-        pause(&mut state, "local");
+        self.pause(&mut state, "local");
     }
     pub fn resume(&self, revision: u64) -> Outcome {
         let mut state = self.state.lock().unwrap();
@@ -164,6 +170,7 @@ impl Control {
         if state.paused {
             state.paused = false;
             state.revision += 1;
+            self.revised.notify_one();
         }
         Ok(status(&state))
     }
@@ -199,7 +206,7 @@ impl Control {
             let mut state = self.state.lock().unwrap();
             state.viewer_held = held;
             state.pending_manual += 1;
-            pause(&mut state, "viewer");
+            self.pause(&mut state, "viewer");
         }
         let guard = ManualInput(self.clone());
         tokio::time::timeout(HANDOVER_TIMEOUT, async {
@@ -220,6 +227,20 @@ impl Control {
         ))?;
         Ok(guard)
     }
+
+    fn pause(&self, state: &mut State, source: &'static str) {
+        let was_paused = state.paused;
+        state.paused = true;
+        state.revision += 1;
+        state.last_manual = Some(Instant::now());
+        state.last_source = Some(source);
+        if let Some((_, cancel)) = &state.active {
+            cancel.cancel();
+        }
+        if !was_paused {
+            self.revised.notify_one();
+        }
+    }
 }
 fn status(state: &State) -> serde_json::Value {
     json!({"mode":if state.paused{"manual"}else{"automation"},"revision":state.revision,
@@ -228,15 +249,6 @@ fn status(state: &State) -> serde_json::Value {
         "local_input_monitor":state.monitor.status(),
         "input_pending":state.pending_manual != 0,
         "can_resume":state.paused && !state.viewer_held && !state.local_held && state.monitor.permits_input() && state.pending_manual == 0 && state.active.is_none() && state.last_manual.is_none_or(|at|at.elapsed()>=MANUAL_IDLE)})
-}
-fn pause(state: &mut State, source: &'static str) {
-    state.paused = true;
-    state.revision += 1;
-    state.last_manual = Some(Instant::now());
-    state.last_source = Some(source);
-    if let Some((_, cancel)) = &state.active {
-        cancel.cancel();
-    }
 }
 fn monitor_unavailable() -> Failure {
     Failure::new(

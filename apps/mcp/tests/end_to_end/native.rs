@@ -7,10 +7,11 @@ use std::{
 };
 type Output = tokio::io::Lines<BufReader<tokio::process::ChildStdout>>;
 
-struct Receiver {
+pub(super) struct Receiver {
     child: Child,
     directory: tempfile::TempDir,
     target: String,
+    window_id: u64,
 }
 impl Drop for Receiver {
     fn drop(&mut self) {
@@ -27,7 +28,7 @@ impl Drop for Receiver {
     }
 }
 impl Receiver {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let executable = directory.path().join("receiver");
         let built = Process::new("xcrun")
@@ -53,6 +54,7 @@ impl Receiver {
             child,
             directory,
             target: String::new(),
+            window_id: 0,
         };
         tokio::time::timeout(Duration::from_secs(6), async {
             while !receiver.directory.path().join("ready.json").exists() {
@@ -70,9 +72,55 @@ impl Receiver {
         )
         .unwrap();
         receiver.target = format!("app:{}", ready["pid"].as_u64().unwrap());
+        receiver.window_id = ready["window_number"].as_u64().unwrap();
         receiver
     }
-    async fn expect_ui(&self, key: &str, expected: Value) {
+    pub(super) fn pid(&self) -> u64 {
+        u64::from(self.child.id())
+    }
+
+    pub(super) fn window_id(&self) -> u64 {
+        self.window_id
+    }
+
+    pub(super) async fn resize_window(&self) {
+        let file = self.directory.path().join("command.tmp");
+        std::fs::write(&file, br#"{"id":"resize","operation":"resize_window"}"#).unwrap();
+        std::fs::rename(file, self.directory.path().join("command.json")).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(contents) = std::fs::read(self.directory.path().join("reply.json")) {
+                    let reply: Value = serde_json::from_slice(&contents).unwrap();
+                    assert_eq!(reply["result"], "ok");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    pub(super) async fn expect_key_up(&self, key: u16) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let events =
+                    std::fs::read_to_string(self.directory.path().join("events.jsonl")).unwrap();
+                if events
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .any(|event| event["type"] == 11 && event["key"] == key)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    pub(super) async fn expect_ui(&self, key: &str, expected: Value) {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let ui = std::fs::read(self.directory.path().join("ui.json"))

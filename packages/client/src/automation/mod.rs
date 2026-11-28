@@ -55,6 +55,19 @@ impl Connection {
         use removent_proto::automation::{Command, Failure, Response};
         use std::sync::atomic::Ordering;
         let mut request = request.clone();
+        request.validate()?;
+        if request.command.requires_driver_bridge()
+            && self.features() & removent_proto::feature_bits::AUTOMATION_DRIVER == 0
+        {
+            return Ok(Response {
+                version: removent_proto::automation::VERSION,
+                operation_id: request.operation_id,
+                result: Err(Failure::new(
+                    "unsupported",
+                    "Update the Removent host to use the Cua Driver bridge",
+                )),
+            });
+        }
         let handover = self.features() & removent_proto::feature_bits::AUTOMATION_HANDOVER != 0;
         if handover && request.command.mutates() && request.control_revision.is_none() {
             request.control_revision = Some(self.control_revision.load(Ordering::SeqCst));
@@ -87,7 +100,9 @@ impl Connection {
             && let Ok(value) = &response.result
             && let Some(revision) = value["revision"].as_u64()
         {
-            self.control_revision.store(revision, Ordering::SeqCst);
+            // An old operation ID can return a cached resume response after a
+            // later handover. Never move this session's revision backwards.
+            self.control_revision.fetch_max(revision, Ordering::SeqCst);
         }
         Ok(response)
     }

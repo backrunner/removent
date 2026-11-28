@@ -31,6 +31,12 @@ pub struct Settings {
     pub paired_only: bool,
     /// Explicit Computer Use grant, comma-separated full client certificate fingerprints.
     pub automation_allowed_peers: String,
+    /// Bundled driver, absolute local executable path, or empty to disable it.
+    pub automation_cua_driver: String,
+    /// Enable typed Chromium page operations through Cua Driver.
+    pub automation_browser_enabled: bool,
+    /// Separate certificate grants for attaching an existing Chromium profile.
+    pub automation_existing_browser_peers: String,
     /// Optional legacy RFB/VNC listener for Apple Remote Desktop and other
     /// standard VNC clients. Disabled by default because RFB is LAN-only and
     /// its password authentication is intentionally legacy-compatible.
@@ -125,6 +131,9 @@ impl Default for Settings {
             window_server_capture: false,
             paired_only: false,
             automation_allowed_peers: String::new(),
+            automation_cua_driver: String::new(),
+            automation_browser_enabled: false,
+            automation_existing_browser_peers: String::new(),
             vnc_enabled: false,
             vnc_port: 5900,
             vnc_password: String::new(),

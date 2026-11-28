@@ -1,6 +1,8 @@
 //! Versioned, bounded automation RPC on an authenticated RVP session.
 //! These JSON messages do not change existing postcard enum layouts.
 use serde::{Deserialize, Serialize};
+mod driver;
+pub use driver::DriverTool;
 
 pub const VERSION: u16 = 1;
 pub const MAGIC: &[u8; 4] = b"AUT1";
@@ -22,6 +24,15 @@ pub struct Request {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Capabilities {},
+    DriverTools {},
+    DriverClose {
+        generation: String,
+    },
+    Driver {
+        generation: String,
+        tool: DriverTool,
+        arguments: serde_json::Map<String, serde_json::Value>,
+    },
     ControlStatus {},
     ResumeControl {
         revision: u64,
@@ -133,10 +144,21 @@ impl Failure {
 }
 
 impl Command {
+    pub fn requires_driver_bridge(&self) -> bool {
+        matches!(
+            self,
+            Self::DriverTools {} | Self::DriverClose { .. } | Self::Driver { .. }
+        )
+    }
+
     pub fn mutates(&self) -> bool {
+        if let Self::Driver { tool, .. } = self {
+            return tool.mutates();
+        }
         !matches!(
             self,
             Self::Capabilities {}
+                | Self::DriverTools {}
                 | Self::ControlStatus {}
                 | Self::State {}
                 | Self::Snapshot { .. }
@@ -150,7 +172,24 @@ impl Command {
         };
         let short = |s: &str| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control);
         let valid = match self {
-            Self::Capabilities {} | Self::State {} | Self::ControlStatus {} => true,
+            Self::Capabilities {}
+            | Self::DriverTools {}
+            | Self::State {}
+            | Self::ControlStatus {} => true,
+            Self::Driver {
+                generation,
+                tool,
+                arguments,
+            } => {
+                if !valid_generation(generation) {
+                    return Err(Failure::new(
+                        "invalid_argument",
+                        "Read driver_tools to obtain the driver generation",
+                    ));
+                }
+                return tool.validate_arguments(arguments);
+            }
+            Self::DriverClose { generation } => valid_generation(generation),
             Self::ResumeControl { revision } => *revision < (1u64 << 53),
             Self::OpenApp { bundle_id } => {
                 short(bundle_id)
@@ -222,6 +261,10 @@ impl Command {
             ))
         }
     }
+}
+
+fn valid_generation(generation: &str) -> bool {
+    generation.len() == 32 && generation.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 impl Request {

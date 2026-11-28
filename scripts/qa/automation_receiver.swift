@@ -42,13 +42,16 @@ DispatchQueue.main.async {
     count.frame = NSRect(x: 140, y: 204, width: 80, height: 24)
     count.setAccessibilityIdentifier("automation-count")
     let action = Action(count)
+    let secret = NSSecureTextField(frame: NSRect(x: 230, y: 204, width: 224, height: 24))
+    secret.stringValue = "qa-native-protected-value"
+    secret.setAccessibilityIdentifier("automation-secret")
     let button = NSButton(title: "Apply", target: action, action: #selector(Action.apply(_:)))
     button.frame = NSRect(x: 24, y: 200, width: 100, height: 32)
     button.setAccessibilityIdentifier("automation-button")
     let panel = Panel(frame: NSRect(x: 24, y: 24, width: 430, height: 150))
     panel.wantsLayer = true
     panel.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-    for view in [field, count, button, panel] { content.addSubview(view) }
+    for view in [field, count, button, secret, panel] { content.addSubview(view) }
     window.contentView = content
     window.makeKeyAndOrderFront(nil)
     window.makeFirstResponder(field)
@@ -103,6 +106,10 @@ DispatchQueue.main.async {
                 secureInputOwned = EnableSecureEventInput() == noErr
                 if !secureInputOwned { result = "secure_input_failed" }
             case "secure_off": disableOwnedSecureInput()
+            case "resize_window" where app.isActive:
+                var frame = window.frame
+                frame.size.width += 48
+                window.setFrame(frame, display: true)
             default: result = "inactive_or_invalid_command"
             }
             if let reply = try? JSONSerialization.data(withJSONObject: ["id": id, "result": result]) {

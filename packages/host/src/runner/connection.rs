@@ -196,7 +196,16 @@ pub(super) async fn run_connection(
                 .split(',')
                 .any(|fp| fp.len() == 64 && fp == established.peer_fp_hex)
         {
-            match removent_automation::Executor::native(established.cancel.clone()) {
+            match removent_automation::Executor::native_with_settings(
+                established.cancel.clone(),
+                &ctx.settings,
+                ctx.settings
+                    .automation_existing_browser_peers
+                    .split(',')
+                    .any(|fp| fp.len() == 64 && fp == established.peer_fp_hex),
+            )
+            .await
+            {
                 Ok(executor) => Some(executor),
                 Err(error) => {
                     tracing::warn!(code=%error.code, "automation unavailable");

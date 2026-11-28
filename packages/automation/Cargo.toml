@@ -18,6 +18,10 @@ sha2.workspace = true
 rand.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+tempfile = "3"
+url = "2"
+futures.workspace = true
+tokio-tungstenite = "0.30"
 libc.workspace = true
 core-foundation.workspace = true
 core-graphics.workspace = true

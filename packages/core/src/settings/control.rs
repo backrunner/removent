@@ -80,6 +80,14 @@ pub const SETTINGS: &[Setting] = &[
     setting!("window_server_capture", Kind::Bool, false, true),
     setting!("paired_only", Kind::Bool, false, true),
     setting!("automation_allowed_peers", Kind::Text(4096), false, true),
+    setting!("automation_cua_driver", Kind::Text(4096), false, true),
+    setting!("automation_browser_enabled", Kind::Bool, false, true),
+    setting!(
+        "automation_existing_browser_peers",
+        Kind::Text(4096),
+        false,
+        true
+    ),
     setting!("vnc_enabled", Kind::Bool, false, true),
     setting!("vnc_port", Kind::Integer(1, 65535), false, true),
     setting!("vnc_password", Kind::Text(1024), true, true),
@@ -168,8 +176,10 @@ impl Setting {
                 if input.len() > max || input.chars().any(char::is_control) {
                     return Err(invalid());
                 }
-                if self.key == "automation_allowed_peers"
-                    && !input.is_empty()
+                if matches!(
+                    self.key,
+                    "automation_allowed_peers" | "automation_existing_browser_peers"
+                ) && !input.is_empty()
                     && !input.split(',').all(|fp| {
                         fp.len() == 64
                             && fp
@@ -183,6 +193,15 @@ impl Setting {
                 }
                 if self.key == "device_name" && input.trim().is_empty() {
                     return Err(self.invalid("a non-empty device name"));
+                }
+                if self.key == "automation_cua_driver"
+                    && !input.is_empty()
+                    && input != "bundled"
+                    && !std::path::Path::new(input).is_absolute()
+                {
+                    return Err(self.invalid(
+                        "bundled, an absolute path to the Cua Driver executable, or empty text",
+                    ));
                 }
                 if self.key == "update_endpoint" && !input.is_empty() {
                     let valid = url::Url::parse(input).is_ok_and(|url| {

@@ -159,13 +159,15 @@ async fn fixture_with_native(allowed: bool, native: bool) -> Fixture {
         )
         .await
         .unwrap();
-        let executor = allowed.then(|| {
-            if native {
-                Executor::native(established.cancel.clone()).unwrap()
+        let executor = if allowed {
+            Some(if native {
+                Executor::native(established.cancel.clone()).await.unwrap()
             } else {
                 Executor::spawn(established.cancel.clone(), move || (fake, ())).unwrap()
-            }
-        });
+            })
+        } else {
+            None
+        };
         let _ = executor_tx.send(executor.clone());
         removent_host::spawn_control_pump(
             source,

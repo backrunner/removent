@@ -46,6 +46,29 @@ fn duplicate_mutations_are_not_replayed_and_conflicts_fail() {
     assert_eq!(provider.0, 1);
 }
 
+#[test]
+fn driver_mutation_retry_ignores_json_object_key_order() {
+    let mut ledger = Ledger::default();
+    let cancel = CancellationToken::new();
+    for arguments in [
+        r#"{"pid":1,"window_id":2,"element_token":"s1:0"}"#,
+        r#"{"element_token":"s1:0","window_id":2,"pid":1}"#,
+    ] {
+        let request = request(
+            "click-once",
+            Command::Driver {
+                generation: "ab".repeat(16),
+                tool: removent_proto::automation::DriverTool::Click,
+                arguments: serde_json::from_str(arguments).unwrap(),
+            },
+        );
+        let outcome = ledger
+            .run(&request, &cancel, || Ok(serde_json::json!(arguments)))
+            .unwrap();
+        assert_eq!(outcome, r#"{"pid":1,"window_id":2,"element_token":"s1:0"}"#);
+    }
+}
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},

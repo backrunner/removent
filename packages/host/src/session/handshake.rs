@@ -127,6 +127,7 @@ where
                     | if cfg!(target_os = "macos") {
                         removent_proto::feature_bits::AUTOMATION_HANDOVER
                             | removent_proto::feature_bits::AUTOMATION
+                            | removent_proto::feature_bits::AUTOMATION_DRIVER
                     } else {
                         0
                     },

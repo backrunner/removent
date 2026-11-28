@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 mod accessibility;
+pub(super) mod driver;
 mod input;
 pub(super) mod monitor;
 mod screen;
@@ -12,27 +13,48 @@ pub struct Native {
     runtime: tokio::runtime::Handle,
     screen: screen::Screen,
     ax: accessibility::Accessibility,
+    driver: driver::Driver,
     control: crate::control::Control,
 }
 impl Native {
-    pub fn new(runtime: tokio::runtime::Handle, control: crate::control::Control) -> Self {
+    pub fn new(
+        runtime: tokio::runtime::Handle,
+        control: crate::control::Control,
+        driver: driver::Driver,
+    ) -> Self {
         Self {
             runtime,
             screen: Default::default(),
             ax: Default::default(),
+            driver,
             control,
         }
     }
     fn run(&mut self, command: &Command, cancel: &CancellationToken) -> Outcome {
         check_cancel(cancel)?;
         if matches!(command, Command::Capabilities {}) {
+            self.driver.refresh();
             let trusted = removent_input::accessibility_trusted();
             return Ok(
                 json!({"version":1,"screen":screen::permitted(),"input":trusted && self.control.monitor_ready(),"native_ui":trusted,
                 "can_mutate":trusted && self.control.can_mutate(),"local_input_monitor":self.control.monitor_status(),
-                "browser":{"ready":false,"reason":"extension_not_connected"},
+                "cua_driver":self.driver.status(),"browser":self.driver.browser_status(),
                 "control_handover":true,"coordinate_space":"screenshot_pixels","operation_ack":"native_api_returned"}),
             );
+        }
+        if matches!(command, Command::DriverTools {}) {
+            return self.driver.tools(cancel);
+        }
+        if let Command::DriverClose { generation } = command {
+            return self.driver.close(generation);
+        }
+        if let Command::Driver {
+            generation,
+            tool,
+            arguments,
+        } = command
+        {
+            return self.driver.execute(generation, *tool, arguments, cancel);
         }
         if matches!(command, Command::State {}) {
             return Ok(
@@ -55,6 +77,9 @@ impl Native {
                 "permission_denied",
                 "Enable Accessibility for the Removent host",
             ));
+        }
+        if command.mutates() {
+            self.driver.invalidate_action_references();
         }
         match command {
             Command::OpenApp { bundle_id } => {
@@ -111,9 +136,18 @@ impl Native {
     }
 }
 impl Provider for Native {
+    fn has_idle_work(&self) -> bool {
+        self.driver.is_started()
+    }
+
+    fn service_idle(&mut self) {
+        self.driver.refresh();
+    }
+
     fn invalidate_observations(&mut self) {
         self.screen = Default::default();
         self.ax = Default::default();
+        self.driver.reset();
     }
     fn execute(&mut self, command: &Command, cancel: &CancellationToken) -> Outcome {
         objc2::rc::autoreleasepool(|_| self.run(command, cancel))

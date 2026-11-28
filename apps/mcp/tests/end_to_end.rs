@@ -75,16 +75,42 @@ async fn call(
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_initiates_connection_returns_remote_ack_and_shuts_down() {
-    exercise(false).await;
+    exercise(false, None, None).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an unlocked macOS GUI, Accessibility, Input Monitoring and Screen Recording permissions"]
 async fn mcp_native_appkit_end_to_end() {
-    exercise(true).await;
+    exercise(true, None, None).await;
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires macOS GUI permissions, Chromium and REMOVENT_TEST_CUA_DRIVER"]
+async fn mcp_cua_driver_end_to_end() {
+    exercise(
+        true,
+        Some(std::env::var("REMOVENT_TEST_CUA_DRIVER").unwrap()),
+        None,
+    )
+    .await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires an independently launched test Chrome profile and explicit fixture PID/window"]
+async fn mcp_cua_existing_profile_end_to_end() {
+    let number = |key| std::env::var(key).unwrap().parse::<u64>().unwrap();
+    exercise(
+        true,
+        Some(std::env::var("REMOVENT_TEST_CUA_DRIVER").unwrap()),
+        Some((
+            number("REMOVENT_TEST_BROWSER_PID"),
+            number("REMOVENT_TEST_BROWSER_WINDOW"),
+        )),
+    )
+    .await;
+}
+#[path = "end_to_end/driver.rs"]
+mod driver;
 #[path = "end_to_end/native.rs"]
 mod native;
-async fn exercise(native: bool) {
+async fn exercise(native: bool, driver_path: Option<String>, existing_profile: Option<(u64, u64)>) {
     let dir = tempfile::tempdir().unwrap();
     let paths = DataPaths {
         root: dir.path().into(),
@@ -120,6 +146,11 @@ async fn exercise(native: bool) {
     let count = Arc::new(AtomicUsize::new(0));
     let fake = Fake(count.clone());
     let (executor_tx, executor_rx) = tokio::sync::oneshot::channel();
+    let settings = removent_core::Settings {
+        automation_browser_enabled: driver_path.is_some(),
+        automation_cua_driver: driver_path.clone().unwrap_or_default(),
+        ..Default::default()
+    };
     let host_task = tokio::spawn(async move {
         let mut peers = PeersStore::in_memory();
         peers
@@ -171,7 +202,9 @@ async fn exercise(native: bool) {
         .await
         .unwrap();
         let executor = if native {
-            Executor::native(s.cancel.clone()).unwrap()
+            Executor::native_with_settings(s.cancel.clone(), &settings, existing_profile.is_some())
+                .await
+                .unwrap()
         } else {
             Executor::spawn(s.cancel.clone(), move || (fake, ())).unwrap()
         };
@@ -241,7 +274,11 @@ async fn exercise(native: bool) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(ready);
-    if native {
+    if let Some((pid, window)) = existing_profile {
+        driver::exercise_existing(&mut input, &mut output, id, pid, window).await;
+    } else if driver_path.is_some() {
+        driver::exercise(&mut input, &mut output, id, executor_rx.await.unwrap()).await;
+    } else if native {
         native::exercise(&mut input, &mut output, id).await;
     } else {
         let args = json!({"session_id":id,"operation_id":"type_once","command":{"action":"type_text","text":"test"}});
@@ -270,8 +307,20 @@ async fn exercise(native: bool) {
             "control_changed"
         );
         tokio::time::sleep(Duration::from_millis(510)).await;
-        let resumed=call(&mut input,&mut output,106,"computer",json!({"session_id":id,"operation_id":"resume","command":{"action":"resume_control","revision":paused["structuredContent"]["control"]["revision"]}})).await;
+        let first_resume = json!({
+            "session_id":id, "operation_id":"resume",
+            "command":{"action":"resume_control","revision":paused["structuredContent"]["control"]["revision"]}
+        });
+        let resumed = call(
+            &mut input,
+            &mut output,
+            106,
+            "computer",
+            first_resume.clone(),
+        )
+        .await;
         assert_eq!(resumed["structuredContent"]["mode"], "automation");
+        let first_revision = resumed["structuredContent"]["revision"].clone();
         let fresh=call(&mut input,&mut output,107,"computer",json!({"session_id":id,"operation_id":"fresh","command":{"action":"type_text","text":"yes"}})).await;
         assert_eq!(fresh["structuredContent"]["executed"], 2);
         // The platform listener's host-side notification uses the same MCP state
@@ -307,7 +356,9 @@ async fn exercise(native: bool) {
         tokio::time::sleep(Duration::from_millis(510)).await;
         let resumed = call(&mut input, &mut output, 111, "computer", json!({"session_id":id,"operation_id":"local-resume","command":{"action":"resume_control","revision":released["structuredContent"]["control"]["revision"]}})).await;
         assert_eq!(resumed["structuredContent"]["mode"], "automation");
-        let fresh = call(&mut input, &mut output, 112, "computer", json!({"session_id":id,"operation_id":"local-fresh","command":{"action":"type_text","text":"after local resume"}})).await;
+        let replay = call(&mut input, &mut output, 112, "computer", first_resume).await;
+        assert_eq!(replay["structuredContent"]["revision"], first_revision);
+        let fresh = call(&mut input, &mut output, 113, "computer", json!({"session_id":id,"operation_id":"local-fresh","command":{"action":"type_text","text":"after local resume"}})).await;
         assert_eq!(fresh["structuredContent"]["executed"], 3);
     }
     drop(input);

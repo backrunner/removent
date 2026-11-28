@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cancel = CancellationToken::new();
     let _stop = cancel.clone().drop_guard();
-    let executor = removent_automation::Executor::native(cancel.clone())?;
+    let executor = removent_automation::Executor::native(cancel.clone()).await?;
     let run = |id: &str, command| {
         executor.execute(
             Request {

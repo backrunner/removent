@@ -34,7 +34,10 @@ def verify_platform(bundle):
         assert metadata['LSMinimumSystemVersion'] == '26.0', f'Wrong macOS minimum: {app}'
         for binary in (app / 'Contents/MacOS').iterdir():
             build = run('xcrun', 'vtool', '-show-build', str(binary)).decode()
-            assert re.search(r'\bminos\s+26\.0\b', build), f'Wrong Mach-O deployment target: {binary}'
+            # The pinned arm64 Cua sidecar targets macOS 13. Removent's own
+            # executables and app bundles still target macOS 26.
+            minimum = r'13\.0' if binary.name == 'cua-driver' else r'26\.0'
+            assert re.search(rf'\bminos\s+{minimum}\b', build), f'Wrong Mach-O deployment target: {binary}'
 
 
 def verify_bundle(bundle):
@@ -67,7 +70,13 @@ def verify_bundle(bundle):
     run('xcrun', 'stapler', 'validate', str(bundle))
     run('spctl', '--assess', '--type', 'execute', str(bundle))
     verify_cloud_sync(bundle / 'Contents/Helpers/RemoventSync.app', TEAM)
-    for binary in list((bundle / 'Contents/MacOS').iterdir()) + [bundle / 'Contents/Helpers/RemoventTray.app/Contents/MacOS/RemoventTray', bundle / 'Contents/Helpers/RemoventSync.app/Contents/MacOS/RemoventSync']:
+    binaries = list((bundle / 'Contents/MacOS').iterdir()) + [bundle / 'Contents/Helpers/RemoventTray.app/Contents/MacOS/RemoventTray', bundle / 'Contents/Helpers/RemoventSync.app/Contents/MacOS/RemoventSync']
+    cua = host / 'Contents/MacOS/cua-driver'
+    if cua.is_file():
+        assert (host / 'Contents/Resources/CuaDriver-LICENSE.txt').is_file()
+        assert (host / 'Contents/Resources/CuaDriver-THIRD_PARTY_NOTICES.md').is_file()
+        binaries.append(cua)
+    for binary in binaries:
         assert binary.stat().st_mode & 0o111 == 0o111, binary
         assert run('lipo', '-archs', str(binary)).strip() == b'arm64', binary
         dependencies = run('otool', '-L', str(binary)).decode()

@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Give the capture process its own stable app identity for macOS TCC."""
 from pathlib import Path
+import hashlib
+import os
 import plistlib
 import shutil
+import subprocess
 import sys
+import tarfile
 
 app, executable, version, build = sys.argv[1:]
 app = Path(app)
@@ -11,6 +15,29 @@ host = app / 'Contents/Helpers/RemoventHost.app'
 (host / 'Contents/MacOS').mkdir(parents=True)
 (host / 'Contents/Resources/zh-Hans.lproj').mkdir(parents=True)
 shutil.copy2(executable, host / 'Contents/MacOS/removentd')
+if archive := os.environ.get('REMOVENT_CUA_DRIVER_ARCHIVE'):
+    expected = '9ab4b8cff7f0a72804a0ae7c17c0f8dad40e7c7b032a9099929da5d5c6648c54'
+    with open(archive, 'rb') as source:
+        if hashlib.file_digest(source, 'sha256').hexdigest() != expected:
+            raise ValueError('Cua Driver archive does not match the pinned 0.53.0 SHA-256')
+        source.seek(0)
+        with tarfile.open(fileobj=source, mode='r:gz') as package:
+            root = 'cua-driver-rs-0.53.0-darwin-arm64'
+            for filename, target in [
+                ('cua-driver', host / 'Contents/MacOS/cua-driver'),
+                ('LICENSE', host / 'Contents/Resources/CuaDriver-LICENSE.txt'),
+                ('THIRD_PARTY_NOTICES.md', host / 'Contents/Resources/CuaDriver-THIRD_PARTY_NOTICES.md'),
+            ]:
+                member = package.getmember(f'{root}/{filename}')
+                if not member.isfile():
+                    raise ValueError(f'Cua Driver archive member is not a regular file: {filename}')
+                with package.extractfile(member) as content, target.open('wb') as output:
+                    shutil.copyfileobj(content, output)
+            driver = host / 'Contents/MacOS/cua-driver'
+            thin = driver.with_suffix('.arm64')
+            subprocess.run(['/usr/bin/lipo', '-thin', 'arm64', str(driver), '-output', str(thin)], check=True)
+            thin.replace(driver)
+            driver.chmod(0o755)
 shutil.copy2('assets/branding/AppIcon.icns', host / 'Contents/Resources/AppIcon.icns')
 (host / 'Contents/Info.plist').write_bytes(plistlib.dumps({
     'CFBundleIdentifier': 'com.alkinum.removent.host',

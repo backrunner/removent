@@ -108,7 +108,14 @@ xcrun swiftc -O -target arm64-apple-macosx26.0 apps/installer/main.swift \
     -o "$BUNDLE/Contents/MacOS/removent-launcher"
 cp assets/branding/AppIcon.icns "$BUNDLE/Contents/Resources/AppIcon.icns"
 # TCC needs a stable app identity for the actual process performing capture.
+if [ "${REMOVENT_BUNDLE_CUA_DRIVER:-0}" = 1 ] && [ -z "${REMOVENT_CUA_DRIVER_ARCHIVE:-}" ]; then
+    export REMOVENT_CUA_DRIVER_ARCHIVE="$BUILD_ROOT/cua-driver.tar.gz"
+    curl --fail --silent --show-error --location --retry 2 \
+        --output "$REMOVENT_CUA_DRIVER_ARCHIVE" \
+        https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.53.0/cua-driver-rs-0.53.0-darwin-arm64.tar.gz
+fi
 python3 scripts/build/package_host.py "$BUNDLE" "$TARGET_DIR/release/removentd" "$BASE_VERSION" "$BUILD_VERSION"
+CUA_HELPER="$BUNDLE/Contents/Helpers/RemoventHost.app/Contents/MacOS/cua-driver"
 cp "$TARGET_DIR/release/removent-cli" "$BUNDLE/Contents/MacOS/removent-cli"
 cp "$TARGET_DIR/release/removent-mcp" "$BUNDLE/Contents/MacOS/removent-mcp"
 cp "$TARGET_DIR/release/removent-update" "$BUNDLE/Contents/MacOS/removent-update"
@@ -132,6 +139,10 @@ if [ -n "$IDENTITY" ]; then
     # are required for notarization.
     codesign --force --options runtime --timestamp --sign "$IDENTITY" \
         "$BUNDLE/Contents/Helpers/RemoventTray.app"
+    if [ -f "$CUA_HELPER" ]; then
+        codesign --force --options runtime --timestamp --sign "$IDENTITY" \
+            --identifier com.alkinum.removent.host.cua-driver "$CUA_HELPER"
+    fi
     codesign --force --options runtime --timestamp --sign "$IDENTITY" \
         "$BUNDLE/Contents/Helpers/RemoventHost.app"
     codesign --force --options runtime --timestamp --sign "$IDENTITY" \
@@ -158,6 +169,10 @@ elif [ -n "$LOCAL_IDENTITY" ]; then
         codesign --force --options runtime --timestamp=none --sign "$LOCAL_IDENTITY" "$BUNDLE/Contents/Helpers/RemoventSync.app"
     fi
     codesign --force --options runtime --timestamp=none --sign "$LOCAL_IDENTITY" "$BUNDLE/Contents/Helpers/RemoventTray.app"
+    if [ -f "$CUA_HELPER" ]; then
+        codesign --force --options runtime --timestamp=none --sign "$LOCAL_HOST_IDENTITY" \
+            --identifier com.alkinum.removent.host.cua-driver "$CUA_HELPER"
+    fi
     codesign --force --options runtime --timestamp=none --sign "$LOCAL_HOST_IDENTITY" "$BUNDLE/Contents/Helpers/RemoventHost.app"
     codesign --force --options runtime --timestamp=none --sign "$LOCAL_IDENTITY" --identifier com.alkinum.removent.update "$BUNDLE/Contents/MacOS/removent-update"
     codesign --force --options runtime --timestamp=none --sign "$LOCAL_IDENTITY" --identifier com.alkinum.removent.mcp "$BUNDLE/Contents/MacOS/removent-mcp"
@@ -167,6 +182,10 @@ elif [ -n "$LOCAL_IDENTITY" ]; then
     python3 scripts/build/verify_signing.py "$BUNDLE"
 else
     echo "==> WARNING: APPLE_SIGNING_IDENTITY not set; ad-hoc signing (local testing only)"
+    if [ -f "$CUA_HELPER" ]; then
+        codesign --force --options runtime --sign - \
+            --identifier com.alkinum.removent.host.cua-driver "$CUA_HELPER"
+    fi
     codesign --force --deep -s - "$BUNDLE"
 fi
 

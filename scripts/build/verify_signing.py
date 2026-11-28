@@ -20,7 +20,11 @@ COMPONENTS = (
 
 def verify(bundle, *, release=False, team=TEAM):
     signer = None
-    for relative, identifier in COMPONENTS:
+    cua_path = 'Contents/Helpers/RemoventHost.app/Contents/MacOS/cua-driver'
+    components = COMPONENTS
+    if (Path(bundle) / cua_path).exists():
+        components += ((cua_path, 'com.alkinum.removent.host.cua-driver'),)
+    for relative, identifier in components:
         component = Path(bundle) / relative
         metadata = subprocess.run(['codesign', '-d', '-vv', str(component)],
                                   check=True, capture_output=True, text=True).stderr

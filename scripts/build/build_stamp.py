@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[2]
 INPUTS = ('Cargo.toml', 'Cargo.lock', '.cargo/', 'packages/', 'vendor/',
-          'apps/desktop/', 'apps/daemon/', 'apps/cli/', 'apps/tray/',
+          'apps/desktop/', 'apps/daemon/', 'apps/cli/', 'apps/mcp/', 'apps/tray/',
           'apps/installer/', 'apps/cloud-sync-helper/', 'assets/', 'scripts/build/')
 
 

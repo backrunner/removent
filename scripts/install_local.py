@@ -118,8 +118,12 @@ def main():
         if not before['stopped_by_user']:
             service('start', installed_cli)
         service('install-defaults', installed_cli)
-        for relative in ['Contents/MacOS/removent', 'Contents/MacOS/removent-cli', 'Contents/MacOS/removentd',
-                         'Contents/Helpers/RemoventTray.app/Contents/MacOS/RemoventTray']:
+        binaries = ['Contents/MacOS/removent', 'Contents/MacOS/removent-cli', 'Contents/MacOS/removent-mcp',
+                    'Contents/MacOS/removentd', 'Contents/Helpers/RemoventTray.app/Contents/MacOS/RemoventTray']
+        cua = 'Contents/Helpers/RemoventHost.app/Contents/MacOS/cua-driver'
+        if (source / cua).is_file():
+            binaries.append(cua)
+        for relative in binaries:
             expected = hashlib.sha256((source / relative).read_bytes()).hexdigest()
             actual = hashlib.sha256((destination / relative).read_bytes()).hexdigest()
             if expected != actual:

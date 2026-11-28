@@ -187,7 +187,19 @@ impl Render for ViewerView {
                             .gap_2()
                             .text_size(px(12.))
                             .text_color(on_dark)
-                            .child(self.peer_name.clone()),
+                            .child(self.peer_name.clone())
+                            .when(self.observing, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(7.))
+                                        .py(px(2.))
+                                        .rounded_full()
+                                        .text_size(px(11.))
+                                        .bg(gpui::white().opacity(0.12))
+                                        .child(t!("viewer.observing").to_string()),
+                                )
+                            }),
                     )
                     .child(div()),
             )

@@ -41,7 +41,14 @@ impl ViewerView {
                             .icon(icon_16("power"))
                             .destructive()
                             .compact()
-                            .tooltip(t!("viewer.disconnect_tooltip").to_string())
+                            .tooltip(
+                                t!(if self.observing {
+                                    "viewer.stop_observing"
+                                } else {
+                                    "viewer.disconnect_tooltip"
+                                })
+                                .to_string(),
+                            )
                             .on_click(cx.listener(|this, _, window, _cx| {
                                 this.disconnect(window);
                             })),

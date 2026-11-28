@@ -51,6 +51,7 @@ status.pairing_busy: Pairing request received; finish the current PIN entry firs
 status.pairing_done: "Paired with %{peer}"
 status.auto_admitted: "Auto-allowed %{peer} (auto-admit)"
 status.session_active: "Session active · %{name} · %{codec}"
+status.session_observing: "Watching %{name}"
 status.viewer_open_failed: "Failed to open session window: %{err}; see logs"
 status.peer_connected: "Peer connected · codec %{codec}"
 status.session_ended: "Session ended: %{reason}"
@@ -237,6 +238,8 @@ viewer.info_coalesced: Pointer moves merged
 viewer.info_idle_hint: A still desktop can have a low frame rate on a healthy connection.
 viewer.info_input_hint: Send time measures local queuing through socket write, excluding the remote response. Only consecutive pointer moves are merged; keys and clicks stay ordered.
 viewer.disconnect_tooltip: "Disconnect (Ctrl+Cmd+Esc)"
+viewer.observing: "Watching"
+viewer.stop_observing: "Stop watching (Ctrl+Cmd+Esc)"
 viewer.waiting: Waiting for video stream
 viewer.waiting_stream: Waiting for video stream…
 viewer.ended_title: Connection Closed

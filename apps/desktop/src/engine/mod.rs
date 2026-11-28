@@ -159,6 +159,7 @@ struct ClientChannels {
     recovery: removent_client::recovery::Recovery,
     cmd: Option<ClientCommands>,
     codec: String,
+    observing: bool,
 }
 
 enum ClientCommands {
@@ -213,6 +214,7 @@ impl ClientChannels {
         self.geometry = None;
         self.cmd = None;
         self.codec.clear();
+        self.observing = false;
         self.generation
     }
 }
@@ -271,6 +273,14 @@ impl ClientAttempt {
         cmd: impl Into<ClientCommands>,
         codec: String,
     ) -> Result<removent_core::latest::Sender<VideoFrame>> {
+        self.publish_frames(Some(cmd.into()), codec)
+    }
+
+    fn publish_frames(
+        &self,
+        cmd: Option<ClientCommands>,
+        codec: String,
+    ) -> Result<removent_core::latest::Sender<VideoFrame>> {
         let mut channels = self.channels.lock().unwrap();
         anyhow::ensure!(
             channels.generation == self.generation,
@@ -284,7 +294,8 @@ impl ClientAttempt {
         }
         let tx = channels.frames_tx.as_ref().unwrap().clone();
         channels.geometry = None;
-        channels.cmd = Some(cmd.into());
+        channels.observing = cmd.is_none();
+        channels.cmd = cmd;
         channels.codec = codec.clone();
         tracing::info!(attempt = self.generation, elapsed_ms = self.started.elapsed().as_millis() as u64, %codec, "remote session ready");
         self.recovery.connected();
@@ -529,6 +540,7 @@ mod startup;
 pub use startup::StartupSettings;
 mod input;
 mod native;
+mod observation;
 pub use credentials::{AuthenticationAnswer, NativeCredential, NativeCredentialEdit, can_remember};
 /// daemon message dispatch: responses update state, events become UiEvent.
 /// Audio forwarding must stop even when the UI aborts the connection task.

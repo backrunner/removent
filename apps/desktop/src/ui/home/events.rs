@@ -231,10 +231,14 @@ impl HomeView {
                             viewer::open_viewer_window(self.engine.clone(), rx, name.clone(), cx)
                         });
                     match open_result {
-                        Ok(()) => self.set_status(
-                            t!("status.session_active", name = name, codec = codec),
-                            StatusTone::Ok,
-                        ),
+                        Ok(()) => {
+                            let status = if self.engine.client_is_observing() {
+                                t!("status.session_observing", name = name)
+                            } else {
+                                t!("status.session_active", name = name, codec = codec)
+                            };
+                            self.set_status(status, StatusTone::Ok)
+                        }
                         Err(e) => {
                             // Hang up the headless session so the connection does not dangle
                             // without a viewer.

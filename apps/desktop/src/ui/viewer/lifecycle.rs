@@ -78,7 +78,12 @@ impl ViewerView {
         // key-up only to the key window) and arm the local-clipboard clear timer
         // (settings.clipboard_clear_after_secs, 0 = disabled; cancelled on
         // reactivation or session end).
-        let clear_secs = engine.settings().clipboard_clear_after_secs;
+        let observing = engine.client_is_observing();
+        let clear_secs = if observing {
+            0
+        } else {
+            engine.settings().clipboard_clear_after_secs
+        };
         let sub_activation = cx.observe_window_activation(window, move |this, window, cx| {
             if window.is_window_active() {
                 // Focus regained: dropping the task cancels the pending clear.
@@ -135,6 +140,7 @@ impl ViewerView {
             input_epoch: 0,
             canvas_bounds: Default::default(),
             session_generation: engine.client_generation(),
+            observing,
             engine,
             current: None,
             surface: None,

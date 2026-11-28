@@ -61,22 +61,29 @@ impl Engine {
                         });
                     }
                 };
-                let run = std::panic::AssertUnwindSafe(recovery.run(|| {
-                    attempt.pause_input();
-                    let request = recovery
-                        .destination
-                        .lock()
-                        .unwrap()
-                        .clone()
-                        .unwrap_or_else(|| request.clone());
-                    run_requested_client(
-                        identity.clone(),
-                        request,
-                        paths.clone(),
-                        settings.clone(),
-                        attempt.clone(),
-                    )
-                }))
+                let run = std::panic::AssertUnwindSafe(async {
+                    if observation::watch_existing(&request, &paths, &attempt).await? {
+                        return Ok(());
+                    }
+                    recovery
+                        .run(|| {
+                            attempt.pause_input();
+                            let request = recovery
+                                .destination
+                                .lock()
+                                .unwrap()
+                                .clone()
+                                .unwrap_or_else(|| request.clone());
+                            run_requested_client(
+                                identity.clone(),
+                                request,
+                                paths.clone(),
+                                settings.clone(),
+                                attempt.clone(),
+                            )
+                        })
+                        .await
+                })
                 .catch_unwind();
                 let result = tokio::select! {
                     result = run => result,
@@ -113,6 +120,10 @@ impl Engine {
 
     pub fn client_generation(&self) -> usize {
         self.client_channels.lock().unwrap().generation
+    }
+
+    pub fn client_is_observing(&self) -> bool {
+        self.client_channels.lock().unwrap().observing
     }
 
     pub fn take_client_frames(&self) -> Option<removent_core::latest::Receiver<VideoFrame>> {

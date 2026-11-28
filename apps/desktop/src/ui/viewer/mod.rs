@@ -44,6 +44,7 @@ const MOD_KEYS: [(KeyModifiers, u16); 6] = [
 pub struct ViewerView {
     engine: Engine,
     session_generation: usize,
+    observing: bool,
     current: Option<Arc<RenderImage>>,
     #[cfg(target_os = "macos")]
     surface: Option<core_video::pixel_buffer::CVPixelBuffer>,

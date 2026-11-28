@@ -51,6 +51,7 @@ status.pairing_busy: 收到配对请求，请先完成当前 PIN 输入
 status.pairing_done: 已与 %{peer} 完成配对
 status.auto_admitted: 已自动允许 %{peer} (auto-admit)
 status.session_active: "会话进行中：%{name}（%{codec}）"
+status.session_observing: "正在旁观 %{name}"
 status.viewer_open_failed: 打开会话窗口失败：%{err}，请查看日志
 status.peer_connected: "对端已接入，编码：%{codec}"
 status.session_ended: 会话结束：%{reason}
@@ -237,6 +238,8 @@ viewer.info_coalesced: 已合并鼠标移动
 viewer.info_idle_hint: 静止画面帧率会降低，不代表连接异常。
 viewer.info_input_hint: 发送耗时是从本地排队到写入连接的时间，不含远端响应。仅合并连续鼠标移动，保留按键与点击顺序。
 viewer.disconnect_tooltip: 断开连接 (Ctrl+Cmd+Esc)
+viewer.observing: 正在旁观
+viewer.stop_observing: 停止旁观（Ctrl+Cmd+Esc）
 viewer.waiting: 等待视频流
 viewer.waiting_stream: 等待视频流…
 viewer.ended_title: 连接已断开

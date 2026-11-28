@@ -9,6 +9,7 @@ pub(super) enum Command {
     Daemon(String),
     PairingWatch,
     Settings(crate::settings::Options),
+    Automation(crate::automation::Action),
     Interactive,
 }
 
@@ -58,6 +59,7 @@ pub(super) fn parse(raw: &[String]) -> anyhow::Result<Options> {
         Some("ping") => "ping",
         Some("identity") => "identity",
         Some("settings") => "settings",
+        Some("automation") => "automation",
         Some("interactive") => "interactive",
         _ => "",
     };
@@ -71,14 +73,15 @@ pub(super) fn parse(raw: &[String]) -> anyhow::Result<Options> {
         }
         Some("--help" | "-h") if args.len() == 1 => Command::Help("usage"),
         Some("--version" | "-V") if args.len() == 1 => Command::Version,
-        Some("daemon" | "pairing" | "ping" | "identity" | "settings" | "interactive")
-            if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") =>
-        {
+        Some(
+            "daemon" | "pairing" | "ping" | "identity" | "settings" | "automation" | "interactive",
+        ) if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") => {
             Command::Help(match topic {
                 "daemon" => "help.daemon",
                 "pairing" => "help.pairing",
                 "ping" => "help.ping",
                 "settings" => "help.settings",
+                "automation" => "help.automation",
                 "interactive" => "help.interactive",
                 _ => "help.identity",
             })
@@ -87,6 +90,13 @@ pub(super) fn parse(raw: &[String]) -> anyhow::Result<Options> {
         Some("settings") => {
             Command::Settings(crate::settings::parse(&args[1..])?.with_format(format))
         }
+        Some("automation") => Command::Automation(match &args[1..] {
+            [action] if action == "hosts" => crate::automation::Action::Hosts,
+            [action, saved_id] if action == "connect" && !saved_id.is_empty() => {
+                crate::automation::Action::Connect(saved_id.clone())
+            }
+            _ => return Err(Failure::usage(t!("automation.invalid_args"), topic).into()),
+        }),
         Some("ping") => Command::Ping(
             crate::ping::parse_args(&args[1..])
                 .map_err(|error| Failure::usage(error.to_string(), topic))?,

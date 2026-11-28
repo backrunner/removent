@@ -16,6 +16,7 @@ usage: |
     interactive Open the inline keyboard menu
     daemon     Inspect, start or stop the background service
     settings   Read, update or reset settings
+    automation List saved hosts or control a remote computer
     pairing    Show, generate or revoke codes, or watch pairing events
     identity   Show this device's identity
     ping       Test a connection to a device
@@ -173,6 +174,18 @@ error.expected_negotiate_offer: "Expected NegotiateOffer"
 error.send_negotiate_reply: "Failed to send NegotiateReply: %{err}"
 error.send_ping: "Failed to send Ping: %{err}"
 error.unknown_subcommand: "Unknown subcommand: %{cmd}"
+
+help.automation: |
+  Usage: removent-cli automation <action>
+
+  Actions:
+    hosts               List saved native hosts and the controller fingerprint as JSON
+    connect <saved-id>  Connect and exchange one JSON request and response per line
+
+  Send {"version":1,"operation_id":"caps","command":{"action":"capabilities"}}
+  after receiving the connected response. Close stdin or press Ctrl-C to disconnect.
+
+automation.invalid_args: "Expected automation hosts or automation connect <saved-id>."
 
 help.settings: |
   Usage: removent-cli settings <action> [--json] [--verbose]

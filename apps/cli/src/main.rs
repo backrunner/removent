@@ -133,6 +133,7 @@ async fn run(
         args::Command::PairingWatch => daemon::watch_pairing(format).await,
         args::Command::Daemon(action) => cmd_daemon(&action, format).await,
         args::Command::Settings(options) => settings::run(options, paths).await,
+        args::Command::Automation(action) => automation::run(action, paths).await,
         args::Command::Interactive => interactive::run(paths, verbose).await,
         args::Command::Help(_) | args::Command::Version => unreachable!("handled before logging"),
     }
@@ -178,6 +179,7 @@ mod tests {
 }
 
 mod args;
+mod automation;
 mod components;
 mod daemon;
 mod interactive;

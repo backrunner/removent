@@ -16,6 +16,7 @@ usage: |
     interactive 打开非全屏键盘菜单
     daemon     查询状态、启动或停止后台服务
     settings   查询、修改或重置各项设置
+    automation 查询已保存的主机或操作远程电脑
     pairing    查看、生成或撤销配对码，监听配对事件
     identity   查看本机身份（--json 可输出 JSON）
     ping       测试与目标设备的连接
@@ -172,6 +173,18 @@ error.expected_negotiate_offer: "预期 NegotiateOffer"
 error.send_negotiate_reply: "发送 NegotiateReply: %{err}"
 error.send_ping: "发送 Ping: %{err}"
 error.unknown_subcommand: "未知子命令: %{cmd}"
+
+help.automation: |
+  用法：removent-cli automation <操作>
+
+  操作：
+    hosts               以 JSON 输出已保存的原生主机和主控证书指纹
+    connect <saved-id>  连接后逐行发送 JSON 请求并读取响应
+
+  收到 connected 后可发送 {"version":1,"operation_id":"caps","command":{"action":"capabilities"}}
+  关闭标准输入或按 Ctrl-C 断开连接。
+
+automation.invalid_args: "请输入 automation hosts 或 automation connect <saved-id>。"
 
 help.settings: |
   用法：removent-cli settings <操作> [--json] [--verbose]

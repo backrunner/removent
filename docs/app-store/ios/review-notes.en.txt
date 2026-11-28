@@ -6,7 +6,7 @@ A computer and local network are required to experience remote control. There is
 1. On an Apple Silicon Mac with macOS 26+, download the stable desktop app from https://removent.pwp.sh/download/ (GitHub release). Open it and grant Screen Recording and Accessibility permissions as requested. Complete host setup locally and enable the host service.
 2. Put the Mac and iPhone/iPad on the same local network. Allow Local Network access in iOS. Select the Mac from Nearby computers, or enter its address and configured port.
 3. For the simplest native path, generate a 12-digit connection code on the host and enter it in the mobile address field. Confirm the first certificate trust request. If using address-based pairing, enter the host's displayed pairing code when prompted. The host can require admission approval; approve it on the Mac.
-4. Verify screen updates, tap/mouse input, and English keyboard typing in a non-sensitive document. Reveal controls by tapping the picture or corner button. Rotate to landscape, open the keyboard, and use three-finger pan to reach cropped edges. Disconnect using the toolbar.
+4. Verify screen updates, tap/mouse input, and English keyboard typing in a non-sensitive document. Reveal controls with the corner button. Rotate to landscape, open the keyboard, then pinch to zoom and swipe to pan. Choose Trackpad in Session actions to try relative pointer movement. Disconnect using the toolbar.
 5. Remember the computer, reconnect from Saved computers, and inspect Settings → Privacy policy / Support. iCloud is optional and requires the same Apple account on provisioned devices. Core local connections do not require iCloud.
 
 ALTERNATIVE SERVERS

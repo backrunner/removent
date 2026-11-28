@@ -351,10 +351,58 @@ final class ControllerTests: XCTestCase {
         XCTAssertEqual(SessionView.viewportSize(available: CGSize(width: 874, height: 330), window: resized, ready: true), resized)
         let portrait = CGSize(width: 402, height: 874)
         let portraitWithKeyboard = CGSize(width: 402, height: 614)
-        XCTAssertEqual(SessionView.viewportSize(available: portraitWithKeyboard, window: portrait, ready: true), portraitWithKeyboard)
+        XCTAssertEqual(SessionView.viewportSize(available: portraitWithKeyboard, window: portrait, ready: true), portrait)
         XCTAssertEqual(SessionView.viewportSize(available: portrait, window: original, ready: true), portrait, "Do not use a stale window orientation")
         XCTAssertEqual(SessionView.viewportSize(available: .zero, window: original, ready: false), CGSize(width: 1, height: 1))
         XCTAssertEqual(SessionView.viewportSize(available: CGSize(width: CGFloat.nan, height: -20), window: .zero, ready: false), CGSize(width: 1, height: 1))
+    }
+
+    func testTypingViewportSurvivesLiveWindowResize() throws {
+        let canvas = CanvasView()
+        let scroll = try XCTUnwrap(canvas.subviews.compactMap { $0 as? UIScrollView }.first)
+        let picture = try XCTUnwrap(canvas.viewForZooming(in: scroll))
+        let frame = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 160, height: 90)).image { _ in }.cgImage)
+        canvas.setConnected(true)
+        canvas.show(frame)
+        // Exercise compact outer, expanded inner and narrow shared windows on
+        // the same UIKit view, including asymmetric insets next to side controls.
+        let sizes = [CGSize(width: 466, height: 678), CGSize(width: 890, height: 626),
+                     CGSize(width: 340, height: 626), CGSize(width: 466, height: 678)]
+        for (index, size) in sizes.enumerated() {
+            canvas.frame = CGRect(origin: .zero, size: size)
+            let viewport = CGRect(x: 8, y: 12, width: size.width - 54, height: size.height * 0.48)
+            canvas.typingViewport = viewport
+            canvas.setNeedsLayout()
+            canvas.layoutIfNeeded()
+            XCTAssertEqual(scroll.frame, viewport)
+            if index == 0 {
+                let desktop = picture.convert(picture.bounds, to: canvas)
+                XCTAssertTrue(viewport.insetBy(dx: -1, dy: -1).contains(desktop),
+                              "With no click, an already-focused field could be anywhere on the desktop")
+            } else {
+                XCTAssertEqual(scroll.zoomScale, 2, "Resizing an open keyboard must preserve manual zoom")
+            }
+            let middle = picture.convert(CGPoint(x: picture.bounds.midX, y: picture.bounds.midY), to: canvas)
+            XCTAssertEqual(middle.x, viewport.midX, accuracy: 1)
+            XCTAssertEqual(middle.y, viewport.midY, accuracy: 1)
+            scroll.setZoomScale(2, animated: false)
+        }
+        XCTAssertEqual(scroll.zoomScale, 2)
+        canvas.typingViewport = nil
+        canvas.layoutIfNeeded()
+        XCTAssertEqual(scroll.frame, canvas.bounds)
+        XCTAssertEqual(scroll.zoomScale, 1, "Restore the full-size fitted desktop after the typing overview")
+    }
+
+    func testFloatingKeyboardLeavesAnUnobstructedTypingArea() {
+        let area = CGRect(x: 12, y: 20, width: 820, height: 500)
+        for keyboard in [CGRect(x: 580, y: 70, width: 260, height: 280),
+                         CGRect(x: 20, y: 330, width: 350, height: 180)] {
+            let visible = SessionView.uncoveredArea(in: area, avoiding: keyboard)
+            XCTAssertTrue(area.contains(visible))
+            XCTAssertTrue(visible.intersection(keyboard).isEmpty)
+            XCTAssertGreaterThan(visible.height, 200)
+        }
     }
 
     func testEnglishKeyboardTitlesAndDirectInputSurvivePageChanges() throws {
@@ -378,17 +426,15 @@ final class ControllerTests: XCTestCase {
         XCTAssertTrue(buttons(in: input).allSatisfy { !($0.configuration?.title?.isEmpty ?? true) })
     }
 
-    func testLandscapeFillPreservesAspectAndRemoteCoordinates() {
+    func testDesktopFitsBothOrientationsAndTabletWindows() {
         let remote = CGSize(width: 1920, height: 1080)
-        let viewport = CGSize(width: 852, height: 393)
-        let fill = CanvasView.displaySize(remoteSize: remote, viewport: viewport, fill: true)
-        XCTAssertEqual(fill.width, viewport.width, accuracy: 0.01)
-        XCTAssertGreaterThan(fill.height, viewport.height)
-        XCTAssertEqual(fill.width / fill.height, remote.width / remote.height, accuracy: 0.001)
-        let center = CanvasView.remotePoint(CGPoint(x: fill.width / 2, y: fill.height / 2), imageSize: fill, remoteSize: remote)
-        XCTAssertEqual(center, CGPoint(x: 960, y: 540))
-        let fit = CanvasView.displaySize(remoteSize: remote, viewport: viewport, fill: false)
-        XCTAssertEqual(fit.height, viewport.height, accuracy: 0.01)
-        XCTAssertLessThan(fit.width, viewport.width)
+        for viewport in [CGSize(width: 852, height: 393), CGSize(width: 393, height: 852),
+                         CGSize(width: 510, height: 420)] {
+            let fit = CanvasView.displaySize(remoteSize: remote, viewport: viewport)
+            XCTAssertLessThanOrEqual(fit.width, viewport.width)
+            XCTAssertLessThanOrEqual(fit.height, viewport.height)
+            XCTAssertTrue(fit.width == viewport.width || fit.height == viewport.height)
+            XCTAssertEqual(fit.width / fit.height, remote.width / remote.height, accuracy: 0.001)
+        }
     }
 }

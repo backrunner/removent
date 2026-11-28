@@ -2,6 +2,8 @@ import SwiftUI
 
 struct SessionView: View {
     @ObservedObject var model: ControllerModel
+    @AppStorage("touchMode") private var touchMode = TouchMode.direct
+    @State private var fitRequest = 0
     @State private var keyboard = false
     @State private var stats = false
     @State private var pin = ""
@@ -19,6 +21,7 @@ struct SessionView: View {
     @State private var pendingSheet: PendingSheet?
     @State private var controlsVisible = true
     @State private var activity = UUID()
+    @State private var shortcutsHeight: CGFloat = 0
     @State private var keyboardFrame = CGRect.zero
     @State private var windowSize = CGSize.zero
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -34,19 +37,24 @@ struct SessionView: View {
                     // keyboard/home-indicator insets, but follows real rotation
                     // and iPad window resizing, including hardware keyboard use.
                     let viewport = Self.viewportSize(available: geometry.size, window: windowSize, ready: model.ready)
-                    let landscape = windowSize.width > 0 && abs(windowSize.width - geometry.size.width) < 1 ?
-                        windowSize.width > windowSize.height : geometry.size.width > geometry.size.height
-                    let viewportHeight = viewport.height
-                    let frame = CGRect(origin: geometry.frame(in: .global).origin, size: viewport)
-                    let keyboardHeight = keyboardFrame.maxY >= frame.maxY - 1 ? max(0, frame.maxY - max(frame.minY, keyboardFrame.minY)) : 0
+                    let frame = CGRect(origin: .zero, size: viewport)
+                    let overlap = keyboard && model.ready ? frame.intersection(keyboardFrame) : .null
+                    let basePadding = safeGeometry.safeAreaInsets.bottom + 8
+                    let coversShortcuts = !overlap.isEmpty && overlap.maxY > frame.maxY - basePadding - shortcutsHeight
+                    let bottomPadding = coversShortcuts ? max(basePadding, frame.maxY - overlap.minY + 8) : basePadding
+                    let visible = CGRect(x: frame.minX + safeGeometry.safeAreaInsets.leading,
+                                         y: frame.minY + safeGeometry.safeAreaInsets.top,
+                                         width: max(1, frame.width - safeGeometry.safeAreaInsets.leading - safeGeometry.safeAreaInsets.trailing),
+                                         height: max(1, frame.height - safeGeometry.safeAreaInsets.top - bottomPadding - shortcutsHeight - 4))
+                    let typingViewport = overlap.isEmpty ? nil : Self.uncoveredArea(in: visible, avoiding: overlap)
+
                     ZStack(alignment: .topLeading) {
                         RemoteCanvas(model: model, keyboard: $keyboard, modifiers: $modifiers,
-                                     fillsScreen: model.ready && landscape,
+                                     touchMode: touchMode, fitRequest: fitRequest, typingViewport: typingViewport,
                                      keyboardFocusAllowed: !actions && !actionsPresented && !clipboard && !gestures && pendingSheet == nil,
-                                     onInteraction: revealControls,
                                      onWindowSizeChange: { windowSize = $0 },
                                      onKeyboardFrameChange: { keyboardFrame = $0 })
-                            .frame(width: viewport.width, height: max(1, viewportHeight - (landscape && model.ready ? 0 : keyboardHeight)))
+                            .frame(width: viewport.width, height: viewport.height)
                             .accessibilityIdentifier("remoteCanvas")
                             .accessibilityLabel(L("Remote desktop", "远程桌面"))
                             .accessibilityValue("\(model.receivedFrames)")
@@ -77,13 +85,15 @@ struct SessionView: View {
                         }
                         if model.ready {
                             VStack {
-                                sessionHeader
+                                if !keyboard { sessionHeader }
                                 Spacer(minLength: 0)
                                 controls
+                                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { shortcutsHeight = $0 }
                             }
+                            .frame(maxWidth: .infinity)
                             .padding(.horizontal, max(12, max(safeGeometry.safeAreaInsets.leading, safeGeometry.safeAreaInsets.trailing)))
                             .padding(.top, safeGeometry.safeAreaInsets.top + 8)
-                            .padding(.bottom, max(safeGeometry.safeAreaInsets.bottom, keyboardHeight) + 8)
+                            .padding(.bottom, bottomPadding)
                             .opacity(controlsVisible ? 1 : 0)
                             .allowsHitTesting(controlsVisible)
                             .accessibilityHidden(!controlsVisible)
@@ -112,7 +122,7 @@ struct SessionView: View {
                                 .accessibilityIdentifier("networkDisconnectedOverlay")
                         }
                     }
-                    .frame(width: viewport.width, height: viewportHeight, alignment: .topLeading)
+                    .frame(width: viewport.width, height: viewport.height, alignment: .topLeading)
                     .background(.black)
                 }
                 .ignoresSafeArea(.container, edges: model.ready ? .all : [])
@@ -207,9 +217,21 @@ struct SessionView: View {
     static func viewportSize(available: CGSize, window: CGSize, ready: Bool) -> CGSize {
         let fallback = CGSize(width: available.width.isFinite ? max(1, available.width) : 1,
                               height: available.height.isFinite ? max(1, available.height) : 1)
-        guard ready, abs(window.width - available.width) < 1, window.width > window.height,
-              window.width > 0, window.height > 0 else { return fallback }
+        guard ready, abs(window.width - available.width) < 1, window.width > 0, window.height > 0 else { return fallback }
         return window
+    }
+
+    // A floating keyboard can leave more usable space beside it than above it.
+    static func uncoveredArea(in area: CGRect, avoiding keyboard: CGRect) -> CGRect {
+        let cut = area.intersection(keyboard)
+        guard !cut.isEmpty else { return area }
+        let candidates = [
+            CGRect(x: area.minX, y: area.minY, width: area.width, height: cut.minY - area.minY),
+            CGRect(x: area.minX, y: cut.maxY, width: area.width, height: area.maxY - cut.maxY),
+            CGRect(x: area.minX, y: area.minY, width: cut.minX - area.minX, height: area.height),
+            CGRect(x: cut.maxX, y: area.minY, width: area.maxX - cut.maxX, height: area.height)
+        ]
+        return candidates.max { $0.width * $0.height < $1.width * $1.height } ?? area
     }
 
     private func revealControls() {
@@ -369,6 +391,7 @@ struct SessionView: View {
             }
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier("remoteKeys")
+            if keyboard { actionsButton }
         }
         .font(.callout.weight(.medium)).buttonStyle(.plain).foregroundStyle(.primary)
         .padding(6).modifier(SessionGlass())
@@ -421,21 +444,40 @@ struct SessionView: View {
     private var sessionActionsSheet: some View {
         NavigationStack {
             List {
-                Button(stats ? L("Hide performance", "隐藏性能信息") : L("Performance", "性能信息")) {
-                    stats.toggle(); actions = false
-                }
-                if model.remoteAudio {
-                    Button(model.muted ? L("Unmute audio", "取消静音") : L("Mute audio", "静音")) {
-                        model.muted.toggle(); actions = false
+                Section(L("Control", "操控")) {
+                    TouchModePicker(mode: $touchMode)
+                    Button { keyboard = false; pendingSheet = .gestures; actions = false } label: {
+                        Label(L("Touch gestures", "触控手势"), systemImage: "hand.draw")
                     }
                 }
-                if model.remoteClipboard {
-                    Button(L("Clipboard", "剪贴板")) { keyboard = false; pendingSheet = .clipboard; actions = false }
+                Section(L("Display", "画面")) {
+                    Button { fitRequest += 1; actions = false } label: {
+                        Label(L("Fit to screen", "适应屏幕"), systemImage: "arrow.down.right.and.arrow.up.left")
+                    }
+                    Button { stats.toggle(); actions = false } label: {
+                        Label(stats ? L("Hide performance", "隐藏性能信息") : L("Performance", "性能信息"), systemImage: "gauge.with.dots.needle.50percent")
+                    }
+                    if model.canRefresh {
+                        Button { model.refresh(); actions = false } label: {
+                            Label(L("Refresh picture", "刷新画面"), systemImage: "arrow.clockwise")
+                        }
+                    }
                 }
-                if model.canRefresh {
-                    Button(L("Refresh picture", "刷新画面")) { model.refresh(); actions = false }
+                if model.remoteAudio || model.remoteClipboard {
+                    Section {
+                        if model.remoteAudio {
+                            Button { model.muted.toggle(); actions = false } label: {
+                                Label(model.muted ? L("Unmute audio", "取消静音") : L("Mute audio", "静音"),
+                                      systemImage: model.muted ? "speaker.wave.2" : "speaker.slash")
+                            }
+                        }
+                        if model.remoteClipboard {
+                            Button { keyboard = false; pendingSheet = .clipboard; actions = false } label: {
+                                Label(L("Clipboard", "剪贴板"), systemImage: "doc.on.clipboard")
+                            }
+                        }
+                    }
                 }
-                Button(L("Touch gestures", "触控手势")) { keyboard = false; pendingSheet = .gestures; actions = false }
             }
             .accessibilityIdentifier("sessionActionsList")
             .modifier(SessionContentWidth())
@@ -447,12 +489,15 @@ struct SessionView: View {
     private var gestureSheet: some View {
         NavigationStack {
             List {
+                if touchMode == .trackpad {
+                    LabeledContent(L("Move pointer", "移动指针"), value: L("Slide one finger", "单指滑动"))
+                }
                 LabeledContent(L("Click", "单击"), value: L("Tap", "轻点"))
                 LabeledContent(L("Right-click", "右键"), value: L("Two-finger tap", "双指轻点"))
                 LabeledContent(L("Drag", "拖动"), value: L("Touch and hold, then move", "长按后移动"))
                 LabeledContent(L("Scroll computer", "滚动电脑页面"), value: L("Two-finger swipe", "双指滑动"))
                 LabeledContent(L("Zoom", "缩放"), value: L("Pinch", "双指捏合"))
-                LabeledContent(L("Pan zoomed picture", "平移放大画面"), value: L("Three-finger swipe", "三指滑动"))
+                LabeledContent(L("Pan zoomed picture", "平移放大画面"), value: touchMode == .direct ? L("One-finger swipe", "单指滑动") : L("Three-finger swipe", "三指滑动"))
             }
             .modifier(SessionContentWidth())
             .navigationTitle(L("Touch gestures", "触控手势")).navigationBarTitleDisplayMode(.inline)

@@ -4,7 +4,7 @@ CONNECT YOUR WAY
 Use native Removent connections to a Mac running the desktop host, connect to compatible VNC / Apple Remote Desktop servers, or use RDP to access a configured Windows Remote Desktop server. Save connections for next time, and discover compatible computers on your local network.
 
 CONTROL THE SCREEN
-View the remote computer, send touch and mouse input, and type with the session's direct English keyboard or a hardware keyboard. Landscape sessions fill the display while preserving the picture's proportions; pan to reach cropped edges. Floating controls fade when idle and return when you need them.
+View the remote computer, send touch and mouse input, and type with the session's direct English keyboard or a hardware keyboard. The whole desktop fits in either orientation. Pinch to zoom, then swipe to pan. Choose Trackpad to move a pointer and tap to click. Reveal the floating controls with the corner button.
 
 NATIVE CONNECTIONS
 Native Removent sessions support pairing, certificate trust checks, optional text clipboard transfer, and remote audio playback. Configure a private relay when you need native connections outside your LAN. A relay does not replace the computer's authentication.

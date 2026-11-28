@@ -409,62 +409,97 @@ struct ConnectionForm: View {
     }
 }
 
+struct TouchModePicker: View {
+    @Binding var mode: TouchMode
+
+    var body: some View {
+        Picker(selection: $mode) {
+            ForEach(TouchMode.allCases, id: \.self) { Text($0.title).tag($0) }
+        } label: {
+            Label(L("Input mode", "输入方式"), systemImage: "hand.point.up.left")
+        }
+        .accessibilityIdentifier("touchModePicker")
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var model: ControllerModel
     @Environment(\.dismiss) private var dismiss
-    @State private var licenses = false
+    @AppStorage("touchMode") private var touchMode = TouchMode.direct
+
     var body: some View {
         NavigationStack {
-            Form {
+            List {
                 Section {
-                    Toggle(isOn: $model.audioEnabled) { Label(L("Remote audio", "远程音频"), systemImage: "speaker.wave.2") }
-                    Toggle(isOn: $model.clipboardEnabled) { Label(L("Text clipboard", "文本剪贴板"), systemImage: "doc.on.clipboard") }
-                } header: { Text(L("Session", "会话")) } footer: {
-                    Text(L("Applies to the next connection.", "将在下次连接时生效。"))
-                }
-                Section(L("LAN discovery", "局域网发现")) {
-                    Toggle("Removent", isOn: $model.discoverRemovent)
-                    Toggle("VNC", isOn: $model.discoverVNC)
-                    Toggle("RDP", isOn: $model.discoverRDP)
-                }
-                if let sync = model.cloudSync { MobileCloudSyncSection(sync: sync) }
-                Section(L("This device", "本机")) {
-                    LabeledContent(L("Name", "名称"), value: UIDevice.current.name)
-                    DisclosureGroup {
-                        Text(model.fingerprint).font(.footnote.monospaced()).textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
+                    NavigationLink {
+                        Form {
+                            LabeledContent(L("Name", "名称"), value: UIDevice.current.name)
+                            Section(L("Certificate fingerprint", "证书指纹")) {
+                                Text(model.fingerprint).font(.callout.monospaced()).textSelection(.enabled)
+                            }
+                        }
+                        .navigationTitle(L("This device", "本机"))
                     } label: {
-                        Label(L("Certificate fingerprint", "证书指纹"), systemImage: "key.horizontal")
+                        HStack(spacing: 14) {
+                            Image(systemName: UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone")
+                                .font(.title2.weight(.medium)).foregroundStyle(.tint)
+                                .frame(width: 48, height: 48)
+                                .background(.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 13))
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(UIDevice.current.name).font(.headline)
+                                Text(L("Device identity", "本机身份")).font(.subheadline).foregroundStyle(.secondary)
+                            }
+                        }.padding(.vertical, 6)
                     }
                 }
                 Section {
-                    LabeledContent(L("Version", "版本"), value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
+                    TouchModePicker(mode: $touchMode)
+                    Toggle(isOn: $model.audioEnabled) { Label(L("Remote audio", "远程音频"), systemImage: "speaker.wave.2") }
+                    Toggle(isOn: $model.clipboardEnabled) { Label(L("Text clipboard", "文本剪贴板"), systemImage: "doc.on.clipboard") }
+                } header: { Text(L("Remote session", "远程会话")) } footer: {
+                    Text(L("Audio and clipboard changes apply to the next connection.", "音频与剪贴板设置在下次连接时生效。"))
+                }
+                Section(L("Connections", "连接")) {
+                    NavigationLink {
+                        Form {
+                            Section(L("Discover nearby computers", "发现附近电脑")) {
+                                Toggle("Removent", isOn: $model.discoverRemovent)
+                                Toggle("VNC", isOn: $model.discoverVNC)
+                                Toggle("RDP", isOn: $model.discoverRDP)
+                            }
+                        }.navigationTitle(L("LAN discovery", "局域网发现"))
+                    } label: { Label(L("LAN discovery", "局域网发现"), systemImage: "network") }
+                    if let sync = model.cloudSync {
+                        NavigationLink {
+                            Form { MobileCloudSyncSection(sync: sync) }
+                                .navigationTitle("iCloud")
+                        } label: { Label("iCloud", systemImage: "icloud") }
+                        .accessibilityIdentifier("cloudSettings")
+                    }
+                }
+                Section {
                     Link(destination: URL(string: L("https://removent.pwp.sh/privacy/", "https://removent.pwp.sh/zh/privacy/"))!) {
                         Label(L("Privacy policy", "隐私政策"), systemImage: "hand.raised")
                     }.accessibilityIdentifier("privacyPolicyLink")
                     Link(destination: URL(string: L("https://removent.pwp.sh/support/", "https://removent.pwp.sh/zh/support/"))!) {
                         Label(L("Support", "支持与反馈"), systemImage: "questionmark.circle")
                     }.accessibilityIdentifier("supportLink")
-                    Button { licenses = true } label: {
+                    NavigationLink {
+                        LicenseNoticesView()
+                            .navigationTitle(L("Open-source licenses", "开源许可"))
+                            .navigationBarTitleDisplayMode(.inline)
+                    } label: {
                         Label(L("Open-source licenses", "开源许可"), systemImage: "doc.text")
                     }.accessibilityIdentifier("licenseNoticesButton")
-                } footer: {
-                    Text(L("Removent for iPhone and iPad", "适用于 iPhone 与 iPad 的 Removent"))
+                } header: { Text(L("About", "关于")) } footer: {
+                    if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
+                        Text("Removent \(version)").monospacedDigit()
+                    }
                 }
             }
+            .listStyle(.insetGrouped)
             .modifier(MobileContentWidth())
             .navigationTitle(L("Settings", "设置"))
-            .navigationBarTitleDisplayMode(.inline)
-            .sheet(isPresented: $licenses) {
-                NavigationStack {
-                    LicenseNoticesView()
-                        .navigationTitle(L("Open-source licenses", "开源许可"))
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar { ToolbarItem(placement: .confirmationAction) {
-                            Button(L("Done", "完成")) { licenses = false }
-                        } }
-                }
-            }
             .toolbar { ToolbarItem(placement: .confirmationAction) {
                 Button(L("Done", "完成"), systemImage: "checkmark") { dismiss() }.labelStyle(.iconOnly)
             } }

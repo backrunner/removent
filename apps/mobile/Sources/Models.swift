@@ -30,6 +30,14 @@ enum ConnectionProtocol: String, CaseIterable, Codable, Identifiable {
     var port: Int { switch self { case .removent: 48688; case .vnc: 5900; case .rdp: 3389 } }
 }
 
+enum TouchMode: String, CaseIterable {
+    case direct, trackpad
+
+    var title: String {
+        self == .direct ? L("Direct touch", "直接触控") : L("Trackpad", "触控板")
+    }
+}
+
 enum VideoQuality: String, CaseIterable, Codable, Identifiable {
     case low, standard, high, ultra
     var id: String { rawValue }

@@ -2,6 +2,11 @@ import XCTest
 
 @MainActor
 final class ConnectionTests: XCTestCase {
+    override func setUp() async throws {
+        try await super.setUp()
+        XCUIDevice.shared.orientation = .portrait
+    }
+
     func testRelayFormUsesSNIAndAccessPasswordWithoutFingerprints() {
         let app = XCUIApplication()
         app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
@@ -125,7 +130,9 @@ final class ConnectionTests: XCTestCase {
         let canvas = app.otherElements["remoteCanvas"]
         let frames = NSPredicate { _, _ in (Int(canvas.value as? String ?? "0") ?? 0) > 3 }
         await fulfillment(of: [expectation(for: frames, evaluatedWith: canvas)], timeout: 15)
-        canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap(); app.buttons["Esc"].tap()
+        canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        showControls(app)
+        app.buttons["Esc"].tap()
         self.capture(app, "Invitation paired desktop")
         let (finalData, _) = try await URLSession.shared.data(from: url)
         let final = try JSONSerialization.jsonObject(with: finalData) as! [String:Any]
@@ -151,6 +158,7 @@ final class ConnectionTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch(); app.buttons["Settings"].tap()
+        app.buttons["cloudSettings"].tap()
         let toggle = app.switches["cloudSyncToggle"]
         for _ in 0..<4 where !toggle.isHittable { app.swipeUp() }
         XCTAssertTrue(toggle.waitForExistence(timeout: 5))
@@ -161,6 +169,7 @@ final class ConnectionTests: XCTestCase {
         capture.name = "iCloud settings with configuration status"; capture.lifetime = .keepAlways; add(capture)
         toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "cloudSyncStatus", "Off")).firstMatch.waitForExistence(timeout: 5))
+        app.navigationBars.buttons.element(boundBy: 0).tap()
         app.buttons["Done"].tap()
         XCTAssertTrue(app.buttons["addConnection"].waitForExistence(timeout: 5))
     }
@@ -176,7 +185,13 @@ final class ConnectionTests: XCTestCase {
         let before = initial[proto.lowercased()] as? Int ?? 0
         let app = XCUIApplication()
         app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
-        app.launch(); app.buttons["addConnection"].tap(); app.buttons[proto].tap()
+        app.launch()
+        app.buttons["Settings"].tap()
+        app.buttons["touchModePicker"].tap()
+        app.buttons["Direct touch"].tap()
+        app.buttons["Done"].tap()
+        app.buttons["addConnection"].tap()
+        app.buttons[proto].tap()
         app.switches["saveConnection"].coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
         let host = app.textFields["connectionHost"]; host.tap(); host.typeText("127.0.0.1")
         let portField = app.textFields["connectionPort"]
@@ -196,13 +211,117 @@ final class ConnectionTests: XCTestCase {
         await fulfillment(of:[expectation(for:NSPredicate(format:"label == %@","Connected"),evaluatedWith:status)],timeout:35)
         let canvas = app.otherElements["remoteCanvas"]
         await fulfillment(of:[expectation(for:NSPredicate { _,_ in (Int(canvas.value as? String ?? "0") ?? 0)>3 },evaluatedWith:canvas)],timeout:15)
-        canvas.coordinate(withNormalizedOffset:CGVector(dx:0.5,dy:0.5)).tap(); app.buttons["Esc"].tap()
+        if proto == "VNC" {
+            let reveal = app.buttons["showSessionControls"]
+            XCTAssertTrue(reveal.waitForExistence(timeout: 8))
+            XCUIDevice.shared.orientation = .landscapeLeft
+            reveal.tap()
+            app.buttons["remoteKeyboard"].tap()
+            XCTAssertTrue(app.buttons["remoteKey-q"].waitForExistence(timeout: 5))
+            let overview = canvas.scrollViews["remoteViewport"].frame
+            let wholeDesktop = canvas.images["remotePicture"].frame
+            XCTAssertTrue(overview.insetBy(dx: -1, dy: -1).contains(wholeDesktop))
+            XCTAssertEqual(wholeDesktop.width / wholeDesktop.height, 640.0 / 360, accuracy: 0.02)
+            capture(app, "Typing before selecting a field")
+            app.buttons["hideRemoteKeyboard"].tap()
+            XCUIDevice.shared.orientation = .portrait
+            XCTAssertTrue(reveal.waitForExistence(timeout: 8))
+            let center = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            func pointerEvents() async throws -> [[Int]] {
+                let (data, _) = try await URLSession.shared.data(from: url)
+                let status = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                return try XCTUnwrap(status["pointers"] as? [[Int]])
+            }
+            center.tap()
+            let direct = try await pointerEvents()
+            XCTAssertEqual(direct.suffix(2).map { $0[0] }, [1, 0])
+            XCTAssertEqual(direct.last?[1] ?? -1, 320, accuracy: 3)
+            XCTAssertTrue(reveal.exists)
+            XCTAssertFalse(app.buttons["sessionMenu"].isHittable)
+            canvas.images["remotePicture"].twoFingerTap()
+            let right = try await pointerEvents()
+            XCTAssertEqual(right.suffix(2).map { $0[0] }, [4, 0])
+
+            canvas.images["remotePicture"].pinch(withScale: 2, velocity: 2)
+            let target = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.72, dy: 0.5))
+            center.tap()
+            let zoomed = try await pointerEvents()
+            center.press(forDuration: 0.05, thenDragTo: target)
+            center.tap()
+            let panned = try await pointerEvents()
+            XCTAssertLessThan(try XCTUnwrap(panned.last)[1], try XCTUnwrap(zoomed.last)[1] - 10)
+
+            reveal.tap()
+            app.buttons["sessionMenu"].tap()
+            app.buttons["Fit to screen"].tap()
+            center.tap()
+            let fitted = try await pointerEvents()
+            XCTAssertEqual(fitted.last?[1] ?? -1, 320, accuracy: 3)
+            // At fitted scale, keep a lower field visible and preserve its remote
+            // coordinates after translating the picture into the typing viewport.
+            XCUIDevice.shared.orientation = .landscapeLeft
+            let lower = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.68))
+            lower.tap()
+            let selectedEvents = try await pointerEvents()
+            let selected = try XCTUnwrap(selectedEvents.last)
+            capture(app, "Landscape input target before typing")
+            showControls(app)
+            app.buttons["remoteKeyboard"].tap()
+            XCTAssertTrue(app.buttons["remoteKey-q"].waitForExistence(timeout: 5))
+            let visible = canvas.scrollViews["remoteViewport"]
+            XCTAssertLessThan(visible.frame.maxY, lower.screenPoint.y)
+            capture(app, "Landscape input target above keyboard")
+            let fieldAfterMove = visible.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            fieldAfterMove.tap()
+            let translatedEvents = try await pointerEvents()
+            let translated = try XCTUnwrap(translatedEvents.last)
+            XCTAssertEqual(translated[1], selected[1], accuracy: 2)
+            XCTAssertEqual(translated[2], selected[2], accuracy: 2)
+            fieldAfterMove.press(forDuration: 0.05, thenDragTo: fieldAfterMove.withOffset(CGVector(dx: 0, dy: 35)))
+            fieldAfterMove.tap()
+            let pannedWhileTypingEvents = try await pointerEvents()
+            let pannedWhileTyping = try XCTUnwrap(pannedWhileTypingEvents.last)
+            XCTAssertLessThan(pannedWhileTyping[2], translated[2] - 10)
+            app.buttons["hideRemoteKeyboard"].tap()
+            XCUIDevice.shared.orientation = .portrait
+            showControls(app)
+            app.buttons["sessionMenu"].tap()
+            app.buttons["touchModePicker"].tap()
+            app.buttons["Trackpad"].tap()
+            app.buttons["Done"].tap()
+            // Move and click using the letterbox as a touchpad surface.
+            let start = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.3))
+            let end = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.3))
+            start.press(forDuration: 0.05, thenDragTo: end)
+            let moved = try await pointerEvents()
+            XCTAssertEqual(moved.last?[0], 0)
+            XCTAssertGreaterThan(try XCTUnwrap(moved.last)[1], 330)
+            start.tap()
+            let clicked = try await pointerEvents()
+            XCTAssertEqual(clicked.suffix(2).map { $0[0] }, [1, 0])
+            XCTAssertEqual(clicked.last, moved.last)
+            showControls(app)
+            app.buttons["remoteKeyboard"].tap()
+            XCTAssertTrue(app.buttons["remoteKey-q"].waitForExistence(timeout: 5))
+            canvas.scrollViews["remoteViewport"].coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.35)).tap()
+            let trackpadClick = try await pointerEvents()
+            XCTAssertEqual(trackpadClick.last, clicked.last, "Opening the keyboard must keep the trackpad click target")
+            app.buttons["hideRemoteKeyboard"].tap()
+            start.press(forDuration: 0.6, thenDragTo: end)
+            let dragged = try await pointerEvents()
+            XCTAssertEqual(dragged.last?[0], 0)
+            XCTAssertEqual(dragged.dropLast().last?[0], 1)
+            XCTAssertGreaterThan(try XCTUnwrap(dragged.last)[1], try XCTUnwrap(clicked.last)[1] + 20)
+        }
+        showControls(app)
+        app.buttons["Esc"].tap()
         let screenshot = XCTAttachment(screenshot:XCUIScreen.main.screenshot()); screenshot.name = "\(proto) mobile connected"
         screenshot.lifetime = .keepAlways; add(screenshot)
         try await Task.sleep(for:.milliseconds(300))
         let (finalData,_) = try await URLSession.shared.data(from:url)
         let final = try JSONSerialization.jsonObject(with:finalData) as! [String:Any]
         XCTAssertGreaterThan(final[proto.lowercased()] as? Int ?? 0,before)
+        showControls(app)
         app.buttons["disconnectButton"].tap()
     }
     func testManualConnectionValidationAndCancellation() {
@@ -236,6 +355,7 @@ final class ConnectionTests: XCTestCase {
         let before = initial["inputs"] as? Int ?? 0
         let app = XCUIApplication()
         app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launchArguments += ["-touchMode", "direct"]
         if let contentSize { app.launchArguments += ["-UIPreferredContentSizeCategoryName", contentSize] }
         app.launch()
         app.buttons["addConnection"].tap()
@@ -281,6 +401,7 @@ final class ConnectionTests: XCTestCase {
         let frames = NSPredicate { _,_ in (Int(canvas.value as? String ?? "0") ?? 0) > 5 }
         await fulfillment(of:[expectation(for:frames,evaluatedWith:canvas)],timeout:15)
         canvas.coordinate(withNormalizedOffset:CGVector(dx:0.5,dy:0.5)).tap()
+        showControls(app)
         app.buttons["Esc"].tap()
         app.buttons["remoteKeyboard"].tap()
         app.buttons["remoteKey-t"].tap()
@@ -313,17 +434,26 @@ final class ConnectionTests: XCTestCase {
         let reveal = app.buttons["showSessionControls"]
         XCTAssertTrue(reveal.waitForExistence(timeout: 6), "Session controls fade after idle")
         XCTAssertFalse(app.buttons["remoteKeyboard"].isHittable)
-        reveal.tap()
-        canvas.pinch(withScale: 1.25, velocity: 1)
-        let picture = canvas.images.firstMatch
+        let picture = canvas.images["remotePicture"]
+        let fittedFrame = picture.frame
+        picture.pinch(withScale: 2, velocity: 2)
         let zoomedFrame = picture.frame
-        XCTAssertGreaterThan(zoomedFrame.width, fullFrame.width)
+        XCTAssertTrue(zoomedFrame.width > fittedFrame.width + 1 || zoomedFrame.height > fittedFrame.height + 1, "Zoom should enlarge the visible picture from \(fittedFrame) to \(zoomedFrame)")
+        // A field below the center would otherwise disappear behind the keyboard.
+        let field = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.74))
+        field.tap()
         if reveal.exists { reveal.tap() }
         XCTAssertLessThan(app.buttons["remoteKeyboard"].frame.width, 80, "Keyboard accessibility target must cover its own button")
         app.buttons["remoteKeyboard"].tap()
         XCTAssertTrue(app.buttons["remoteKey-q"].waitForExistence(timeout: 5))
-        XCTAssertEqual(canvas.frame, fullFrame, "Landscape keyboard must overlay without shrinking the canvas")
-        XCTAssertEqual(picture.frame, zoomedFrame, "Opening the keyboard must preserve picture scale and position")
+        XCTAssertEqual(canvas.frame, fullFrame)
+        let visible = canvas.scrollViews["remoteViewport"].frame
+        XCTAssertGreaterThan(visible.height, fullFrame.height * 0.27)
+        XCTAssertLessThan(visible.maxY, app.buttons["remoteKeyboard"].frame.minY)
+        XCTAssertLessThan(visible.maxY, field.screenPoint.y)
+        XCTAssertGreaterThanOrEqual(app.buttons["remoteKey-q"].frame.minY, visible.maxY)
+        XCTAssertNotEqual(picture.frame.origin, zoomedFrame.origin)
+
         XCTAssertFalse(app.buttons["Next keyboard"].exists)
         app.buttons["remoteKey-q"].tap()
         app.buttons["remoteKeyboardPage"].tap()
@@ -344,11 +474,14 @@ final class ConnectionTests: XCTestCase {
         app.buttons["Control"].tap()
         app.buttons["remoteKeyboardPage"].tap()
         app.buttons["remoteShift"].tap()
-        self.capture(app, "RVP landscape English keyboard without canvas resize")
+        self.capture(app, "RVP landscape typing viewport")
         app.buttons["hideRemoteKeyboard"].tap()
         XCTAssertTrue(app.buttons["remoteKey-q"].waitForNonExistence(timeout: 5))
         XCTAssertEqual(canvas.frame, fullFrame)
-        XCTAssertEqual(picture.frame, zoomedFrame, "Closing the keyboard must preserve picture scale and position")
+        XCTAssertEqual(picture.frame.width, zoomedFrame.width, accuracy: 1)
+        XCTAssertEqual(picture.frame.height, zoomedFrame.height, accuracy: 1)
+        XCTAssertEqual(picture.frame.midX, zoomedFrame.midX, accuracy: 1)
+        XCTAssertEqual(picture.frame.midY, zoomedFrame.midY, accuracy: 1)
         // Keyboard dismissal can take longer than the idle timeout on iPad.
         // Reveal the controls through the same affordance used by a person.
         if app.buttons["showSessionControls"].exists { app.buttons["showSessionControls"].tap() }
@@ -361,7 +494,10 @@ final class ConnectionTests: XCTestCase {
         XCUIDevice.shared.orientation = .landscapeLeft
         XCTAssertTrue(app.buttons["remoteKey-q"].waitForExistence(timeout: 5))
         XCTAssertEqual(canvas.frame, fullFrame, "Rotation with the keyboard open must use the current window")
-        app.buttons["sessionMenu"].tap()
+        let menu = app.buttons["sessionMenu"]
+        XCTAssertTrue(menu.isHittable)
+        XCTAssertLessThan(menu.frame.maxY, app.buttons["remoteKey-q"].frame.minY)
+        menu.tap()
         XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 5))
         app.buttons["Done"].tap()
         XCTAssertTrue(app.buttons["remoteKey-q"].waitForExistence(timeout: 5), "Closing actions must restore the desired English keyboard")
@@ -384,6 +520,7 @@ final class ConnectionTests: XCTestCase {
         await fulfillment(of: [expectation(for: connected, evaluatedWith: status)], timeout: 20)
         XCUIDevice.shared.orientation = .portrait
         canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        showControls(app)
         app.buttons["disconnectButton"].tap()
         XCTAssertTrue(app.buttons["addConnection"].waitForExistence(timeout:5))
     }
@@ -470,7 +607,9 @@ final class ConnectionTests: XCTestCase {
         await fulfillment(of: [expectation(for: NSPredicate { _, _ in (Int(canvas.value as? String ?? "0") ?? 0) > 5 }, evaluatedWith: canvas)], timeout: 15)
         XCTAssertFalse(app.secureTextFields["authenticationPassword"].exists)
         XCTAssertFalse(app.textFields["pairingPIN"].exists)
-        canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap(); app.buttons["Esc"].tap()
+        canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        showControls(app)
+        app.buttons["Esc"].tap()
         try await Task.sleep(for: .milliseconds(300))
         let (finalData, _) = try await URLSession.shared.data(from: url)
         let final = try JSONSerialization.jsonObject(with: finalData) as! [String: Any]
@@ -529,14 +668,23 @@ final class ConnectionTests: XCTestCase {
         app.buttons["Cancel"].tap()
         app.terminate()
         app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launchArguments += ["-AppleInterfaceStyle", "Dark"]
         app.launch()
         capture(app, "Home Chinese")
         app.buttons["设置"].tap()
         capture(app, "Settings Chinese")
+        app.buttons["touchModePicker"].tap()
+        app.buttons["触控板"].tap()
+        XCTAssertTrue(app.buttons["touchModePicker"].label.contains("触控板") || app.buttons["touchModePicker"].value as? String == "触控板")
         app.buttons["完成"].tap()
         app.buttons["addConnection"].tap()
         capture(app, "Connection Chinese")
         XCTAssertTrue(app.buttons["取消"].isHittable)
+    }
+
+    private func showControls(_ app: XCUIApplication) {
+        let reveal = app.buttons["showSessionControls"]
+        if reveal.exists { reveal.tap() }
     }
 
     private func capture(_ app: XCUIApplication, _ name: String) {

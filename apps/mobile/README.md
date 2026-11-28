@@ -35,11 +35,8 @@ session's floating keyboard controls use one glass surface with 44-point targets
 Session chrome caps text scaling at XXXL so controls stay above the landscape
 keyboard; forms and sheets retain full Dynamic Type, and key labels fit their rows.
 Connected sessions show the desktop behind floating controls, which fade after
-four idle seconds. Tap the picture or the corner button to reveal them; controls
-stay visible while typing or using a session action. Landscape fills the display
-without stretching (edges can be cropped; use three-finger pan to reach them).
-Opening the keyboard in landscape overlays the picture without resizing or
-resetting its zoom. Portrait continues to fit above the keyboard.
+four idle seconds. Use the corner button to reveal them. Controls stay visible while typing or using a session action. Both orientations initially fit the entire desktop. Pinch to zoom, or choose Fit to screen in Session actions to reset. In Direct touch, tap a target or slide one finger to pan the zoomed picture. In Trackpad, slide to move the pointer and tap anywhere to click at its position. Three fingers pan the zoomed picture in either mode. A two-finger tap right-clicks, a two-finger swipe scrolls the computer, and a long press followed by movement drags. Choose the input mode in Settings or Session actions.
+Opening the keyboard keeps the current picture scale and brings the last clicked point into the space above the shortcut row. When no field has been clicked, the fitted desktop stays entirely visible so an already-focused field can be found. A manually zoomed view keeps its center. The desktop can still be panned at its fitted scale while typing. Closing the keyboard restores the previous view center. The viewport updates with the current window size, including during rotation or folding.
 The session keyboard has a fixed English layout with ASCII numbers and symbols,
 no language switch, dictation or candidate area. Every character goes directly
 to the computer. Hardware keyboards use US key positions and retain remote

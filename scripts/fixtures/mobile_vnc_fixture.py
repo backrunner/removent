@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Opt-in loopback RFB fixture for the mobile UI suite; synthetic pixels/input only."""
+from collections import deque
 import http.server
 import json
 import socketserver
@@ -8,6 +9,7 @@ import threading
 import time
 
 inputs = 0
+pointers = deque(maxlen=128)
 lock = threading.Lock()
 
 
@@ -53,9 +55,11 @@ class VNC(socketserver.BaseRequestHandler):
                     time.sleep(1 / 30)
                     self.request.sendall(struct.pack(">BBHHHHHi", 0, 0, 1, 0, 0, width, height, 0) + frame)
                 elif kind in (4, 5):
-                    self.read(7 if kind == 4 else 5)
+                    payload = self.read(7 if kind == 4 else 5)
                     with lock:
                         inputs += 1
+                        if kind == 5:
+                            pointers.append(struct.unpack(">BHH", payload))
                 elif kind == 6:
                     header = self.read(7)
                     length = struct.unpack(">I", header[3:])[0]
@@ -71,7 +75,7 @@ class VNC(socketserver.BaseRequestHandler):
 class Status(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         with lock:
-            data = json.dumps({"vnc": inputs}).encode()
+            data = json.dumps({"vnc": inputs, "pointers": list(pointers)}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))

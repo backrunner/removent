@@ -1,6 +1,6 @@
 # Computer Use MCP
 
-这一版本支持 macOS 主控端和被控端。Agent 可以通过 MCP 发起保存的 Removent 连接，观察远端应用、原生元素和屏幕，再执行原生或坐标操作。浏览器 DOM 桥接尚未实现，不提供浏览器工具；`capabilities.browser.ready` 为 `false`。
+macOS 被控端支持通过 MCP 或 CLI 发起已保存的 Removent 连接、观察应用与屏幕并执行操作。可选的 Cua Driver 由 Removent Host 管理，提供精确窗口截图、可访问性树、窗口定向输入和隔离 Chromium 的页面操作。
 
 ## 配置
 
@@ -35,6 +35,39 @@ MCP 客户端配置示例（使用本次代码构建的 app bundle）：
 
 直接运行 Cargo 构建的开发版本默认使用仓库 `userdata`；`scripts/dev.sh` 使用 `userdata/dev`，需要给 MCP 设置相同的 `REMOVENT_DATA_DIR`。发布版本使用用户 Library 数据目录。可通过 MCP 配置的 `env.REMOVENT_DATA_DIR` 指定与桌面端一致的目录。stdout 仅用于 MCP 消息。当前 stdio 使用 MCP initialize 生命周期，可协商 2025-06-18、2025-11-25；较新的 initialize 请求按 SDK 兼容规则协商版本。
 
+### 随 Host 打包与启用 Cua Driver
+
+```sh
+REMOVENT_BUNDLE_CUA_DRIVER=1 bash scripts/build/package.sh
+```
+
+打包脚本校验固定的 Cua Driver 0.53.0 预发布归档，将 arm64 执行文件及许可证放入 `RemoventHost.app`，并按 Host 的签名身份签署。可设置 `REMOVENT_CUA_DRIVER_ARCHIVE` 使用同一归档进行离线打包。主控电脑只需要 Removent CLI 或 MCP。上游版本与文件可从发布页核对。[Cua Driver 0.53.0](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.53.0)
+
+在被控端已有 `automation_allowed_peers` 授权的前提下启用：
+
+```sh
+removent-cli settings set automation_cua_driver bundled
+removent-cli settings set automation_browser_enabled true
+```
+
+源码调试也可把 `bundled` 换成受信任的本机执行文件绝对路径。重置 `automation_browser_enabled` 关闭页面工具，重置 `automation_cua_driver` 关闭整个 Cua Driver 组件，清空 `automation_allowed_peers` 撤销全部远程自动化授权。配置生效时 daemon reload 可能中断现有会话。
+
+### CLI 直连
+
+macOS 和 Linux 主控端可通过 CLI 直连。Windows 主控端使用 MCP。
+
+```sh
+removent-cli automation hosts
+removent-cli automation connect <saved-id>
+```
+
+收到 `{"status":"connected",...}` 后，每行发送一条 JSON 请求并读取一条响应。同一进程内保持会话，截图在 JSON 中返回 base64。关闭 stdin 或按 Ctrl-C 断开 CLI 会话。
+
+```json
+{"version":1,"operation_id":"caps","command":{"action":"capabilities"}}
+{"version":1,"operation_id":"driver","command":{"action":"driver_tools"}}
+```
+
 ## 调用流程
 
 | 工具 | 行为 |
@@ -53,6 +86,42 @@ MCP 客户端配置示例（使用本次代码构建的 app bundle）：
 ```
 
 先确认 `local_input_monitor.state` 为 `ready`，以及 `can_mutate` 为 `true`。监听尚在 `starting` 时稍后重新查询；`unavailable` 时先处理报告的原因并重连，不尝试反复恢复。`native_ui` 仅表示 AX 读取能力，不代表当前允许变更。
+
+### Cua Driver 窗口操作
+
+调用 `driver_tools` 启动本次 RVP 会话的私有运行时，返回 `generation`、驱动版本和 Host 实际支持的参数 schema。通过同一 `computer` 工具传入该 generation；CLI 使用同样的 `command`：
+
+```json
+{"action":"driver","generation":"driver_tools 返回的值","tool":"list_windows","arguments":{}}
+{"action":"driver","generation":"driver_tools 返回的值","tool":"get_window_state","arguments":{"pid":1234,"window_id":42,"include_screenshot":true}}
+```
+
+使用最新窗口树的 `element_token` 点击、输入或设置值。窗口像素操作需要同一窗口最新图片中的 `capture_id` 和图内坐标。窗口观察最长有效 60 秒，重新读取窗口或执行操作后需要使用新观察。窗口操作固定使用后台派发，以驱动返回的 route 和结果为准。`get_window_state` 可在一条调用里返回树与 MCP 图片；复查时可传 `since: "latest"` 取树差量，需要图片时显式指定 `include_screenshot`。远端桌面级操作仍使用 `state`、`snapshot` 和 `screenshot` 等基础命令。
+
+人工接管会立即作废观察并清理已启动的驱动和隔离浏览器。恢复控制或驱动重启后，重新调用 `driver_tools`，并重新读取窗口与页面。结束时调用 `{"action":"driver_close","generation":"..."}` 清理运行时和隔离浏览器。借用桌面连接时，CLI 或 MCP 退出只结束本地借用；RVP 仍在运行时可用 `driver_close` 提前清理。
+
+### Browser Use
+
+1. 在 `driver_tools` 返回浏览器工具后，调用 `browser_prepare`（参数 `{}`）启动独立 Chromium profile，取得 `prepared_pid`。
+2. 用 `list_windows { pid }` 选择该进程的精确窗口，再用 `get_browser_state { pid, window_id }` 获取 `target_id` 和标签页清单。
+3. 用 `browser_navigate { target_id, tab_id, url }` 打开 HTTP 或 HTTPS 页面。用 `get_browser_state { target_id, tab_id, include_screenshot }` 读取语义树、可操作引用及可选标签页截图。
+4. 使用 `browser_type`、`browser_click`、`browser_select`、`browser_pointer` 或 `browser_dialog`。每次页面操作后重新读取 `get_browser_state`，再使用最新快照里的引用。页面工具返回派发结果，业务效果以随后观察为准。
+
+可用 `browser_open_tab { target_id }` 在单窗口 Chromium 中后台新建空白标签页。结果包含新的 `target_id`、`tab_id` 和 `managed_tab_id`，可继续用 `browser_navigate`。调用 `browser_close_tab { target_id, managed_tab_id }` 关闭本会话创建的标签页，关闭前窗口中须至少有两个标签页。关闭后使用响应中的 `target_id` 和 `tabs`。如果这两个字段为空，用原来的 PID 和窗口 ID 重新绑定。文件传输和页面脚本仍在规划中。
+
+### 已有浏览器 profile
+
+在 macOS 被控端启用 Browser Use 后，仅对需要此能力的主控证书单独授权：
+
+```sh
+removent-cli settings set automation_existing_browser_peers <64位主控证书指纹>
+```
+
+多个指纹用英文逗号分隔。清空此设置撤销已有 profile 授权。`driver_tools` 的 `browser.existing_profile_enabled` 报告当前连接的授权状态。用 `list_windows` 找到正在运行的 Chromium 窗口，再用 `browser_prepare { pid, window_id }` 请求接入该精确窗口。经被控端用户同意允许浏览器切到前台时，可在这次准备请求加 `allow_foreground: true`，以支持 Chromium 的调试授权流程。
+
+准备后用相同的 `pid` 和 `window_id` 调用 `get_browser_state`。确认绑定为 `exact` 且 `endpoint_access_class` 为 `existing_profile_approved` 后，可使用该窗口的标签页和页面操作。关闭驱动会释放调试会话；Chrome、已有标签页和登录状态继续由原浏览器管理。[Cua Driver 的浏览器指南](https://cua.ai/docs/cua-driver/guides/browsers)
+
+已有 profile 的标签页新建和关闭要求 Chromium 发布本机调试端点。Host 每次都重新验证 Cua Driver 的授权与窗口，并在执行变更前核对本机调试连接的标签页清单。Chrome 可以对该连接再次要求本机确认。若本机输入触发人工接管，当前操作会取消。调试端点含有其他窗口的标签页时，Host 会拒绝变更。[Chrome 调试连接授权](https://developer.chrome.com/blog/chrome-devtools-mcp-debug-your-browser-session)
 
 再取得显示器和应用清单，并读取目标树或截图：
 
@@ -113,7 +182,9 @@ MCP 客户端配置示例（使用本次代码构建的 app bundle）：
 
 示例中的 `2` 必须替换为当前 revision。恢复要求没有未释放的人工输入，且最后一次人工输入距今至少 500ms。若收到 `manual_busy` 或 `control_changed`，重新观察控制状态，不循环抢占正在使用 viewer 的用户。MCP 在成功恢复后记住新 revision；也可在 `computer` 顶层显式传入 `control_revision`。每次接管或恢复都会作废旧截图坐标和 AX 引用，继续操作前重新截图或读取树。相同 operation ID 始终返回原操作结果，不能用它重新执行已被拒绝的动作。
 
-桌面 UI 尚不能附加显示 MCP 先建立的连接。共享视频订阅、窗口独立截图/裁切、图树组合观察、树差量和条件等待仍待实现。当前状态查询只给连接总体阶段，不包含完整认证进度。首次证书确认和一次性凭据输入由桌面端完成，MCP 只连接保存并完成本地信任确认的目标。
+主控端通过 MCP 或受支持平台的 CLI 建立连接后，可在 macOS、Windows 或 Linux 桌面端选择同一台已保存的设备并点击连接。桌面端会打开带有「正在旁观」标签的只读画面，使用同一条 RVP 会话。Windows 使用当前用户专属的命名管道，macOS 和 Linux 使用当前用户专属的本地 socket。关闭旁观窗口只结束本地订阅；MCP 或 CLI 断开后，旁观窗口显示会话结束。画面使用单帧队列，每秒最多约 30 帧，旁观期间键鼠输入和音频关闭。
+
+Cua Driver 提供窗口截图、图树组合观察和树差量。通用条件等待及更细的认证阶段仍待实现。首次证书确认和一次性凭据输入由桌面端完成，MCP 和 CLI 连接保存并完成本地信任确认的目标。
 
 原生 UI 是否可操作取决于应用的 Accessibility 支持。AX 快照最多 256 个去重节点、20 层和约 5 秒遍历预算，返回 `truncated`；单次跨进程属性调用也有期限。节点在应用提供时包含 `identifier`，实际操作仍使用带生命周期的 `reference`。快捷键使用 macOS 符号虚拟键映射，Unicode 正文应使用 `type_text`。当前不是完整本机 Computer Use API 的替代实现，也不改变 agent 已有本机工具的控制目标。
 
@@ -122,6 +193,7 @@ MCP 客户端配置示例（使用本次代码构建的 app bundle）：
 ```sh
 cargo test -p removent-mcp --test end_to_end
 cargo test -p removent-client --test session_loopback automation
+cargo test -p removent-app desktop_opens_a_pinned_read_only_viewer_and_ends_it_with_the_owner
 cargo test -p removent-client --lib session::tests::clipboard
 cargo test -p removent-automation -p removent-proto -p removent-net -p removent-core --lib
 python3 scripts/qa/test_mcp.py
@@ -130,10 +202,16 @@ cargo run -p removent-automation --example probe
 cargo test -p removent-client --test session_loopback native_automation_rvp -- --ignored --nocapture --test-threads=1
 # 上一条结束后再运行完整 stdio MCP -> RVP -> AppKit 验收。
 cargo test -p removent-mcp --test end_to_end mcp_native_appkit_end_to_end -- --ignored --nocapture --test-threads=1
+# 通过实际 Cua Driver 验收精确窗口、临时 Chromium、引用失效及接管清理。
+REMOVENT_TEST_CUA_DRIVER=/absolute/path/to/cua-driver \
+  cargo test -p removent-mcp --test end_to_end mcp_cua_driver_end_to_end -- --ignored --nocapture --test-threads=1
+# 单独检查隔离 Chromium 标签页的新建、绑定和关闭。
+REMOVENT_TEST_CUA_DRIVER=/absolute/path/to/cua-driver \
+  cargo test -p removent-automation --lib isolated_chromium_tabs_are_opened_bound_and_closed -- --ignored --nocapture --test-threads=1
 ```
 
 前几项覆盖协议、实际 RVP 通道和模拟执行器；`probe` 只读取本机能力、应用数量、截图和前台应用树，不注入输入、不输出画面或树内容。RVP 原生测试编译临时 AppKit 窗口，通过真实 RVP 和原生执行器检查 AX 操作、Unicode 输入、截图坐标、点击/拖动/滚动、人工接管后的释放与引用失效；还覆盖新应用的启动/退出、外部进程合成事件经过真实 OS 监听，以及安全输入启用后阻断变更。外部合成事件不等于物理键鼠。测试窗口关闭后释放自己持有的键及安全输入，恢复此前焦点和指针；前台应用改变时停止输入。锁屏时在创建窗口前失败，不把该测试算作通过。
 
 实际验收状态见 [验证记录](../validation/computer-use-mcp-2026-11-10.md)。真实双机直连、QUIC/WSS relay 仍需要另行验收。
 
-最后一个 MCP 测试主动连接临时 RVP 主机，在同一临时 AppKit fixture 中检查实际文字、按钮结果、重试去重和真实 PNG image content，关闭 stdin 后检查连接退出。两组 GUI 验收需要串行执行，不能同时争用前台或输入。
+原生 MCP 测试主动连接临时 RVP 主机，在 AppKit fixture 中检查实际文字、按钮结果、重试去重和 PNG image content。Cua Driver 测试还会启动临时 Chromium 并提交本机测试表单。两者都在关闭 stdin 后检查连接退出。各组 GUI 验收需串行执行，避免争用前台或输入。

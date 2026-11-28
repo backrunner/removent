@@ -13,7 +13,7 @@ async fn main() -> anyhow::Result<()> {
     let server = server::Server(state.clone());
     let service = server.serve(rmcp::transport::stdio()).await?;
     let result = service.waiting().await;
-    state.shutdown();
+    state.shutdown().await;
     result?;
     Ok(())
 }

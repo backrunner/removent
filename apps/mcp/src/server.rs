@@ -50,7 +50,7 @@ impl ServerHandler for Server {
                 }
                 "removent_disconnect" => {
                     let a: tools::Session = parse(args)?;
-                    self.0.disconnect(&a.session_id)
+                    self.0.disconnect(&a.session_id).await
                 }
                 "removent_cancel" => {
                     let a: tools::Cancel = parse(args)?;

@@ -194,7 +194,9 @@ pub(super) async fn run_client(
         &paths,
         session.conn.clone(),
         session.host_features,
-    ) {
+    )
+    .await
+    {
         Ok(bridge) => Some(bridge),
         Err(error) => {
             tracing::debug!(err=%error, "local automation bridge unavailable");

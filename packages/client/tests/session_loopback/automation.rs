@@ -309,8 +309,9 @@ async fn automation_requires_explicit_host_grant() {
 async fn desktop_broker_reuses_connection_and_cancels_remote_input_on_caller_drop() {
     use removent_client::automation::broker::{Attachment, Publisher};
     let f = fixture(true).await;
-    let publisher =
-        Publisher::start(&f.paths, f.session.conn.clone(), f.session.host_features).unwrap();
+    let publisher = Publisher::start(&f.paths, f.session.conn.clone(), f.session.host_features)
+        .await
+        .unwrap();
     let host = f.session.conn.peer_fingerprint().unwrap();
     let attached = Attachment::find(&f.paths, host).await.unwrap().unwrap();
     assert!(attached.alive().await);
@@ -319,7 +320,10 @@ async fn desktop_broker_reuses_connection_and_cancels_remote_input_on_caller_dro
     let mut stale = attached.clone();
     stale.info.generation = "previous".into();
     assert!(!stale.alive().await);
-    assert!(stale.call(&req).await.is_err());
+    assert_eq!(
+        stale.call(&req).await.unwrap().result.unwrap_err().code,
+        "session_closed"
+    );
     assert_eq!(f.executed.load(Ordering::SeqCst), 1);
     let held = request(
         "hold",
@@ -328,7 +332,8 @@ async fn desktop_broker_reuses_connection_and_cancels_remote_input_on_caller_dro
             hold_ms: 3000,
         },
     );
-    let task = tokio::spawn(async move { attached.call(&held).await });
+    let operation = attached.clone();
+    let task = tokio::spawn(async move { operation.call(&held).await });
     wait_for(|| f.held.load(Ordering::SeqCst)).await;
     task.abort();
     let _ = task.await;
@@ -336,7 +341,105 @@ async fn desktop_broker_reuses_connection_and_cancels_remote_input_on_caller_dro
     // Dropping the broker must not close the desktop's connection.
     drop(publisher);
     assert!(f.session.conn.inner().close_reason().is_none());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while attached.alive().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(Attachment::find(&f.paths, host).await.unwrap().is_none());
+    assert_eq!(
+        attached.call(&req).await.unwrap().result.unwrap_err().code,
+        "session_closed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disconnected_broker_releases_its_address_while_the_owner_handle_is_alive() {
+    use removent_client::automation::broker::{Attachment, Publisher};
+    let original = fixture(true).await;
+    let conn = &original.session.conn;
+    let host = conn.peer_fingerprint().unwrap();
+    let owner = Publisher::start(&original.paths, conn.clone(), 0)
+        .await
+        .unwrap();
+    let attached = Attachment::find(&original.paths, host)
+        .await
+        .unwrap()
+        .unwrap();
+    conn.inner().close(0u32.into(), b"automation ended");
+    // Keep the old MCP entry (and thus its handle) alive across the rebind.
+    // Reusing the same closed connection here isolates the listener lifetime.
+    let replacement = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(replacement) = Publisher::start(&original.paths, conn.clone(), 0).await {
+                break replacement;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the disconnected listener retained its address");
+    assert!(!attached.alive().await);
+    drop((replacement, owner));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automation_owner_publishes_a_read_only_latest_frame_preview() {
+    use removent_client::automation::broker::{Attachment, Publisher};
+    let f = fixture(true).await;
+    let (frames, receiver) = removent_core::latest::channel();
+    let owner = Publisher::start_preview(
+        &f.paths,
+        f.session.conn.clone(),
+        f.session.host_features,
+        "H264".into(),
+        receiver,
+    )
+    .await
+    .unwrap();
+    let attached = Attachment::find(&f.paths, f.session.conn.peer_fingerprint().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(attached.info.preview_codec.as_deref(), Some("H264"));
+    let mut stale = attached.clone();
+    stale.info.generation = "previous-session".into();
+    assert!(stale.subscribe_preview().await.is_err());
+    for byte in 0..=10 {
+        frames
+            .send(removent_client::DecodedFrame {
+                surface: None,
+                width: 2,
+                height: 2,
+                pts_us: i64::from(byte),
+                data: vec![byte; 16],
+            })
+            .unwrap();
+    }
+    let mut viewer = attached.subscribe_preview().await.unwrap();
+    let current = tokio::time::timeout(Duration::from_secs(2), viewer.next_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.data, vec![10; 16]);
+    let status = request("watching", Command::ControlStatus {});
+    assert!(attached.call(&status).await.unwrap().result.is_ok());
+    drop(viewer);
+    assert!(f.session.conn.inner().close_reason().is_none());
+    let mut viewer = attached.subscribe_preview().await.unwrap();
+    assert!(viewer.next_frame().await.unwrap().is_some());
+    drop(owner);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), viewer.next_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert!(f.session.conn.inner().close_reason().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -344,8 +447,9 @@ async fn viewer_takes_control_after_native_release_and_only_explicit_resume_allo
     use removent_client::automation::broker::{Attachment, Publisher};
     use removent_proto::{KeyKind, KeyModifiers};
     let f = fixture(true).await;
-    let _publisher =
-        Publisher::start(&f.paths, f.session.conn.clone(), f.session.host_features).unwrap();
+    let _publisher = Publisher::start(&f.paths, f.session.conn.clone(), f.session.host_features)
+        .await
+        .unwrap();
     let attached = Attachment::find(&f.paths, f.session.conn.peer_fingerprint().unwrap())
         .await
         .unwrap()

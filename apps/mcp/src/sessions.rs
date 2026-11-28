@@ -32,11 +32,7 @@ impl Sessions {
         }
     }
     pub fn hosts(&self) -> Result<Value, Failure> {
-        let saved = removent_client::saved::SavedConnections::load(&self.paths)
-            .map_err(|_| Failure::new("storage_error", "Cannot read saved connections"))?;
-        Ok(
-            json!({"client_fingerprint":self.identity.fingerprint_hex(),"hosts":saved.all().iter().filter(|s|s.protocol==removent_client::connection::ConnectionProtocol::Removent).map(|s|json!({"saved_id":s.id,"name":s.display_name(),"address":s.address().to_string(),"relay":s.relay.is_some(),"credentials_review_required":s.credentials_review_required})).collect::<Vec<_>>()}),
-        )
+        removent_client::automation::saved_hosts(&self.paths, &self.identity)
     }
     pub fn connect(self: &Arc<Self>, saved_id: String) -> Result<Value, Failure> {
         let mut entries = self.entries.lock().unwrap();
@@ -136,14 +132,14 @@ impl Sessions {
             "next":if status=="connected"{"computer: capabilities"}else{"removent_status"}}),
         )
     }
-    pub fn disconnect(&self, id: &str) -> Result<Value, Failure> {
+    pub async fn disconnect(&self, id: &str) -> Result<Value, Failure> {
         let entry = self
             .entries
             .lock()
             .unwrap()
             .remove(id)
             .ok_or_else(missing)?;
-        close(entry);
+        close(entry).await;
         Ok(json!({"session_id":id,"status":"disconnected"}))
     }
     pub fn cancel(&self, id: &str, operation: &str) -> Result<Value, Failure> {
@@ -223,22 +219,25 @@ impl Sessions {
             response=connection.call(&request)=>response.map_err(|_|Failure::new("outcome_unknown","Transport interrupted; do not repeat a mutation with a new operation ID"))?.result,
         }
     }
-    pub fn shutdown(&self) {
-        for (_, entry) in self.entries.lock().unwrap().drain() {
-            close(entry);
+    pub async fn shutdown(&self) {
+        let entries = std::mem::take(&mut *self.entries.lock().unwrap());
+        let mut closing = tokio::task::JoinSet::new();
+        for (_, entry) in entries {
+            closing.spawn(close(entry));
         }
+        while closing.join_next().await.is_some() {}
     }
 }
 fn missing() -> Failure {
     Failure::new("session_missing", "Unknown session ID")
 }
-fn close(entry: Entry) {
+async fn close(entry: Entry) {
     entry.cancel.cancel();
     if let Some(task) = entry.task {
         task.abort();
     }
     if let Some(connection) = entry.connection {
-        connection.disconnect();
+        connection.disconnect().await;
     }
 }
 struct OperationGuard {

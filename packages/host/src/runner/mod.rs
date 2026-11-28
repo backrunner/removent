@@ -332,6 +332,10 @@ pub async fn serve_forever(
     {
         connections.shutdown().await;
     }
+    // Quinn's endpoint task can retain the UDP socket while connections
+    // drain. Give it a bounded window before a settings reload binds again.
+    let _ = tokio::time::timeout(Duration::from_millis(500), ep_server.wait_idle()).await;
+    drop(ep_server);
     drop(advertiser);
     Ok(())
 }

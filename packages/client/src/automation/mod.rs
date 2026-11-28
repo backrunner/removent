@@ -8,10 +8,23 @@ use removent_net::{PinState, make_client_endpoint};
 use removent_proto::{AuthenticationMode, Caps};
 use std::time::Duration;
 
-#[cfg(unix)]
-pub mod broker;
-#[cfg(windows)]
-#[path = "broker_windows.rs"]
+pub fn saved_hosts(
+    paths: &DataPaths,
+    identity: &DeviceIdentity,
+) -> Result<serde_json::Value, removent_proto::automation::Failure> {
+    use removent_proto::automation::Failure;
+    use serde_json::json;
+    let saved = SavedConnections::load(paths)
+        .map_err(|_| Failure::new("storage_error", "Cannot read saved connections"))?;
+    let hosts: Vec<_> = saved.all().iter()
+        .filter(|saved| saved.protocol == ConnectionProtocol::Removent)
+        .map(|saved| json!({"saved_id":saved.id,"name":saved.display_name(),"address":saved.address().to_string(),
+            "relay":saved.relay.is_some(),"credentials_review_required":saved.credentials_review_required}))
+        .collect();
+    Ok(json!({"client_fingerprint":identity.fingerprint_hex(),"hosts":hosts}))
+}
+
+#[cfg(any(unix, windows))]
 pub mod broker;
 pub struct Connection {
     session: Option<ClientSession>,
@@ -43,9 +56,29 @@ impl Connection {
             !self.closed()
         }
     }
-    pub fn disconnect(&self) {
-        if let Some(s) = &self.session {
-            s.conn.inner().close(0u32.into(), b"MCP disconnected");
+    pub async fn disconnect(&self) {
+        let Some(session) = &self.session else { return };
+        let conn = session.conn.inner();
+        if conn.close_reason().is_none() {
+            // Let the control pump flush SessionEnd while the process and its
+            // network runtime are still alive. A local QUIC close alone can
+            // be lost when a stdio controller exits immediately afterwards.
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                if session.end_session().await.is_ok() {
+                    conn.closed().await;
+                }
+            })
+            .await;
+            conn.close(0u32.into(), b"Automation controller disconnected");
+        }
+    }
+    pub async fn wait_for_owned_close(&self) {
+        if let Some(session) = &self.session {
+            session.conn.inner().closed().await;
+        } else {
+            // An attached broker may be busy and uses short-lived sockets.
+            // A timeout in a separate health probe cannot prove disconnection.
+            std::future::pending::<()>().await;
         }
     }
     pub async fn call(
@@ -275,7 +308,7 @@ impl Connection {
             },
             local_clip: None,
         };
-        let session = tokio::time::timeout(
+        let mut session = tokio::time::timeout(
             Duration::from_secs(45),
             crate::connect_session(
                 endpoint,
@@ -288,8 +321,17 @@ impl Connection {
             ),
         )
         .await??;
-        let publisher =
-            broker::Publisher::start(paths, session.conn.clone(), session.host_features).ok();
+        let (_, placeholder) = removent_core::latest::channel();
+        let frames = std::mem::replace(&mut session.decoded_bgra_rx, placeholder);
+        let publisher = broker::Publisher::start_preview(
+            paths,
+            session.conn.clone(),
+            session.host_features,
+            format!("{:?}", session.negotiated.video.codec),
+            frames,
+        )
+        .await
+        .ok();
         Ok(Self {
             session: Some(session),
             control_revision: Default::default(),

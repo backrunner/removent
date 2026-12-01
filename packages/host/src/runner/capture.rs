@@ -125,10 +125,10 @@ pub(super) async fn run(
                             }
                             // Re-enumerate after topology/mode changes; an old ID
                             // or geometry must not keep a stale stream alive.
-                            if !removent_input::display_list().iter().any(|d| {
-                                d.id == id && d.w_px == display.w_px && d.h_px == display.h_px
-                            }) {
-                                break Some(CaptureError::Sc("capture display configuration changed".into()));
+                            match display_check(id, &display) {
+                                DisplayCheck::Same => {}
+                                DisplayCheck::Changed(next) => break Some(CaptureError::Sc(format!("display_rotated:{}x{}", next.w_px, next.h_px))),
+                                DisplayCheck::Missing => break Some(CaptureError::Sc("capture display configuration changed".into())),
                             }
                         }
                     }
@@ -145,6 +145,17 @@ pub(super) async fn run(
                 failure
             }
         };
+        if let Some(next) = rotated_display(display.id, &display, &error) {
+            tracing::info!(
+                display_id = next.id,
+                width = next.w_px,
+                height = next.h_px,
+                "display rotated; restarting capture"
+            );
+            display = next;
+            budget = RecoveryBudget::default();
+            continue;
+        }
         if !budget.retry(&error, started.elapsed()) {
             return Err(error);
         }
@@ -164,6 +175,39 @@ pub(super) async fn run(
             Ok(next) => display = next,
             Err(error) => return Err(CaptureError::Sc(error.to_string())),
         }
+    }
+}
+
+enum DisplayCheck {
+    Same,
+    Changed(DisplayInfo),
+    Missing,
+}
+
+fn display_check(id: u64, current: &DisplayInfo) -> DisplayCheck {
+    let Some(found) = removent_input::display_list()
+        .into_iter()
+        .find(|d| d.id == id)
+    else {
+        return DisplayCheck::Missing;
+    };
+    if found.w_px == current.w_px && found.h_px == current.h_px {
+        DisplayCheck::Same
+    } else {
+        DisplayCheck::Changed(found)
+    }
+}
+
+fn rotated_display(id: u64, current: &DisplayInfo, error: &CaptureError) -> Option<DisplayInfo> {
+    let CaptureError::Sc(msg) = error else {
+        return None;
+    };
+    if !msg.starts_with("display_rotated:") {
+        return None;
+    }
+    match display_check(id, current) {
+        DisplayCheck::Changed(next) => Some(next),
+        _ => None,
     }
 }
 

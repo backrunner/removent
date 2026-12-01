@@ -13,6 +13,22 @@ impl Harness {
         let cancel = CancellationToken::new();
         let mut driver = Driver::new(path.into(), true, existing);
         let tools = driver.tools(&cancel).unwrap();
+        let set_value = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "set_value")
+            .unwrap();
+        for field in ["pid", "window_id", "element_token", "value"] {
+            assert!(
+                set_value["input_schema"]["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|key| key == field),
+                "set_value schema omitted {field}"
+            );
+        }
         Self {
             driver,
             generation: tools["generation"].as_str().unwrap().into(),
@@ -77,6 +93,34 @@ fn isolated_chromium_tabs_are_opened_bound_and_closed() {
                 &h.generation,
                 DriverTool::BrowserOpenTab,
                 old_target.as_object().unwrap(),
+                &h.cancel
+            )
+            .unwrap_err()
+            .code,
+        "browser_target_unbound"
+    );
+    let (_, binding) = h.bind_isolated(pid);
+    let wrong_pid = json!({"pid":pid + 1,"window_id":window});
+    assert_eq!(
+        h.driver
+            .execute(
+                &h.generation,
+                DriverTool::GetBrowserState,
+                wrong_pid.as_object().unwrap(),
+                &h.cancel
+            )
+            .unwrap_err()
+            .code,
+        "browser_target_unbound"
+    );
+    assert_eq!(
+        h.driver
+            .execute(
+                &h.generation,
+                DriverTool::GetBrowserState,
+                json!({"target_id":binding["target_id"],"tab_id":binding["tabs"][0]["tab_id"]})
+                    .as_object()
+                    .unwrap(),
                 &h.cancel
             )
             .unwrap_err()
@@ -249,7 +293,17 @@ fn existing_profile_binding_keeps_the_original_browser_running() {
         json!({"target_id":bound["target_id"]}),
     );
     assert_ne!(opened["tab_id"], tab);
-    let unmanaged = json!({"target_id":opened["target_id"],"managed_tab_id":tab});
+    // Rechecking preparation for the same approved window preserves the
+    // ownership of tabs opened earlier in this driver generation.
+    h.call(
+        DriverTool::BrowserPrepare,
+        json!({"pid":pid,"window_id":window,"allow_foreground":true}),
+    );
+    let rebound = h.call(
+        DriverTool::GetBrowserState,
+        json!({"pid":pid,"window_id":window}),
+    );
+    let unmanaged = json!({"target_id":rebound["target_id"],"managed_tab_id":tab});
     assert_eq!(
         h.driver
             .execute(
@@ -264,7 +318,7 @@ fn existing_profile_binding_keeps_the_original_browser_running() {
     );
     let closed = h.call(
         DriverTool::BrowserCloseTab,
-        json!({"target_id":opened["target_id"],"managed_tab_id":opened["managed_tab_id"]}),
+        json!({"target_id":rebound["target_id"],"managed_tab_id":opened["managed_tab_id"]}),
     );
     assert_eq!(closed["status"], "ok");
     let after = h.call(

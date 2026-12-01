@@ -91,7 +91,7 @@ cat > "$BUNDLE/Contents/Info.plist" <<PLIST
     <key>NSScreenCaptureUsageDescription</key>
     <string>Removent needs Screen Recording permission to share your screen with peers you approve.</string>
     <key>NSAccessibilityUsageDescription</key>
-    <string>Removent needs Accessibility permission to inject keyboard and mouse input when this Mac is being controlled.</string>
+    <string>Removent needs Accessibility permission to inject keyboard and mouse input when this Mac is being controlled, and to capture system trackpad gestures inside a remote desktop window.</string>
 </dict>
 </plist>
 PLIST
@@ -99,7 +99,7 @@ PLIST
 # Localized permission prompts (Simplified Chinese).
 cat > "$BUNDLE/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<'STRINGS'
 "NSScreenCaptureUsageDescription" = "Removent 需要屏幕录制权限以向您批准的对方共享屏幕。";
-"NSAccessibilityUsageDescription" = "Removent 需要辅助功能权限以在本机被控制时注入键鼠输入。";
+"NSAccessibilityUsageDescription" = "Removent 需要辅助功能权限以在本机被控制时注入键鼠输入，并在远程桌面窗口内捕获系统触控板手势。";
 "NSLocalNetworkUsageDescription" = "Removent 需要访问本地网络以发现远程桌面服务，并连接您选择的设备。";
 STRINGS
 
@@ -112,7 +112,7 @@ if [ "${REMOVENT_BUNDLE_CUA_DRIVER:-0}" = 1 ] && [ -z "${REMOVENT_CUA_DRIVER_ARC
     export REMOVENT_CUA_DRIVER_ARCHIVE="$BUILD_ROOT/cua-driver.tar.gz"
     curl --fail --silent --show-error --location --retry 2 \
         --output "$REMOVENT_CUA_DRIVER_ARCHIVE" \
-        https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.53.0/cua-driver-rs-0.53.0-darwin-arm64.tar.gz
+        https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.70.5/cua-driver-rs-0.70.5-darwin-arm64.tar.gz
 fi
 python3 scripts/build/package_host.py "$BUNDLE" "$TARGET_DIR/release/removentd" "$BASE_VERSION" "$BUILD_VERSION"
 CUA_HELPER="$BUNDLE/Contents/Helpers/RemoventHost.app/Contents/MacOS/cua-driver"

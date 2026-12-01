@@ -80,7 +80,7 @@ async fn serve(connection: &Connection) -> anyhow::Result<()> {
     loop {
         let line = tokio::select! {
             line = receiver.recv() => line,
-            _ = connection.wait_for_owned_close() => {
+            _ = connection.wait_for_close() => {
                 output.write(json!({"status":"disconnected"})).await?;
                 return Ok(());
             }
@@ -100,14 +100,7 @@ async fn serve(connection: &Connection) -> anyhow::Result<()> {
             Err(error) => Err(error),
             Ok(()) => match connection.call(&request).await {
                 Ok(response) => response.result,
-                Err(_) if request.command.mutates() => Err(Failure::new(
-                    "outcome_unknown",
-                    "Transport interrupted; do not repeat a mutation with a new operation ID",
-                )),
-                Err(_) => Err(Failure::new(
-                    "unavailable",
-                    "Cannot read the remote automation response",
-                )),
+                Err(_) => Err(Failure::transport_interrupted(&request.command)),
             },
         };
         output

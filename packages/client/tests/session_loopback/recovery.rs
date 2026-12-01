@@ -46,6 +46,7 @@ async fn resume_rejected_falls_back_to_full_negotiation() {
             video_fps: 30,
             input_sink: None,
             local_clip: None,
+            mobile_host: false,
         };
         // First connection: pairing + admission (auto-allow) → the peer becomes trusted.
         let incoming1 = ep_server.accept().await.expect("incoming1");

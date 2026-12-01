@@ -205,6 +205,8 @@ pub(super) async fn run_client(
     };
     // Frame bridge: install the channel before telling the UI to open the viewer
     // (eliminates the race of not being able to take rx).
+    attempt.set_mobile_host(session.is_mobile_host());
+    attempt.set_trackpad_gestures(session.supports_trackpad_gestures());
     let ftx = attempt.publish(
         session.input_tx.clone(),
         format!("{:?}", session.negotiated.video.codec),

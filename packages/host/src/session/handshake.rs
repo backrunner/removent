@@ -53,20 +53,29 @@ pub async fn serve_connection(
     interactions: HostInteractions,
     main_display: removent_proto::DisplayInfo,
 ) -> Result<ServedConnection, HostError> {
-    serve_connection_with_display(conn, identity, peers, cfg, interactions, || async {
-        Ok(main_display)
-    })
+    serve_connection_with_display(
+        conn,
+        identity,
+        peers,
+        cfg,
+        interactions,
+        cfg!(any(target_os = "macos", target_os = "linux", windows)),
+        || async { Ok(main_display) },
+    )
     .await
 }
 
-/// Real capture resolves its display only after authentication and admission.
+/// Resolve the capture display after authentication and admission. Advertise
+/// the automation protocol only for a host with a backend. The control pump
+/// independently enforces the input capability and per-certificate grant.
 /// The provider may wake the display and wait for WindowServer to expose it.
-pub(crate) async fn serve_connection_with_display<F, Fut>(
+pub async fn serve_connection_with_display<F, Fut>(
     conn: RvpConnection,
     identity: &DeviceIdentity,
     peers: &mut PeersStore,
     cfg: &HostConfig,
     interactions: HostInteractions,
+    automation_supported: bool,
     prepare_display: F,
 ) -> Result<ServedConnection, HostError>
 where
@@ -117,20 +126,10 @@ where
             *resume_verdict.lock().unwrap() = verdict;
             HandshakeServer {
                 proto_version: PROTO_VERSION,
-                // File-transfer/two-way-audio/hdr remain unimplemented; the
-                // software AV1 codec is available on every build and is still
-                // opt-in during negotiation.
-                feature_bits: removent_proto::feature_bits::SOFTWARE_AV1
-                    | removent_proto::feature_bits::AUTH_METHODS
-                    | removent_proto::feature_bits::SYSTEM_ACCOUNT_AUTH
-                    | removent_proto::feature_bits::DYNAMIC_VIDEO
-                    | if cfg!(target_os = "macos") {
-                        removent_proto::feature_bits::AUTOMATION_HANDOVER
-                            | removent_proto::feature_bits::AUTOMATION
-                            | removent_proto::feature_bits::AUTOMATION_DRIVER
-                    } else {
-                        0
-                    },
+                feature_bits: super::negotiation::server_feature_bits(
+                    cfg.mobile_host,
+                    automation_supported,
+                ),
                 device_name: cfg.device_name.clone(),
                 // Honest resume verdict (§7.4): Some(true) only when the presented token
                 // validated; Some(false) tells the client to fall back to full

@@ -189,7 +189,7 @@ pub fn spawn_control_pump(
                                     }
                                 }
                                 ControlMsg::FrameGeometry { width, height } => {
-                                    if (2..=MAX_CAPTURE_W).contains(&width) && (2..=MAX_CAPTURE_H).contains(&height) {
+                                    if valid_capture_geometry(width, height) {
                                         if let Some(old) = input_geometry.replace((width, height)) {
                                             cleanup.tracker.rescale_position(old, (width, height));
                                         }
@@ -269,6 +269,99 @@ pub fn spawn_control_pump(
                                         && let Err(e) = input.scroll(display_id, dx_mm, dy_mm, phase)
                                     {
                                         note_inject_err("scroll", e);
+                                    }
+                                }
+                                ControlMsg::TouchEvent { phase, points } => {
+                                    if !deps.caps.input {
+                                        tracing::warn!("touch event from client without input cap, ignored");
+                                        continue;
+                                    }
+                                    if points.len() > removent_proto::MAX_TOUCH_POINTS
+                                        || (points.is_empty() && phase != removent_proto::TouchPhase::Cancel)
+                                    {
+                                        continue;
+                                    }
+                                    let bypass = matches!(
+                                        phase,
+                                        removent_proto::TouchPhase::Up | removent_proto::TouchPhase::Cancel
+                                    );
+                                    if !bypass {
+                                        if phase == removent_proto::TouchPhase::Down {
+                                            if !transition_bucket.try_take() {
+                                                tracing::warn!("input transition rate limit exceeded, closing session");
+                                                break;
+                                            }
+                                        } else if !input_bucket.try_take() {
+                                            continue;
+                                        }
+                                    }
+                                    let mut next_input = cleanup.tracker.clone();
+                                    next_input.note_touch(phase, &points);
+                                    let Ok(_manual) = begin_manual(&deps.automation, next_input.has_held_input()).await else { break; };
+                                    cleanup.tracker = next_input;
+                                    if let Some(input) = deps.input.as_ref()
+                                        && let Err(e) = input.touch(phase, &points)
+                                    {
+                                        note_inject_err("touch", e);
+                                    }
+                                }
+                                ControlMsg::SystemAction { action } => {
+                                    if !deps.caps.input {
+                                        tracing::warn!("system action from client without input cap, ignored");
+                                        continue;
+                                    }
+                                    if !transition_bucket.try_take() {
+                                        tracing::warn!("input transition rate limit exceeded, closing session");
+                                        break;
+                                    }
+                                    let Ok(_manual) = begin_manual(&deps.automation, cleanup.tracker.has_held_input()).await else { break; };
+                                    if let Some(input) = deps.input.as_ref()
+                                        && let Err(e) = input.system_action(action)
+                                    {
+                                        note_inject_err("system_action", e);
+                                    }
+                                }
+                                ControlMsg::TrackpadGesture {
+                                    display_id,
+                                    kind,
+                                    phase,
+                                    delta,
+                                    velocity,
+                                } => {
+                                    if !deps.caps.input {
+                                        tracing::warn!("trackpad gesture from client without input cap, ignored");
+                                        continue;
+                                    }
+                                    if !delta.is_finite() || !velocity.is_finite() {
+                                        continue;
+                                    }
+                                    let is_discrete = matches!(
+                                        kind,
+                                        removent_proto::GestureKind::SmartZoom
+                                            | removent_proto::GestureKind::NavigateHorizontal
+                                    );
+                                    if is_discrete {
+                                        if !transition_bucket.try_take() {
+                                            tracing::warn!("input transition rate limit exceeded, closing session");
+                                            break;
+                                        }
+                                    } else if !matches!(
+                                        phase,
+                                        removent_proto::GesturePhase::Ended
+                                            | removent_proto::GesturePhase::Cancelled
+                                    ) && !input_bucket.try_take()
+                                    {
+                                        tracing::warn!("input rate limit exceeded, dropping gesture event");
+                                        continue;
+                                    }
+                                    let mut next_input = cleanup.tracker.clone();
+                                    next_input.note_gesture(display_id, kind, phase);
+                                    let Ok(_manual) = begin_manual(&deps.automation, next_input.has_held_input()).await else { break; };
+                                    cleanup.tracker = next_input;
+                                    if let Some(input) = deps.input.as_ref()
+                                        && let Err(e) = input.gesture(display_id, kind, phase, delta, velocity)
+                                    {
+                                        note_inject_err("gesture", e);
                                     }
                                 }
                                 ControlMsg::ClipboardSync { seq, format, data } => {
@@ -400,5 +493,27 @@ async fn begin_manual(
             tracing::warn!("native action did not stop for manual takeover; closing session");
         }),
         None => Ok(None),
+    }
+}
+
+fn valid_capture_geometry(width: u32, height: u32) -> bool {
+    width >= 2
+        && height >= 2
+        && width.max(height) <= MAX_CAPTURE_W
+        && width.min(height) <= MAX_CAPTURE_H
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::valid_capture_geometry;
+
+    #[test]
+    fn frame_geometry_accepts_portrait_and_landscape_and_rejects_oversized() {
+        assert!(valid_capture_geometry(1440, 3200));
+        assert!(valid_capture_geometry(2160, 3840));
+        assert!(valid_capture_geometry(3840, 2160));
+        assert!(!valid_capture_geometry(1, 1000));
+        assert!(!valid_capture_geometry(3000, 3000));
+        assert!(!valid_capture_geometry(1080, 4096));
     }
 }

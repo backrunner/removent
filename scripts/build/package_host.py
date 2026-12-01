@@ -16,13 +16,13 @@ host = app / 'Contents/Helpers/RemoventHost.app'
 (host / 'Contents/Resources/zh-Hans.lproj').mkdir(parents=True)
 shutil.copy2(executable, host / 'Contents/MacOS/removentd')
 if archive := os.environ.get('REMOVENT_CUA_DRIVER_ARCHIVE'):
-    expected = '9ab4b8cff7f0a72804a0ae7c17c0f8dad40e7c7b032a9099929da5d5c6648c54'
+    expected = '3b0d65c38e43c7e9b57a6306973667b2d74483757fc9d6019b8bf6c0464693cd'
     with open(archive, 'rb') as source:
         if hashlib.file_digest(source, 'sha256').hexdigest() != expected:
-            raise ValueError('Cua Driver archive does not match the pinned 0.53.0 SHA-256')
+            raise ValueError('Cua Driver archive does not match the pinned 0.70.5 SHA-256')
         source.seek(0)
         with tarfile.open(fileobj=source, mode='r:gz') as package:
-            root = 'cua-driver-rs-0.53.0-darwin-arm64'
+            root = 'cua-driver-rs-0.70.5-darwin-arm64'
             for filename, target in [
                 ('cua-driver', host / 'Contents/MacOS/cua-driver'),
                 ('LICENSE', host / 'Contents/Resources/CuaDriver-LICENSE.txt'),

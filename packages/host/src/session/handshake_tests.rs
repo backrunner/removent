@@ -50,6 +50,7 @@ async fn display_is_prepared_after_admission_including_resume() {
             video_fps: 30,
             input_sink: None,
             local_clip: None,
+            mobile_host: false,
         };
         let fp = hex::encode(host.peer_fingerprint().unwrap());
         let token = [62; 16];
@@ -83,6 +84,7 @@ async fn display_is_prepared_after_admission_including_resume() {
                     show_pairing_pin: Box::new(|_| panic!("no pairing expected")),
                     admission_prompt: Box::new(|_, _| Box::pin(async { false })),
                 },
+                false,
                 || async move {
                     prepared.fetch_add(1, Ordering::SeqCst);
                     if missing {
@@ -120,6 +122,13 @@ async fn display_is_prepared_after_admission_including_resume() {
             })
             .await
             .unwrap();
+        assert_eq!(
+            hello.feature_bits
+                & (removent_proto::feature_bits::AUTOMATION
+                    | removent_proto::feature_bits::AUTOMATION_HANDOVER
+                    | removent_proto::feature_bits::AUTOMATION_DRIVER),
+            0
+        );
         if let Some(quality) = quality {
             assert_ne!(
                 hello.feature_bits & removent_proto::feature_bits::DYNAMIC_VIDEO,

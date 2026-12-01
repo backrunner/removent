@@ -135,12 +135,12 @@ async fn native_automation_rvp_local_os_tap_preserves_external_hold() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an unlocked macOS GUI, Accessibility and Input Monitoring permissions"]
-async fn native_automation_rvp_secure_input_revokes_session() {
+async fn native_automation_rvp_secure_input_pauses_and_recovers() {
     let receiver = Receiver::start().await;
     let f = fixture_with_native(true, true).await;
     native_ready(&f).await;
     receiver.command("secure_on").await;
-    let status = status_when(&f, |s| s["local_input_monitor"]["state"] == "unavailable").await;
+    let status = status_when(&f, |s| s["local_input_monitor"]["state"] == "paused").await;
     assert_eq!(status["local_input_monitor"]["reason"], "secure_input");
     let revision = status["revision"].as_u64();
     assert_eq!(
@@ -171,12 +171,22 @@ async fn native_automation_rvp_secure_input_revokes_session() {
     );
     rpc(&f, Command::State {}, None).await.unwrap();
     receiver.command("secure_off").await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let status = rpc(&f, Command::ControlStatus {}, None).await.unwrap();
-    assert_eq!(status["local_input_monitor"]["reason"], "secure_input");
-    assert_eq!(status["can_resume"], false);
+    let recovered = status_when(&f, |s| s["local_input_monitor"]["state"] == "ready").await;
+    assert_eq!(recovered["mode"], "manual");
+    assert!(!recovered["revision"].is_null());
+    tokio::time::sleep(Duration::from_millis(520)).await;
+    let resumed = rpc(
+        &f,
+        Command::ResumeControl {
+            revision: recovered["revision"].as_u64().unwrap(),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed["mode"], "automation");
     eprintln!(
-        "Native secure-input acceptance: OS transition revokes mutation and resume, retains reads, and never silently re-enables the session"
+        "Native secure-input acceptance: OS transition pauses mutation and resume, retains reads, and recovers cleanly once secure input clears"
     );
 }
 

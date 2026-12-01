@@ -23,6 +23,14 @@ pub struct Cancel {
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct Observe {
+    pub session_id: String,
+    /// Unique per read-only observation in this session.
+    pub operation_id: String,
+    pub command: Command,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Computer {
     pub session_id: String,
     /// Unique per operation in this session. Reuse the same ID only to recover the same operation's result.
@@ -33,6 +41,14 @@ pub struct Computer {
     pub command: Command,
 }
 fn tool<T: JsonSchema>(name: &'static str, description: &'static str, read_only: bool) -> Tool {
+    tool_with_world::<T>(name, description, read_only, true)
+}
+fn tool_with_world<T: JsonSchema>(
+    name: &'static str,
+    description: &'static str,
+    read_only: bool,
+    open_world: bool,
+) -> Tool {
     let schema = serde_json::to_value(schemars::schema_for!(T))
         .unwrap()
         .as_object()
@@ -44,7 +60,7 @@ fn tool<T: JsonSchema>(name: &'static str, description: &'static str, read_only:
             .read_only(read_only)
             .destructive(!read_only)
             .idempotent(read_only)
-            .open_world(true),
+            .open_world(open_world),
     );
     tool
 }
@@ -73,6 +89,12 @@ pub fn all() -> Vec<Tool> {
         tool::<Cancel>(
             "removent_cancel",
             "Cancel a pending computer operation. Earlier input may already have been applied; observe the remote state before continuing.",
+            false,
+        ),
+        tool_with_world::<Observe>(
+            "removent_observe",
+            "Read-only observation of a connected remote computer (capabilities, control_status, state, screenshot, snapshot, driver_tools, check_permissions, list_apps, list_windows, get_window_state, get_browser_state, verify_state). Never mutates remote state or triggers human-takeover revision checks; use computer for any mutation.",
+            true,
             false,
         ),
         tool::<Computer>(

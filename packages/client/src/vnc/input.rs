@@ -1,6 +1,6 @@
 use super::framebuffer::write_framebuffer_request;
 use super::{FrameSignal, FrameSize};
-use removent_proto::{ControlMsg, KeyKind, KeyModifiers};
+use removent_proto::{ControlMsg, GestureKind, GesturePhase, KeyKind, KeyModifiers};
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
@@ -20,7 +20,13 @@ pub(super) async fn write_commands(
             biased;
             cmd = cmd_rx.recv(), if burst < 32 => {
                 let Some(cmd) = cmd else { break };
-                let is_input = matches!(cmd.message, ControlMsg::MouseEvent { .. } | ControlMsg::KeyEvent { .. } | ControlMsg::ScrollEvent { .. });
+                let is_input = matches!(
+                    cmd.message,
+                    ControlMsg::MouseEvent { .. }
+                        | ControlMsg::KeyEvent { .. }
+                        | ControlMsg::ScrollEvent { .. }
+                        | ControlMsg::TrackpadGesture { .. }
+                );
                 write_with_timeout(write_command(&mut stream, cmd.message, &mut input)).await?;
                 cmd_rx.record_sent(cmd.queued_at, is_input);
                 burst += 1;
@@ -52,12 +58,81 @@ async fn write_with_timeout(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "VNC input write timed out"))?
 }
 
+const MAGNIFY_STEP_THRESHOLD: f32 = 0.08;
+const DOCK_PROGRESS_THRESHOLD: f32 = 0.35;
+const DOCK_VELOCITY_THRESHOLD: f32 = 0.5;
+
 #[derive(Default)]
 struct InputState {
     last_x: u16,
     last_y: u16,
     buttons: u8,
     pressed_keys: HashMap<u16, u32>,
+    magnify_residual: f32,
+    dock_kind: Option<GestureKind>,
+    dock_accum: f32,
+    dock_fired: bool,
+}
+
+impl InputState {
+    fn has_keysym(&self, keysym: u32) -> bool {
+        self.pressed_keys.values().any(|&k| k == keysym)
+    }
+
+    fn reset_dock(&mut self) {
+        self.dock_kind = None;
+        self.dock_accum = 0.0;
+        self.dock_fired = false;
+    }
+}
+
+async fn write_rfb_key(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    keysym: u32,
+    down: bool,
+) -> io::Result<()> {
+    let mut msg = [0u8; 8];
+    msg[0] = 4;
+    msg[1] = u8::from(down);
+    msg[4..8].copy_from_slice(&keysym.to_be_bytes());
+    stream.write_all(&msg).await
+}
+
+async fn write_rfb_wheel(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    input: &InputState,
+    button: u8,
+) -> io::Result<()> {
+    let mut down = [0u8; 6];
+    down[0] = 5;
+    down[1] = input.buttons | button;
+    down[2..4].copy_from_slice(&input.last_x.to_be_bytes());
+    down[4..6].copy_from_slice(&input.last_y.to_be_bytes());
+    let mut up = down;
+    up[1] = input.buttons;
+    stream.write_all(&down).await?;
+    stream.write_all(&up).await
+}
+
+async fn write_rfb_combo(
+    stream: &mut (impl tokio::io::AsyncWrite + Unpin),
+    input: &InputState,
+    mods: &[u32],
+    key: u32,
+) -> io::Result<()> {
+    let mut held = Vec::with_capacity(mods.len());
+    for &m in mods {
+        if !input.has_keysym(m) {
+            write_rfb_key(stream, m, true).await?;
+            held.push(m);
+        }
+    }
+    write_rfb_key(stream, key, true).await?;
+    write_rfb_key(stream, key, false).await?;
+    for m in held.into_iter().rev() {
+        write_rfb_key(stream, m, false).await?;
+    }
+    Ok(())
 }
 
 async fn write_command(
@@ -91,15 +166,7 @@ async fn write_command(
                     continue;
                 }
                 let button = if delta < 0.0 { negative } else { positive };
-                let mut down = [0u8; 6];
-                down[0] = 5;
-                down[1] = input.buttons | button;
-                down[2..4].copy_from_slice(&input.last_x.to_be_bytes());
-                down[4..6].copy_from_slice(&input.last_y.to_be_bytes());
-                let mut up = down;
-                up[1] = input.buttons;
-                stream.write_all(&down).await?;
-                stream.write_all(&up).await?;
+                write_rfb_wheel(stream, input, button).await?;
             }
             Ok(())
         }
@@ -148,6 +215,109 @@ async fn write_command(
                 stream.write_all(&msg).await?;
             }
             Ok(())
+        }
+        ControlMsg::TrackpadGesture {
+            kind,
+            phase,
+            delta,
+            velocity,
+            ..
+        } => {
+            if !delta.is_finite() || !velocity.is_finite() {
+                return Ok(());
+            }
+            match kind {
+                GestureKind::Magnify => match phase {
+                    GesturePhase::Began => {
+                        input.magnify_residual = delta;
+                        Ok(())
+                    }
+                    GesturePhase::Changed => {
+                        input.magnify_residual += delta;
+                        let notches =
+                            (input.magnify_residual / MAGNIFY_STEP_THRESHOLD).trunc() as i32;
+                        if notches == 0 {
+                            return Ok(());
+                        }
+                        input.magnify_residual -= (notches as f32) * MAGNIFY_STEP_THRESHOLD;
+                        let ctrl = 0xffe3;
+                        let had_ctrl = input.has_keysym(ctrl);
+                        if !had_ctrl {
+                            write_rfb_key(stream, ctrl, true).await?;
+                        }
+                        let button = if notches > 0 { 8 } else { 16 };
+                        for _ in 0..notches.unsigned_abs().min(16) {
+                            write_rfb_wheel(stream, input, button).await?;
+                        }
+                        if !had_ctrl {
+                            write_rfb_key(stream, ctrl, false).await?;
+                        }
+                        Ok(())
+                    }
+                    GesturePhase::Ended | GesturePhase::Cancelled => {
+                        input.magnify_residual = 0.0;
+                        Ok(())
+                    }
+                },
+                GestureKind::NavigateHorizontal if phase == GesturePhase::Ended && delta != 0.0 => {
+                    let arrow = if delta < 0.0 { 0xff51 } else { 0xff53 };
+                    write_rfb_combo(stream, input, &[0xffe9], arrow).await
+                }
+                GestureKind::DockHorizontal | GestureKind::DockVertical => {
+                    if input.dock_kind.is_some_and(|prev| prev != kind) {
+                        input.reset_dock();
+                    }
+                    let dir = match phase {
+                        GesturePhase::Began => {
+                            input.dock_kind = Some(kind);
+                            input.dock_accum = delta;
+                            input.dock_fired = false;
+                            return Ok(());
+                        }
+                        GesturePhase::Changed => {
+                            if input.dock_kind.is_none() {
+                                input.dock_kind = Some(kind);
+                            }
+                            input.dock_accum += delta;
+                            if input.dock_fired || input.dock_accum.abs() < DOCK_PROGRESS_THRESHOLD
+                            {
+                                return Ok(());
+                            }
+                            input.dock_fired = true;
+                            input.dock_accum
+                        }
+                        GesturePhase::Ended => {
+                            input.dock_accum += delta;
+                            let fired = input.dock_fired;
+                            let accum = input.dock_accum;
+                            input.reset_dock();
+                            if fired {
+                                return Ok(());
+                            }
+                            if accum.abs() >= 0.05 {
+                                accum
+                            } else if velocity.abs() >= DOCK_VELOCITY_THRESHOLD {
+                                velocity
+                            } else {
+                                return Ok(());
+                            }
+                        }
+                        GesturePhase::Cancelled => {
+                            input.reset_dock();
+                            return Ok(());
+                        }
+                    };
+                    let key = match (kind, dir > 0.0) {
+                        (GestureKind::DockHorizontal, true) if dir != 0.0 => 0xff53,
+                        (GestureKind::DockHorizontal, false) if dir != 0.0 => 0xff51,
+                        (GestureKind::DockVertical, true) if dir != 0.0 => 0xff52,
+                        (GestureKind::DockVertical, false) if dir != 0.0 => 0xff54,
+                        _ => return Ok(()),
+                    };
+                    write_rfb_combo(stream, input, &[0xffe3], key).await
+                }
+                _ => Ok(()),
+            }
         }
         _ => Ok(()),
     }
@@ -281,169 +451,4 @@ fn modifier_for_vk(vk: u16) -> Option<KeyModifiers> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::AsyncReadExt;
-
-    #[test]
-    fn unicode_and_named_keys_use_x11_encoding() {
-        let mods = KeyModifiers::empty();
-        assert_eq!(keysym_for_key(u16::MAX, mods, Some('中')), 0x0100_4e2d);
-        assert_eq!(keysym_for_key(u16::MAX, mods, Some('😀')), 0x0101_f600);
-        assert_eq!(keysym_for_key(0x0e, mods, Some('é')), 0xe9);
-        assert_eq!(keysym_for_key(0x24, mods, Some('\r')), 0xff0d);
-        assert_eq!(keysym_for_key(0x7b, mods, Some('\u{f702}')), 0xff51);
-    }
-
-    #[tokio::test]
-    async fn release_and_repeat_keep_original_keysym_after_modifiers_change() {
-        for (vk, character, expected) in [(0x00, 'A', 0x41u32), (0x0e, '中', 0x0100_4e2d)] {
-            let mut input = InputState::default();
-            let mut bytes = Vec::new();
-            for (kind, modifiers, unicode) in [
-                (KeyKind::Down, KeyModifiers::SHIFT, Some(character)),
-                (KeyKind::Down, KeyModifiers::empty(), Some('a')),
-                (KeyKind::Up, KeyModifiers::empty(), None),
-            ] {
-                write_command(
-                    &mut bytes,
-                    ControlMsg::KeyEvent {
-                        vk_code: vk,
-                        modifiers,
-                        kind,
-                        unicode,
-                    },
-                    &mut input,
-                )
-                .await
-                .unwrap();
-            }
-            assert_eq!(bytes.len(), 24);
-            for (packet, down) in bytes.as_chunks::<8>().0.iter().zip([1, 1, 0]) {
-                assert_eq!(packet[1], down);
-                assert_eq!(&packet[4..], &expected.to_be_bytes());
-            }
-            assert!(input.pressed_keys.is_empty());
-        }
-    }
-
-    #[tokio::test]
-    async fn unicode_only_text_completes_each_character_without_keyup() {
-        let mut input = InputState::default();
-        let mut bytes = Vec::new();
-        for character in ['中', '文'] {
-            write_command(
-                &mut bytes,
-                ControlMsg::KeyEvent {
-                    vk_code: u16::MAX,
-                    modifiers: KeyModifiers::empty(),
-                    kind: KeyKind::Down,
-                    unicode: Some(character),
-                },
-                &mut input,
-            )
-            .await
-            .unwrap();
-        }
-        assert_eq!(bytes.len(), 32);
-        for (pair, expected) in bytes
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .zip([0x0100_4e2du32, 0x0100_6587])
-        {
-            assert_eq!(pair[1], 1);
-            assert_eq!(pair[9], 0);
-            assert_eq!(&pair[4..8], &expected.to_be_bytes());
-            assert_eq!(&pair[12..16], &expected.to_be_bytes());
-        }
-        assert!(input.pressed_keys.is_empty());
-    }
-
-    #[tokio::test]
-    async fn scrolling_preserves_held_buttons_on_both_axes() {
-        for (buttons, held, kind) in [
-            (1, 1, removent_proto::MouseKind::LeftDown),
-            (2, 4, removent_proto::MouseKind::RightDown),
-            (4, 2, removent_proto::MouseKind::MiddleDown),
-            (3, 5, removent_proto::MouseKind::RightDown),
-        ] {
-            let mut input = InputState::default();
-            let mut bytes = Vec::new();
-            write_command(
-                &mut bytes,
-                ControlMsg::MouseEvent {
-                    display_id: 0,
-                    x_px: 10.,
-                    y_px: 20.,
-                    buttons,
-                    kind,
-                },
-                &mut input,
-            )
-            .await
-            .unwrap();
-            bytes.clear();
-            write_command(
-                &mut bytes,
-                ControlMsg::ScrollEvent {
-                    display_id: 0,
-                    dx_mm: 3.,
-                    dy_mm: -3.,
-                    phase: removent_proto::ScrollPhase::Changed,
-                },
-                &mut input,
-            )
-            .await
-            .unwrap();
-            assert_eq!(bytes.len(), 24);
-            for (packet, mask) in
-                bytes
-                    .as_chunks::<6>()
-                    .0
-                    .iter()
-                    .zip([held | 8, held, held | 64, held])
-            {
-                assert_eq!(*packet, [5, mask, 0, 10, 0, 20]);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn scroll_direction_is_encoded_as_rfb_button_four_or_five() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (mut server, _) = listener.accept().await.unwrap();
-        let (_, mut writer) = client.into_split();
-        let mut input = InputState {
-            last_x: 10,
-            last_y: 20,
-            ..Default::default()
-        };
-        for (delta, button) in [(-3., 8), (3., 16)] {
-            write_command(
-                &mut writer,
-                ControlMsg::ScrollEvent {
-                    display_id: 0,
-                    dx_mm: 0.,
-                    dy_mm: delta,
-                    phase: removent_proto::ScrollPhase::Changed,
-                },
-                &mut input,
-            )
-            .await
-            .unwrap();
-            let mut bytes = [0; 12];
-            tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                server.read_exact(&mut bytes),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert_eq!(bytes, [5, button, 0, 10, 0, 20, 5, 0, 0, 10, 0, 20]);
-        }
-    }
-}
+mod tests;

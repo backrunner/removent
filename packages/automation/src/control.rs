@@ -18,6 +18,7 @@ enum Monitor {
     NotRequired,
     Starting(Instant),
     Ready(Instant),
+    SecureInput(Instant),
     Unavailable(&'static str),
 }
 impl Monitor {
@@ -30,7 +31,10 @@ impl Monitor {
             Self::NotRequired => ("not_enabled", None),
             Self::Starting(_) => ("starting", None),
             Self::Ready(at) if at.elapsed() <= MONITOR_MAX_AGE => ("ready", None),
-            Self::Ready(_) => ("unavailable", Some("monitor_unresponsive")),
+            Self::SecureInput(at) if at.elapsed() <= MONITOR_MAX_AGE => {
+                ("paused", Some("secure_input"))
+            }
+            Self::Ready(_) | Self::SecureInput(_) => ("unavailable", Some("monitor_unresponsive")),
             Self::Unavailable(reason) => ("unavailable", Some(*reason)),
         };
         json!({"state":state,"reason":reason})
@@ -110,6 +114,54 @@ impl Control {
         }
         false
     }
+    /// Temporarily suspend mutations while macOS Secure Input is active,
+    /// and recover to `Ready` (staying paused for explicit `resume_control`)
+    /// once Secure Input clears.
+    pub fn monitor_secure_input(&self, active: bool, held: LocalHeld) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if active {
+            match state.monitor {
+                Monitor::Unavailable(_) | Monitor::NotRequired => return false,
+                Monitor::Starting(at) if at.elapsed() > HANDOVER_TIMEOUT => {
+                    state.monitor = Monitor::Unavailable("startup_timeout");
+                    self.pause(&mut state, "monitor");
+                    return false;
+                }
+                Monitor::SecureInput(at) if at.elapsed() <= MONITOR_MAX_AGE => {
+                    state.monitor = Monitor::SecureInput(Instant::now());
+                    return true;
+                }
+                Monitor::Starting(_) | Monitor::Ready(_) | Monitor::SecureInput(_) => {
+                    state.monitor = Monitor::SecureInput(Instant::now());
+                    state.local_held = held.held();
+                    state.local_state = held;
+                    self.pause(&mut state, "secure_input");
+                    return true;
+                }
+            }
+        }
+        match state.monitor {
+            Monitor::SecureInput(at) if at.elapsed() <= MONITOR_MAX_AGE => {
+                state.monitor = Monitor::Ready(Instant::now());
+                state.local_held = held.held();
+                state.local_state = held;
+                state.revision += 1;
+                state.last_manual = Some(Instant::now());
+                self.revised.notify_one();
+                true
+            }
+            Monitor::SecureInput(_) => {
+                state.monitor = Monitor::Unavailable("monitor_unresponsive");
+                self.pause(&mut state, "monitor");
+                false
+            }
+            Monitor::Ready(at) if at.elapsed() <= MONITOR_MAX_AGE => {
+                state.monitor = Monitor::Ready(Instant::now());
+                true
+            }
+            _ => false,
+        }
+    }
     pub fn monitor_failed(&self, reason: &'static str) {
         let mut state = self.state.lock().unwrap();
         if matches!(state.monitor, Monitor::Unavailable(_)) {
@@ -120,7 +172,8 @@ impl Control {
     }
     pub fn expire_monitor(&self) -> bool {
         let mut state = self.state.lock().unwrap();
-        if matches!(state.monitor, Monitor::Ready(at) if at.elapsed() > MONITOR_MAX_AGE) {
+        if matches!(state.monitor, Monitor::Ready(at) | Monitor::SecureInput(at) if at.elapsed() > MONITOR_MAX_AGE)
+        {
             state.monitor = Monitor::Unavailable("monitor_unresponsive");
             self.pause(&mut state, "monitor");
         }

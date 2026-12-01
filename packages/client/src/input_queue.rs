@@ -2,7 +2,7 @@
 //! pointer motion with identical button state may be replaced; transitions,
 //! scrolls, geometry, and the final pointer position retain their FIFO order.
 
-use removent_proto::{ControlMsg, MouseKind};
+use removent_proto::{ControlMsg, GesturePhase, MouseKind, TouchPhase};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -67,17 +67,17 @@ impl InputSender {
         if !state.receiver_alive {
             return Err(TrySendError::Closed(message));
         }
-        if state
-            .queue
-            .back()
-            .is_some_and(|last| can_replace(&last.message, &message))
-        {
-            *state.queue.back_mut().unwrap() = PendingInput {
-                message,
-                queued_at: Instant::now(),
-            };
-            state.coalesced += 1;
-        } else {
+        let mut pending = Some(message);
+        if let Some(last) = state.queue.back_mut() {
+            match try_coalesce(&mut last.message, pending.take().unwrap()) {
+                Ok(()) => {
+                    last.queued_at = Instant::now();
+                    state.coalesced += 1;
+                }
+                Err(msg) => pending = Some(msg),
+            }
+        }
+        if let Some(message) = pending {
             if state.queue.len() == CAPACITY {
                 return Err(TrySendError::Full(message));
             }
@@ -201,8 +201,60 @@ fn motion(message: &ControlMsg) -> Option<(u64, u8, MouseKind)> {
     }
 }
 
+fn try_coalesce(previous: &mut ControlMsg, next: ControlMsg) -> Result<(), ControlMsg> {
+    if can_replace(previous, &next) {
+        *previous = next;
+        return Ok(());
+    }
+    if let (
+        ControlMsg::TrackpadGesture {
+            display_id: pd,
+            kind: pk,
+            phase: GesturePhase::Changed,
+            delta: p_delta,
+            velocity: p_vel,
+        },
+        ControlMsg::TrackpadGesture {
+            display_id: nd,
+            kind: nk,
+            phase: GesturePhase::Changed,
+            delta: n_delta,
+            velocity: n_vel,
+        },
+    ) = (&mut *previous, &next)
+        && pd == nd
+        && pk == nk
+    {
+        *p_delta += *n_delta;
+        *p_vel = *n_vel;
+        return Ok(());
+    }
+    Err(next)
+}
+
 fn can_replace(previous: &ControlMsg, next: &ControlMsg) -> bool {
-    motion(previous).is_some_and(|state| Some(state) == motion(next))
+    if motion(previous).is_some_and(|state| Some(state) == motion(next)) {
+        return true;
+    }
+    match (previous, next) {
+        (
+            ControlMsg::TouchEvent {
+                phase: TouchPhase::Move,
+                points: prev_pts,
+            },
+            ControlMsg::TouchEvent {
+                phase: TouchPhase::Move,
+                points: next_pts,
+            },
+        ) => {
+            prev_pts.len() == next_pts.len()
+                && prev_pts
+                    .iter()
+                    .zip(next_pts.iter())
+                    .all(|(a, b)| a.id == b.id)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -316,6 +368,125 @@ mod tests {
         assert!(matches!(
             tx.try_send(key(KeyKind::Up)),
             Err(TrySendError::Closed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn touch_move_coalesces_while_down_up_and_system_action_are_barriers() {
+        use removent_proto::{SystemAction, TouchPoint};
+        let (tx, mut rx) = channel();
+        let pt = |id, x| TouchPoint {
+            id,
+            x_norm: x,
+            y_norm: 1000,
+            pressure: 100,
+        };
+        tx.try_send(ControlMsg::TouchEvent {
+            phase: TouchPhase::Down,
+            points: vec![pt(1, 100)],
+        })
+        .unwrap();
+        for x in 200..=205 {
+            tx.try_send(ControlMsg::TouchEvent {
+                phase: TouchPhase::Move,
+                points: vec![pt(1, x)],
+            })
+            .unwrap();
+        }
+        tx.try_send(ControlMsg::SystemAction {
+            action: SystemAction::Back,
+        })
+        .unwrap();
+        tx.try_send(ControlMsg::TouchEvent {
+            phase: TouchPhase::Up,
+            points: vec![pt(1, 205)],
+        })
+        .unwrap();
+        assert_eq!(tx.snapshot().coalesced, 5);
+        assert!(matches!(
+            rx.recv().await.unwrap().message,
+            ControlMsg::TouchEvent {
+                phase: TouchPhase::Down,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rx.recv().await.unwrap().message,
+            ControlMsg::TouchEvent { phase: TouchPhase::Move, points } if points[0].x_norm == 205
+        ));
+        assert!(matches!(
+            rx.recv().await.unwrap().message,
+            ControlMsg::SystemAction {
+                action: SystemAction::Back
+            }
+        ));
+        assert!(matches!(
+            rx.recv().await.unwrap().message,
+            ControlMsg::TouchEvent {
+                phase: TouchPhase::Up,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn trackpad_gesture_changed_coalesces_by_summing_deltas() {
+        use removent_proto::GestureKind;
+        let (tx, mut rx) = channel();
+        let gesture = |kind, phase, delta| ControlMsg::TrackpadGesture {
+            display_id: 0,
+            kind,
+            phase,
+            delta,
+            velocity: 0.0,
+        };
+        tx.try_send(gesture(GestureKind::Magnify, GesturePhase::Began, 0.0))
+            .unwrap();
+        tx.try_send(gesture(GestureKind::Magnify, GesturePhase::Changed, 0.05))
+            .unwrap();
+        tx.try_send(gesture(GestureKind::Magnify, GesturePhase::Changed, 0.07))
+            .unwrap();
+        tx.try_send(gesture(GestureKind::Rotate, GesturePhase::Changed, 3.0))
+            .unwrap();
+        tx.try_send(gesture(GestureKind::Rotate, GesturePhase::Changed, 4.5))
+            .unwrap();
+        tx.try_send(gesture(GestureKind::Magnify, GesturePhase::Ended, 0.0))
+            .unwrap();
+        assert_eq!(tx.snapshot().coalesced, 2);
+
+        assert!(matches!(
+            rx.recv().await.unwrap().message,
+            ControlMsg::TrackpadGesture {
+                kind: GestureKind::Magnify,
+                phase: GesturePhase::Began,
+                ..
+            }
+        ));
+        match rx.recv().await.unwrap().message {
+            ControlMsg::TrackpadGesture {
+                kind: GestureKind::Magnify,
+                phase: GesturePhase::Changed,
+                delta,
+                ..
+            } => assert!((delta - 0.12).abs() < 1e-6),
+            other => panic!("unexpected message: {other:?}"),
+        }
+        match rx.recv().await.unwrap().message {
+            ControlMsg::TrackpadGesture {
+                kind: GestureKind::Rotate,
+                phase: GesturePhase::Changed,
+                delta,
+                ..
+            } => assert!((delta - 7.5).abs() < 1e-6),
+            other => panic!("unexpected message: {other:?}"),
+        }
+        assert!(matches!(
+            rx.recv().await.unwrap().message,
+            ControlMsg::TrackpadGesture {
+                kind: GestureKind::Magnify,
+                phase: GesturePhase::Ended,
+                ..
+            }
         ));
     }
 }

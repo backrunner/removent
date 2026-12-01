@@ -31,10 +31,46 @@ enum ConnectionProtocol: String, CaseIterable, Codable, Identifiable {
 }
 
 enum TouchMode: String, CaseIterable {
-    case direct, trackpad
+    case direct, trackpad, nativeTouch
+
+    static let desktopCases: [TouchMode] = [.direct, .trackpad]
 
     var title: String {
-        self == .direct ? L("Direct touch", "直接触控") : L("Trackpad", "触控板")
+        switch self {
+        case .direct: L("Direct touch", "直接触控")
+        case .trackpad: L("Trackpad", "触控板")
+        case .nativeTouch: L("Touch screen", "屏幕触控")
+        }
+    }
+}
+
+enum MobileSystemAction: String, CaseIterable, Identifiable {
+    case back
+    case home
+    case recents
+    case notifications
+    case lockScreen = "lock_screen"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .back: L("Back", "返回")
+        case .home: L("Home", "主屏幕")
+        case .recents: L("Recents", "最近任务")
+        case .notifications: L("Notifications", "通知栏")
+        case .lockScreen: L("Lock", "锁屏")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .back: "chevron.backward"
+        case .home: "house"
+        case .recents: "square.stack"
+        case .notifications: "bell"
+        case .lockScreen: "lock"
+        }
     }
 }
 

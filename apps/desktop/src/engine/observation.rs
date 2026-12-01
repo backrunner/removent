@@ -88,7 +88,7 @@ mod tests {
         let events = engine.events_rx.lock().unwrap().take().unwrap();
         let local = engine.identity().unwrap();
         let remote = removent_core::identity::load_or_create(&host_paths, "Preview host").unwrap();
-        let (server, host_conn, address, owner) = engine.rt.block_on(async {
+        let (server, host_conn, address, owner, source) = engine.rt.block_on(async {
             let (server, _) = make_server_endpoint(
                 "127.0.0.1:0".parse().unwrap(),
                 &remote,
@@ -124,7 +124,7 @@ mod tests {
                 pts_us: 1,
             })
             .unwrap();
-            (server, host_conn.unwrap(), address, owner)
+            (server, host_conn.unwrap(), address, owner, tx)
         });
         let viewer = engine.connect_to(address).unwrap();
         let generation = viewer.client_generation();
@@ -162,6 +162,6 @@ mod tests {
                 event => panic!("Unexpected event after preview: {event:?}"),
             }
         }
-        drop((server, owner));
+        drop((server, owner, source));
     }
 }

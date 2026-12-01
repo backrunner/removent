@@ -11,7 +11,10 @@ pub mod sck_ffi;
 
 pub use pixels::CapturedPixels;
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(target_os = "android")]
+#[path = "android.rs"]
+pub mod sck;
+#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
 #[path = "portable.rs"]
 pub mod sck;
 #[cfg(not(target_vendor = "apple"))]

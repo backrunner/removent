@@ -71,6 +71,7 @@ pub(super) async fn run_vnc_client(
     .map_err(|_| {
         anyhow::anyhow!("VNC connection to {target} exceeded 90 seconds during server negotiation")
     })??;
+    attempt.set_trackpad_gestures(true);
     let ftx = attempt.publish(
         ClientCommands::Vnc(session.cmd_tx.clone(), session.stats.clone()),
         "RFB/VNC (BGRA)".into(),
@@ -222,6 +223,7 @@ pub(super) async fn run_requested_client(
                 Some(attempt.progress_sink()),
             )
             .await?;
+            attempt.set_trackpad_gestures(true);
             let ftx = attempt.publish(session.cmd_tx.clone(), "RDP".into())?;
             while let Some(frame) = session.decoded_bgra_rx.recv().await {
                 if ftx.send(frame).is_err() {

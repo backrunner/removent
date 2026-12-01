@@ -3,6 +3,7 @@ import SwiftUI
 struct SessionView: View {
     @ObservedObject var model: ControllerModel
     @AppStorage("touchMode") private var touchMode = TouchMode.direct
+    @State private var sessionTouchMode: TouchMode?
     @State private var fitRequest = 0
     @State private var keyboard = false
     @State private var stats = false
@@ -50,7 +51,7 @@ struct SessionView: View {
 
                     ZStack(alignment: .topLeading) {
                         RemoteCanvas(model: model, keyboard: $keyboard, modifiers: $modifiers,
-                                     touchMode: touchMode, fitRequest: fitRequest, typingViewport: typingViewport,
+                                     touchMode: effectiveTouchMode, fitRequest: fitRequest, typingViewport: typingViewport,
                                      keyboardFocusAllowed: !actions && !actionsPresented && !clipboard && !gestures && pendingSheet == nil,
                                      onWindowSizeChange: { windowSize = $0 },
                                      onKeyboardFrameChange: { keyboardFrame = $0 })
@@ -87,8 +88,13 @@ struct SessionView: View {
                             VStack {
                                 if !keyboard { sessionHeader }
                                 Spacer(minLength: 0)
-                                controls
-                                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { shortcutsHeight = $0 }
+                                VStack(spacing: 8) {
+                                    if model.isMobileHost && !keyboard {
+                                        MobileHostControls(model: model, onAction: revealControls)
+                                    }
+                                    controls
+                                }
+                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { shortcutsHeight = $0 }
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.horizontal, max(12, max(safeGeometry.safeAreaInsets.leading, safeGeometry.safeAreaInsets.trailing)))
@@ -151,6 +157,7 @@ struct SessionView: View {
         .ignoresSafeArea(.keyboard, edges: model.ready ? .all : [])
         .onChange(of: model.ready) { _, ready in
             if !ready {
+                sessionTouchMode = nil
                 keyboard = false; modifiers = 0; keyboardFrame = .zero
                 clipboard = false; gestures = false; actions = false; actionsPresented = false
                 pendingSheet = nil
@@ -232,6 +239,22 @@ struct SessionView: View {
             CGRect(x: cut.maxX, y: area.minY, width: area.maxX - cut.maxX, height: area.height)
         ]
         return candidates.max { $0.width * $0.height < $1.width * $1.height } ?? area
+    }
+
+    private var effectiveTouchMode: TouchMode {
+        sessionTouchMode ?? (model.isMobileHost ? .nativeTouch : touchMode)
+    }
+
+    private var touchModeBinding: Binding<TouchMode> {
+        Binding(
+            get: { effectiveTouchMode },
+            set: { next in
+                sessionTouchMode = next
+                if !model.isMobileHost || next != .nativeTouch {
+                    touchMode = next
+                }
+            }
+        )
     }
 
     private func revealControls() {
@@ -445,7 +468,10 @@ struct SessionView: View {
         NavigationStack {
             List {
                 Section(L("Control", "操控")) {
-                    TouchModePicker(mode: $touchMode)
+                    TouchModePicker(
+                        mode: touchModeBinding,
+                        modes: model.isMobileHost ? TouchMode.allCases : TouchMode.desktopCases
+                    )
                     Button { keyboard = false; pendingSheet = .gestures; actions = false } label: {
                         Label(L("Touch gestures", "触控手势"), systemImage: "hand.draw")
                     }
@@ -489,7 +515,7 @@ struct SessionView: View {
     private var gestureSheet: some View {
         NavigationStack {
             List {
-                if touchMode == .trackpad {
+                if effectiveTouchMode == .trackpad {
                     LabeledContent(L("Move pointer", "移动指针"), value: L("Slide one finger", "单指滑动"))
                 }
                 LabeledContent(L("Click", "单击"), value: L("Tap", "轻点"))
@@ -497,7 +523,7 @@ struct SessionView: View {
                 LabeledContent(L("Drag", "拖动"), value: L("Touch and hold, then move", "长按后移动"))
                 LabeledContent(L("Scroll computer", "滚动电脑页面"), value: L("Two-finger swipe", "双指滑动"))
                 LabeledContent(L("Zoom", "缩放"), value: L("Pinch", "双指捏合"))
-                LabeledContent(L("Pan zoomed picture", "平移放大画面"), value: touchMode == .direct ? L("One-finger swipe", "单指滑动") : L("Three-finger swipe", "三指滑动"))
+                LabeledContent(L("Pan zoomed picture", "平移放大画面"), value: effectiveTouchMode == .direct ? L("One-finger swipe", "单指滑动") : L("Three-finger swipe", "三指滑动"))
             }
             .modifier(SessionContentWidth())
             .navigationTitle(L("Touch gestures", "触控手势")).navigationBarTitleDisplayMode(.inline)
@@ -507,7 +533,7 @@ struct SessionView: View {
     }
 }
 
-private struct SessionGlass: ViewModifier {
+struct SessionGlass: ViewModifier {
     func body(content: Content) -> some View {
         content.foregroundStyle(.white)
             .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 24))

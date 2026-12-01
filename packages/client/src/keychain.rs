@@ -64,10 +64,10 @@ fn delete_imp(account: &str) -> std::result::Result<(), StoreError> {
     security_framework::passwords::delete_generic_password(SERVICE, account)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(any(windows, target_os = "linux"))]
 type StoreError = keyring::Error;
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(any(windows, target_os = "linux"))]
 fn is_not_found(e: &StoreError) -> bool {
     matches!(e, keyring::Error::NoEntry)
 }
@@ -83,16 +83,93 @@ fn store_imp(account: &str, password: &str) -> std::result::Result<(), StoreErro
     keyring::Entry::new(SERVICE, account)?.set_password(password)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(any(windows, target_os = "linux"))]
 fn load_imp(account: &str) -> std::result::Result<Vec<u8>, StoreError> {
     keyring::Entry::new(SERVICE, account)?
         .get_password()
         .map(String::into_bytes)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(any(windows, target_os = "linux"))]
 fn delete_imp(account: &str) -> std::result::Result<(), StoreError> {
     keyring::Entry::new(SERVICE, account)?.delete_credential()
+}
+
+#[cfg(target_os = "android")]
+mod android {
+    use std::sync::{Arc, OnceLock};
+
+    pub trait AndroidKeychain: Send + Sync {
+        fn store(&self, account: &str, password: &str) -> Result<(), String>;
+        fn load(&self, account: &str) -> Result<Option<String>, String>;
+        fn delete(&self, account: &str) -> Result<(), String>;
+    }
+
+    static PROVIDER: OnceLock<Arc<dyn AndroidKeychain>> = OnceLock::new();
+
+    pub fn set_provider(provider: Arc<dyn AndroidKeychain>) {
+        let _ = PROVIDER.set(provider);
+    }
+
+    pub(super) fn provider() -> Result<&'static dyn AndroidKeychain, String> {
+        PROVIDER
+            .get()
+            .map(|p| p.as_ref())
+            .ok_or_else(|| "Android Keystore bridge not initialized".to_string())
+    }
+}
+
+#[cfg(target_os = "android")]
+pub use android::{AndroidKeychain, set_provider as set_android_keychain};
+
+#[cfg(target_os = "android")]
+#[derive(Debug)]
+enum StoreError {
+    NotFound,
+    Other(String),
+}
+
+#[cfg(target_os = "android")]
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => write!(f, "credential not found"),
+            Self::Other(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn is_not_found(e: &StoreError) -> bool {
+    matches!(e, StoreError::NotFound)
+}
+
+#[cfg(target_os = "android")]
+fn store_imp(account: &str, password: &str) -> std::result::Result<(), StoreError> {
+    android::provider()
+        .map_err(StoreError::Other)?
+        .store(account, password)
+        .map_err(StoreError::Other)
+}
+
+#[cfg(target_os = "android")]
+fn load_imp(account: &str) -> std::result::Result<Vec<u8>, StoreError> {
+    match android::provider()
+        .map_err(StoreError::Other)?
+        .load(account)
+        .map_err(StoreError::Other)?
+    {
+        Some(value) => Ok(value.into_bytes()),
+        None => Err(StoreError::NotFound),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn delete_imp(account: &str) -> std::result::Result<(), StoreError> {
+    android::provider()
+        .map_err(StoreError::Other)?
+        .delete(account)
+        .map_err(StoreError::Other)
 }
 
 #[cfg(all(test, target_os = "macos"))]

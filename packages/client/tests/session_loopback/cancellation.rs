@@ -29,6 +29,7 @@ async fn cancelling_connect_aborts_pairing_while_pin_dialog_is_still_open() {
             video_fps: 30,
             input_sink: None,
             local_clip: None,
+            mobile_host: false,
         };
         let interactions = HostInteractions {
             show_pairing_pin: Box::new(move |_| {

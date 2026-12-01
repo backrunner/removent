@@ -6,10 +6,16 @@ use std::collections::HashMap;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(target_os = "android")]
+pub mod android;
 mod control;
 pub use control::ManualInput;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod driver;
 #[cfg(target_os = "macos")]
 mod native;
+#[cfg(any(target_os = "linux", windows))]
+mod portable;
 pub type Outcome = Result<Value, Failure>;
 
 pub trait Provider {
@@ -42,14 +48,24 @@ pub struct Executor {
 }
 
 impl Executor {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        windows,
+        target_os = "android"
+    )))]
     pub async fn native(_session: CancellationToken) -> Result<Self, Failure> {
         Err(Failure::new(
             "unsupported",
             "Native Computer Use is not implemented on this platform",
         ))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "linux",
+        windows,
+        target_os = "android"
+    )))]
     pub async fn native_with_settings(
         session: CancellationToken,
         _settings: &removent_core::Settings,
@@ -57,9 +73,29 @@ impl Executor {
     ) -> Result<Self, Failure> {
         Self::native(session).await
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        windows,
+        target_os = "android"
+    ))]
     pub async fn native(session: CancellationToken) -> Result<Self, Failure> {
         Self::native_with_settings(session, &removent_core::Settings::default(), false).await
+    }
+    #[cfg(target_os = "android")]
+    pub async fn native_with_settings(
+        session: CancellationToken,
+        _settings: &removent_core::Settings,
+        _existing_profiles: bool,
+    ) -> Result<Self, Failure> {
+        let permit = acquire_worker_slot(&session).await?;
+        let control = control::Control::default();
+        let factory = android::take_provider_factory()?;
+        let worker_control = android::AndroidControl(control.clone());
+        let manual_guard = android::register_active_control(&control);
+        Self::spawn_control(session, control, move || {
+            (factory(worker_control), (manual_guard, permit))
+        })
     }
     /// At most one native worker per host process, including a stalled previous session.
     /// A cancelled native OS call cannot be killed safely; never accumulate threads.
@@ -69,41 +105,49 @@ impl Executor {
         settings: &removent_core::Settings,
         existing_profiles: bool,
     ) -> Result<Self, Failure> {
-        static SLOT: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
-            std::sync::OnceLock::new();
-        let slot = SLOT
-            .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-            .clone();
-        // A previous session may have closed RVP before its driver and
-        // listener exit. Admit a fast reconnect after they finish cleanup.
-        let acquire = tokio::time::timeout(std::time::Duration::from_secs(3), slot.acquire_owned());
-        let permit = tokio::select! { biased;
-            _ = session.cancelled() => return Err(Failure::new("session_closed", "Automation session ended")),
-            result = acquire => result.ok().and_then(Result::ok)
-                .ok_or_else(|| Failure::new("busy", "Native worker is still stopping"))?,
-        };
-        let permit = std::sync::Arc::new(permit);
+        let permit = acquire_worker_slot(&session).await?;
         let runtime = tokio::runtime::Handle::current();
         let control = control::Control::default();
         control.require_monitor();
         let monitor_control = control.clone();
         let monitor_session = session.clone();
-        let driver = native::driver::Driver::new(
+        let driver = driver::Driver::new(
             settings.automation_cua_driver.clone().into(),
             settings.automation_browser_enabled,
             settings.automation_browser_enabled && existing_profiles,
         );
+        let driver_pid = driver.active_pid_handle();
         Self::spawn_control(session, control, move || {
             let monitor = native::monitor::start(
                 monitor_control.clone(),
                 monitor_session,
                 &runtime,
                 permit.clone(),
+                driver_pid,
             );
             (
                 native::Native::new(runtime, monitor_control, driver),
                 (monitor, permit),
             )
+        })
+    }
+    /// Portable desktop Computer Use worker hosting Cua Driver without macOS-specific CG/AX APIs.
+    #[cfg(any(target_os = "linux", windows))]
+    pub async fn native_with_settings(
+        session: CancellationToken,
+        settings: &removent_core::Settings,
+        existing_profiles: bool,
+    ) -> Result<Self, Failure> {
+        let permit = acquire_worker_slot(&session).await?;
+        let control = control::Control::default();
+        let worker_control = control.clone();
+        let driver = driver::Driver::new(
+            settings.automation_cua_driver.clone().into(),
+            settings.automation_browser_enabled,
+            settings.automation_browser_enabled && existing_profiles,
+        );
+        Self::spawn_control(session, control, move || {
+            (portable::Portable::new(worker_control, driver), permit)
         })
     }
 
@@ -270,6 +314,57 @@ impl Ledger {
         }
         result
     }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    windows,
+    target_os = "android"
+))]
+async fn acquire_worker_slot(
+    session: &CancellationToken,
+) -> Result<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>, Failure> {
+    static SLOT: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let slot = SLOT
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+        .clone();
+    // A previous session may have closed RVP before its driver and
+    // listener exit. Admit a fast reconnect after they finish cleanup.
+    let acquire = tokio::time::timeout(std::time::Duration::from_secs(3), slot.acquire_owned());
+    let permit = tokio::select! { biased;
+        _ = session.cancelled() => return Err(Failure::new("session_closed", "Automation session ended")),
+        result = acquire => result.ok().and_then(Result::ok)
+            .ok_or_else(|| Failure::new("busy", "Native worker is still stopping"))?,
+    };
+    Ok(std::sync::Arc::new(permit))
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    windows,
+    target_os = "android"
+))]
+pub fn displays_json() -> Vec<Value> {
+    removent_input::DisplayGeometry::all()
+        .into_iter()
+        .map(|g| {
+            serde_json::json!({
+                "id": u64::from(g.id),
+                "w_px": g.width_px as u32,
+                "h_px": g.height_px as u32,
+                "scale": g.scale as f32,
+                "dpi": (96.0 * g.scale) as u32,
+                "is_main": g.is_main,
+                "origin_x": g.origin_x,
+                "origin_y": g.origin_y,
+                "width_pt": g.width_pt,
+                "height_pt": g.height_pt,
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn check_cancel(cancel: &CancellationToken) -> Result<(), Failure> {

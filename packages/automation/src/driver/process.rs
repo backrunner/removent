@@ -2,16 +2,16 @@ use super::{MAX_REPLY, Outcome, STOP_TIMEOUT, unavailable};
 use removent_proto::automation::{DriverTool, Failure};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
-use std::io;
-use std::mem::MaybeUninit;
-use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 mod browser_process;
 mod observations;
+mod platform;
 mod tabs;
+#[cfg(test)]
+mod tests;
 use browser_process::BrowserProcess;
 use observations::{PageReferences, WindowObservation, bounds};
 
@@ -40,40 +40,17 @@ pub(super) struct WindowGeometry {
 }
 
 impl Process {
+    pub(super) fn pid(&self) -> u32 {
+        self.child.id().unwrap_or(0)
+    }
+
     pub(super) fn spawn(path: &std::path::Path, existing_profiles: bool) -> Result<Self, Failure> {
         let directory = tempfile::Builder::new()
             .prefix("removent-cua-")
             .tempdir()
             .map_err(|_| unavailable("Cannot create a private Cua Driver directory"))?;
         let mut command = Command::new(path);
-        command
-            .args(["mcp", "--direct"])
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("CUA_DRIVER_EMBEDDED", "1")
-            .env("CUA_DRIVER_HOST_BUNDLE_ID", "com.alkinum.removent.host")
-            .env("CUA_DRIVER_PERMISSION_MODE", "standard")
-            .env(
-                "CUA_DRIVER_BROWSER_PROFILE_ROOT",
-                directory.path().join("profiles"),
-            )
-            .env("CUA_HOME", directory.path())
-            .env("DO_NOT_TRACK", "1")
-            .env("CUA_DRIVER_RS_UPDATE_CHECK", "false")
-            .current_dir(directory.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .kill_on_drop(true);
-        if existing_profiles {
-            command.args(["--grant", "existing-profile"]);
-        }
-        for key in ["HOME", "USER", "LOGNAME", "TMPDIR"] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
+        platform::configure_command(&mut command, directory.path(), existing_profiles);
         let mut child = command
             .spawn()
             .map_err(|_| unavailable("Cannot start Cua Driver"))?;
@@ -130,7 +107,10 @@ impl Process {
                 DriverTool::GetWindowState => &["max_dimension"],
                 DriverTool::CheckPermissions => &["prompt"],
                 tool if tool.has_window_target() => &["target", "delivery_mode"],
-                DriverTool::BrowserClick
+                DriverTool::DoubleClick
+                | DriverTool::RightClick
+                | DriverTool::InvokeMenu
+                | DriverTool::BrowserClick
                 | DriverTool::BrowserPointer
                 | DriverTool::BrowserDialog => &["delivery_mode"],
                 _ => &[],
@@ -268,11 +248,13 @@ impl Process {
         {
             return false;
         }
+        if self.prepared_browser != Some(browser) || self.existing_window != existing_window {
+            self.managed_tabs.clear();
+        }
         self.prepared_browser = Some(browser);
         self.existing_window = existing_window;
         self.existing_tab_endpoint = self.existing_window.is_some() && existing_tab_endpoint;
         self.forget_target();
-        self.managed_tabs.clear();
         true
     }
 
@@ -341,19 +323,20 @@ impl Process {
             }
         }
         if tool == DriverTool::BrowserNavigate {
-            let url = args
-                .get("url")
-                .and_then(Value::as_str)
-                .and_then(|url| url::Url::parse(url).ok());
-            if !url.is_some_and(|url| {
-                matches!(url.scheme(), "http" | "https")
-                    && url.has_host()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-            }) {
+            let raw = args.get("url").and_then(Value::as_str);
+            let allowed = raw == Some("about:blank")
+                || raw
+                    .and_then(|url| url::Url::parse(url).ok())
+                    .is_some_and(|url| {
+                        matches!(url.scheme(), "http" | "https")
+                            && url.has_host()
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                    });
+            if !allowed {
                 return Err(Failure::new(
                     "invalid_argument",
-                    "Use an HTTP or HTTPS URL without credentials",
+                    "Use an HTTP or HTTPS URL without credentials, or about:blank",
                 ));
             }
         }
@@ -381,7 +364,12 @@ impl Process {
         if tool.has_window_target()
             || matches!(
                 tool,
-                DriverTool::BrowserClick | DriverTool::BrowserPointer | DriverTool::BrowserDialog
+                DriverTool::DoubleClick
+                    | DriverTool::RightClick
+                    | DriverTool::InvokeMenu
+                    | DriverTool::BrowserClick
+                    | DriverTool::BrowserPointer
+                    | DriverTool::BrowserDialog
             )
         {
             args["delivery_mode"] = json!("background");
@@ -544,7 +532,7 @@ impl Process {
 
     pub(super) async fn stop(self) {
         let Self {
-            mut child,
+            child,
             stdin,
             stdout,
             _directory,
@@ -558,19 +546,14 @@ impl Process {
             async move { tokio::io::copy(&mut stdout.into_inner(), &mut tokio::io::sink()).await };
         if let Some(pid) = child.id() {
             let exit = async {
-                while matches!(child_exited(pid), Ok(false)) {
+                while matches!(platform::child_exited(pid), Ok(false)) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             };
             let _ = tokio::time::timeout(STOP_TIMEOUT, async { tokio::join!(exit, drain) }).await;
-            // Retain the unreaped leader as proof that the group ID still
-            // belongs to this process, even if the driver crashed first.
-            if child_exited(pid).is_ok() {
-                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            }
+            platform::kill_process_tree(pid);
         }
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+        platform::reap_child(child).await;
         browser_process::stop_profile(
             &_directory.path().join("profiles"),
             prepared_browser.filter(|_| existing_window.is_none()),
@@ -581,61 +564,6 @@ impl Process {
     pub(super) fn exited(&self) -> bool {
         self.child
             .id()
-            .is_none_or(|pid| child_exited(pid).unwrap_or(true))
-    }
-}
-
-fn child_exited(pid: u32) -> io::Result<bool> {
-    let mut status = MaybeUninit::<libc::siginfo_t>::zeroed();
-    // SAFETY: status points to initialized, writable storage. WNOWAIT
-    // observes our child without making its PID available for reuse.
-    let result = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid,
-            status.as_mut_ptr(),
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { status.assume_init().si_pid() } != 0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[tokio::test]
-    async fn crash_cleanup_stops_descendants_after_the_driver_exits() {
-        let directory = tempfile::tempdir().unwrap();
-        let program = directory.path().join("stand-in");
-        std::fs::write(&program, "#!/bin/sh\n/bin/sleep 8 </dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\"\nexit 17\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut driver = Process::spawn(&program, false).unwrap();
-        let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(2), driver.stdout.read_line(&mut line))
-            .await
-            .unwrap()
-            .unwrap();
-        let descendant = line.trim().parse().unwrap();
-        assert!(BrowserProcess::read(descendant).is_some());
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !driver.exited() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        driver.stop().await;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while BrowserProcess::read(descendant).is_some() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("driver crash left a live descendant");
+            .is_none_or(|pid| platform::child_exited(pid).unwrap_or(true))
     }
 }

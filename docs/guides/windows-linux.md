@@ -65,10 +65,12 @@ the OpenGL software renderer to avoid black Vulkan frames on older Mesa.
 
 H.264 and AV1 use CPU codecs. New macOS hosts select H.264 when a Windows/Linux
 controller advertises that HEVC is unavailable; older macOS releases that always
-select HEVC need updating. System audio capture, pre-login access, native
-Computer Use and automatic package installation are not implemented on these
-platforms. The background idle-sleep setting is available on Windows. Text
-clipboard sharing is supported. Do not infer feature support
+select HEVC need updating. System audio capture, pre-login access, and automatic
+package installation are not implemented on these platforms. Portable archives
+bundle `removent-mcp` alongside the host and tray binaries, and can optionally
+include `cua-driver` (when built with `REMOVENT_BUNDLE_CUA_DRIVER=1`) to expose
+Cua Driver window and Chromium page automation through `Portable` provider
+sessions. Text clipboard sharing is supported. Do not infer feature support
 from a successful build; see [the validation report](../validation/windows-linux-2026-11-13.md) for tested scenarios.
 
 Data lives under `%LOCALAPPDATA%/Removent/userdata` on Windows and

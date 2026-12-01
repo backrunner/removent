@@ -36,13 +36,27 @@ driver_tools! {
     ListWindows => ("list_windows", false, false, ["pid", "app", "on_screen_only"]),
     GetWindowState => ("get_window_state", false, false, [
         "pid", "window_id", "include_accessibility_tree", "include_screenshot",
-        "max_depth", "max_elements", "query", "since", "tree_format",
+        "max_depth", "max_elements", "query", "since", "tree_format", "full_output",
+    ]),
+    VerifyState => ("verify_state", false, false, [
+        "pid", "window_id", "expect", "include_screenshot", "stable_samples", "timeout_ms",
     ]),
     LaunchApp => ("launch_app", true, false, ["bundle_id"]),
+    BringToFront => ("bring_to_front", true, false, ["pid", "window_id"]),
+    InvokeMenu => ("invoke_menu", true, false, ["pid", "window_id", "path"]),
     Click => ("click", true, false, [
         "pid", "window_id", "element_token", "x", "y", "button", "count", "capture_id",
     ]),
+    DoubleClick => ("double_click", true, false, [
+        "pid", "window_id", "element_token", "x", "y", "capture_id",
+    ]),
+    RightClick => ("right_click", true, false, [
+        "pid", "window_id", "element_token", "x", "y", "modifier", "capture_id",
+    ]),
     PressKey => ("press_key", true, false, ["pid", "window_id", "key", "modifiers"]),
+    Hotkey => ("hotkey", true, false, [
+        "pid", "window_id", "keys", "element_token", "x", "y", "capture_id",
+    ]),
     TypeText => ("type_text", true, false, ["pid", "window_id", "element_token", "x", "y", "text", "capture_id"]),
     SetValue => ("set_value", true, false, ["pid", "window_id", "element_token", "value"]),
     Scroll => ("scroll", true, false, [
@@ -76,7 +90,12 @@ impl DriverTool {
     }
     pub fn window_coordinate_fields(self) -> &'static [&'static str] {
         match self {
-            Self::Click | Self::TypeText | Self::Scroll => &["x", "y"],
+            Self::Click
+            | Self::DoubleClick
+            | Self::RightClick
+            | Self::Hotkey
+            | Self::TypeText
+            | Self::Scroll => &["x", "y"],
             Self::Drag => &["from_x", "from_y", "to_x", "to_y"],
             _ => &[],
         }
@@ -84,23 +103,62 @@ impl DriverTool {
     pub fn has_window_target(self) -> bool {
         matches!(
             self,
-            Self::Click | Self::PressKey | Self::TypeText | Self::Scroll | Self::Drag
+            Self::Click
+                | Self::PressKey
+                | Self::Hotkey
+                | Self::TypeText
+                | Self::Scroll
+                | Self::Drag
         )
+    }
+
+    pub fn requires_window_id(self) -> bool {
+        self.has_window_target()
+            || matches!(
+                self,
+                Self::GetWindowState
+                    | Self::VerifyState
+                    | Self::InvokeMenu
+                    | Self::DoubleClick
+                    | Self::RightClick
+                    | Self::SetValue
+            )
     }
 
     pub(super) fn validate_arguments(self, args: &Map<String, Value>) -> Result<(), Failure> {
         let invalid = |message| Failure::new("invalid_argument", message);
-        if args
-            .keys()
-            .any(|key| !self.arguments().contains(&key.as_str()))
+        let serialized_len = serde_json::to_vec(args).map_or(usize::MAX, |bytes| bytes.len());
+        if serialized_len > 32 * 1024
+            || args
+                .keys()
+                .any(|key| !self.arguments().contains(&key.as_str()))
             || args.values().any(|value| match value {
                 Value::Bool(_) | Value::Number(_) => false,
                 Value::String(text) => text.len() > 16 * 1024,
-                Value::Array(list) if self == Self::PressKey => {
+                Value::Array(list) if matches!(self, Self::PressKey | Self::RightClick) => {
                     list.len() > 4
                         || list
                             .iter()
                             .any(|value| value.as_str().is_none_or(|text| text.len() > 24))
+                }
+                Value::Array(list) if self == Self::Hotkey => {
+                    !(2..=5).contains(&list.len())
+                        || list.iter().any(|value| {
+                            value
+                                .as_str()
+                                .is_none_or(|text| text.is_empty() || text.len() > 24)
+                        })
+                }
+                Value::Array(list) if self == Self::InvokeMenu => {
+                    !(1..=16).contains(&list.len())
+                        || list.iter().any(|value| {
+                            value
+                                .as_str()
+                                .is_none_or(|text| text.is_empty() || text.len() > 200)
+                        })
+                }
+                Value::Array(list) if self == Self::VerifyState => {
+                    !(1..=8).contains(&list.len()) || list.iter().any(|item| !item.is_object())
                 }
                 _ => true,
             })
@@ -109,8 +167,18 @@ impl DriverTool {
                 "Arguments exceed the allowed Cua Driver tool contract",
             ));
         }
-        if self.has_window_target()
-            || matches!(self, Self::GetWindowState | Self::SetValue)
+        if self == Self::BringToFront {
+            if args
+                .get("pid")
+                .and_then(Value::as_u64)
+                .is_none_or(|n| n == 0 || n > i32::MAX as u64)
+                || args
+                    .get("window_id")
+                    .is_some_and(|v| v.as_u64().is_none_or(|n| n == 0 || n > i32::MAX as u64))
+            {
+                return Err(invalid("Supply a valid pid from list_windows"));
+            }
+        } else if self.requires_window_id()
             || (self == Self::BrowserPrepare
                 && (args.contains_key("pid") || args.contains_key("window_id")))
         {
@@ -133,6 +201,22 @@ impl DriverTool {
         {
             return Err(invalid(
                 "allow_foreground is available when attaching an exact existing browser window",
+            ));
+        }
+        if self == Self::VerifyState
+            && (args
+                .get("expect")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+                || args
+                    .get("stable_samples")
+                    .is_some_and(|v| v.as_u64().is_none_or(|n| !(1..=5).contains(&n)))
+                || args
+                    .get("timeout_ms")
+                    .is_some_and(|v| v.as_u64().is_none_or(|n| n > 10_000)))
+        {
+            return Err(invalid(
+                "verify_state requires expect predicates with valid stable_samples and timeout_ms",
             ));
         }
         if (args.contains_key("element_token") || self == Self::SetValue)
@@ -205,7 +289,9 @@ impl DriverTool {
                     "Supply capture_id and a complete set of window screenshot coordinates",
                 ));
             }
-        } else if self == Self::Click && !args.contains_key("element_token") {
+        } else if matches!(self, Self::Click | Self::DoubleClick | Self::RightClick)
+            && !args.contains_key("element_token")
+        {
             return Err(invalid(
                 "Supply a snapshot-bound token or a pair of window screenshot coordinates",
             ));

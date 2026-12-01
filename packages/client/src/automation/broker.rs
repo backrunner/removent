@@ -61,7 +61,7 @@ impl Publisher {
         conn: RvpConnection,
         features: u64,
     ) -> anyhow::Result<Self> {
-        Self::start_inner(paths, conn, features, None).await
+        Self::start_inner(paths, conn, features, || None).await
     }
 
     pub async fn start_preview(
@@ -71,12 +71,23 @@ impl Publisher {
         codec: String,
         frames: removent_core::latest::Receiver<crate::DecodedFrame>,
     ) -> anyhow::Result<Self> {
-        Self::start_inner(
-            paths,
-            conn,
-            features,
-            Some(preview::Source { codec, frames }),
-        )
+        Self::start_inner(paths, conn, features, || {
+            Some(preview::Source { codec, frames })
+        })
+        .await
+    }
+
+    pub(super) async fn for_session(
+        paths: &DataPaths,
+        session: &mut ClientSession,
+    ) -> anyhow::Result<Self> {
+        Self::start_inner(paths, session.conn.clone(), session.host_features, || {
+            let (_, placeholder) = removent_core::latest::channel();
+            Some(preview::Source {
+                codec: format!("{:?}", session.negotiated.video.codec),
+                frames: std::mem::replace(&mut session.decoded_bgra_rx, placeholder),
+            })
+        })
         .await
     }
 
@@ -84,12 +95,13 @@ impl Publisher {
         paths: &DataPaths,
         conn: RvpConnection,
         features: u64,
-        preview: Option<preview::Source>,
+        preview: impl FnOnce() -> Option<preview::Source>,
     ) -> anyhow::Result<Self> {
         paths.ensure_layout()?;
         let host = conn.peer_fingerprint().context("Peer identity missing")?;
         let (listener, binding) = Address::new(paths, host)?.listen().await?;
-        let info = Info {
+        let preview = preview();
+        let mut info = Info {
             generation: hex::encode(rand::random::<[u8; 16]>()),
             fingerprint: hex::encode(host),
             features,
@@ -112,19 +124,22 @@ impl Publisher {
                         }
                     }
                 }
-                std::future::pending::<()>().await;
             };
             tokio::pin!(intake);
             loop {
                 tokio::select! {biased;
                     _=conn.inner().closed()=>break,
                     Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
+                    _ = &mut intake, if info.preview_codec.is_some() => info.preview_codec = None,
                     accepted=listener.accept(),if tasks.len()<8=>{
                         let Ok(mut socket)=accepted else{break};
-                        let info=info.clone();let conn=conn.clone();let lease=lease.clone();
+                        let mut info=info.clone();let conn=conn.clone();let lease=lease.clone();
                         let frames = frames_rx.clone();let viewers = viewers.clone();
                         tasks.spawn(async move{
                             let Ok(Ok(call)) = tokio::time::timeout(Duration::from_secs(2), read::<Call>(&mut socket,MAX_REQUEST_BYTES+1024)).await else { return; };
+                            if frames.has_changed().is_err() {
+                                info.preview_codec = None;
+                            }
                             if call.preview {
                                 let permit = viewers.try_acquire_owned();
                                 let allowed = call.request.is_none() && call.generation.as_deref() == Some(&info.generation)
@@ -161,7 +176,6 @@ impl Publisher {
                             let _=tokio::time::timeout(Duration::from_secs(35),work).await;
                         });
                     }
-                    _ = &mut intake => break,
                 }
             }
         });
@@ -206,8 +220,18 @@ impl Attachment {
         }))
     }
     pub async fn alive(&self) -> bool {
+        self.check_alive().await.unwrap_or(false)
+    }
+
+    /// A missing or replaced owner is terminal. A busy broker can time out
+    /// without ending the RVP session.
+    pub(super) async fn check_alive(&self) -> anyhow::Result<bool> {
         let probe = async {
-            let mut socket = self.address.connect().await?;
+            let mut socket = match self.address.connect().await {
+                Ok(socket) => socket,
+                Err(error) if missing_broker(&error) => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
             write(
                 &mut socket,
                 &Call {
@@ -224,10 +248,7 @@ impl Attachment {
                     && reply.info.fingerprint == self.info.fingerprint,
             )
         };
-        matches!(
-            tokio::time::timeout(Duration::from_secs(2), probe).await,
-            Ok(Ok(true))
-        )
+        tokio::time::timeout(Duration::from_secs(2), probe).await?
     }
     pub async fn call(&self, request: &Request) -> anyhow::Result<Response> {
         let mut socket = match self.address.connect().await {
@@ -317,4 +338,33 @@ async fn write<T: Serialize>(
     socket.write_u32_le(bytes.len() as u32).await?;
     socket.write_all(&bytes).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_unanswered_probe_does_not_confirm_the_owner_has_disconnected() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = DataPaths {
+            root: directory.path().into(),
+        };
+        paths.ensure_layout().unwrap();
+        let address = Address::new(&paths, [9; 32]).unwrap();
+        let (mut listener, binding) = address.listen().await.unwrap();
+        let attachment = Attachment {
+            address,
+            info: Info {
+                generation: "current".into(),
+                fingerprint: hex::encode([9; 32]),
+                features: 0,
+                preview_codec: None,
+            },
+        };
+        let (probe, accepted) = tokio::join!(attachment.check_alive(), listener.accept());
+        assert!(probe.unwrap_err().is::<tokio::time::error::Elapsed>());
+        drop((accepted.unwrap(), listener, binding));
+        assert!(!attachment.check_alive().await.unwrap());
+    }
 }

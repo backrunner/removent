@@ -50,10 +50,13 @@ impl Connection {
             .is_some_and(|s| s.conn.inner().close_reason().is_some())
     }
     pub async fn alive(&self) -> bool {
+        self.check_alive().await.unwrap_or(false)
+    }
+    pub async fn check_alive(&self) -> anyhow::Result<bool> {
         if let Some(attached) = &self.attached {
-            attached.alive().await
+            attached.check_alive().await
         } else {
-            !self.closed()
+            Ok(!self.closed())
         }
     }
     pub async fn disconnect(&self) {
@@ -80,6 +83,17 @@ impl Connection {
             // A timeout in a separate health probe cannot prove disconnection.
             std::future::pending::<()>().await;
         }
+    }
+    pub async fn wait_for_close(&self) {
+        if let Some(attached) = &self.attached {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if matches!(attached.check_alive().await, Ok(false)) {
+                    return;
+                }
+            }
+        }
+        self.wait_for_owned_close().await;
     }
     pub async fn call(
         &self,
@@ -321,17 +335,13 @@ impl Connection {
             ),
         )
         .await??;
-        let (_, placeholder) = removent_core::latest::channel();
-        let frames = std::mem::replace(&mut session.decoded_bgra_rx, placeholder);
-        let publisher = broker::Publisher::start_preview(
-            paths,
-            session.conn.clone(),
-            session.host_features,
-            format!("{:?}", session.negotiated.video.codec),
-            frames,
-        )
-        .await
-        .ok();
+        let publisher = match broker::Publisher::for_session(paths, &mut session).await {
+            Ok(publisher) => Some(publisher),
+            Err(error) => {
+                tracing::warn!(%error, "Local automation session sharing is unavailable");
+                None
+            }
+        };
         Ok(Self {
             session: Some(session),
             control_revision: Default::default(),

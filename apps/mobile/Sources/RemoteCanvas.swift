@@ -51,7 +51,9 @@ struct RemoteCanvas: UIViewRepresentable {
 /// Pinch zoom and three-finger pan are local; two-finger pan scrolls the remote.
 @MainActor
 final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
-    weak var model: ControllerModel?
+    weak var model: ControllerModel? {
+        didSet { nativeOverlay.model = model }
+    }
     var modifiers = 0
     var onWindowSizeChange: ((CGSize) -> Void)?
     var onKeyboardFrameChange: ((CGRect) -> Void)?
@@ -62,6 +64,7 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
             guard oldValue != touchMode else { return }
             releaseDrag()
             updateCursor()
+            syncTouchOverlay()
         }
     }
     var fitRequest = 0 {
@@ -87,6 +90,7 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
     let keyboard = RemoteKeyboard()
     private let scroll = UIScrollView()
     private let image = RemoteVideoView()
+    private let nativeOverlay = NativeTouchOverlay()
     private var remoteSize = CGSize.zero
     private var dragging = false
     private var lastDragPoint: CGPoint?
@@ -102,6 +106,15 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
             image.image = nil; remoteSize = .zero
             scroll.zoomScale = 1
         }
+        syncTouchOverlay()
+    }
+    private func syncTouchOverlay() {
+        let active = connected && touchMode == .nativeTouch
+        if !active {
+            nativeOverlay.cancelActiveTouches()
+        }
+        nativeOverlay.isHidden = !active
+        scroll.panGestureRecognizer.isEnabled = !active
     }
 
     override init(frame: CGRect) {
@@ -113,6 +126,9 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         scroll.bounces = false; scroll.bouncesZoom = false; scroll.panGestureRecognizer.minimumNumberOfTouches = 3
         scroll.showsHorizontalScrollIndicator = false; scroll.showsVerticalScrollIndicator = false
         addSubview(scroll); scroll.addSubview(image)
+        nativeOverlay.imageView = image
+        nativeOverlay.model = model
+        addSubview(nativeOverlay)
         cursor.tintColor = .white
         cursor.contentMode = .scaleAspectFit
         cursor.layer.shadowColor = UIColor.black.cgColor
@@ -205,6 +221,7 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
     override func didMoveToWindow() { super.didMoveToWindow(); reportWindowSize() }
     override func layoutSubviews() {
         super.layoutSubviews()
+        nativeOverlay.frame = bounds
         reportWindowSize()
         if connected && bounds.height > 0 { keyboard.resize(forWindowHeight: bounds.height) }
         layoutViewport()

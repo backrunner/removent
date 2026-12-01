@@ -1,0 +1,2 @@
+-keep class com.alkinum.removent.bridge.** { *; }
+-keep class com.alkinum.removent.host.** { *; }

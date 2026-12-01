@@ -1,5 +1,35 @@
 use super::*;
 
+pub(super) fn server_feature_bits(mobile_host: bool, automation_supported: bool) -> u64 {
+    // File-transfer/two-way-audio/hdr remain unimplemented; the
+    // software AV1 codec is available on every build and is still
+    // opt-in during negotiation.
+    removent_proto::feature_bits::SOFTWARE_AV1
+        | removent_proto::feature_bits::AUTH_METHODS
+        | if !mobile_host && cfg!(any(target_os = "macos", target_os = "linux", windows)) {
+            removent_proto::feature_bits::SYSTEM_ACCOUNT_AUTH
+        } else {
+            0
+        }
+        | removent_proto::feature_bits::DYNAMIC_VIDEO
+        | if mobile_host {
+            removent_proto::feature_bits::MOBILE_HOST
+        } else {
+            removent_proto::feature_bits::TRACKPAD_GESTURES
+        }
+        | if automation_supported {
+            removent_proto::feature_bits::AUTOMATION_HANDOVER
+                | removent_proto::feature_bits::AUTOMATION
+                | if mobile_host {
+                    0
+                } else {
+                    removent_proto::feature_bits::AUTOMATION_DRIVER
+                }
+        } else {
+            0
+        }
+}
+
 pub(super) fn video_limits(
     cfg: &HostConfig,
     display: &removent_proto::DisplayInfo,

@@ -52,6 +52,7 @@ async fn quick_resume_reconnects_and_rotates_token() {
             video_fps: 30,
             input_sink: None,
             local_clip: None,
+            mobile_host: false,
         };
         // First connection: pairing + admission (auto-allow).
         let incoming1 = ep_server.accept().await.expect("incoming1");

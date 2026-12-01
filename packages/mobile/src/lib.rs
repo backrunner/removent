@@ -8,6 +8,15 @@ mod credential_store;
 mod engine;
 mod request;
 
+#[cfg(target_os = "android")]
+mod android_audio;
+#[cfg(target_os = "android")]
+mod android_automation;
+#[cfg(target_os = "android")]
+mod android_host;
+#[cfg(target_os = "android")]
+pub mod jni;
+
 use engine::Engine;
 use serde_json::json;
 use std::ffi::{CStr, CString, c_char};
@@ -202,11 +211,19 @@ pub unsafe extern "C" fn rm_take_frame(engine: *mut Engine) -> *mut Frame {
     }
     let len = frame.data.len();
     let data = Box::into_raw(frame.data.into_boxed_slice()) as *mut u8;
+    #[cfg(target_vendor = "apple")]
     let surface = frame.surface.map_or(std::ptr::null_mut(), |buffer| {
         let raw = buffer.as_ptr();
         std::mem::forget(buffer); // ownership transfers to rm_frame_free
         raw
     });
+    #[cfg(not(target_vendor = "apple"))]
+    let surface = {
+        if let Some(buffer) = frame.surface {
+            match buffer {}
+        }
+        std::ptr::null_mut()
+    };
     Box::into_raw(Box::new(Frame {
         data,
         len,
@@ -285,6 +302,7 @@ pub unsafe extern "C" fn rm_audio_renderer_free(
 pub unsafe extern "C" fn rm_frame_free(frame: *mut Frame) {
     if !frame.is_null() {
         let frame = unsafe { Box::from_raw(frame) };
+        #[cfg(target_vendor = "apple")]
         if !frame.surface.is_null() {
             drop(unsafe { removent_client::NativePixelBuffer::from_raw(frame.surface) });
         }

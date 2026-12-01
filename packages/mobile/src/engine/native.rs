@@ -81,7 +81,7 @@ pub(super) async fn run_native(
         bridge.as_ref().unwrap().address
     } else {
         if let Some(code) = &request.pairing_code {
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "android"))]
             {
                 let (tx, rx) = oneshot::channel();
                 attempt.update(|s| { s.pairing_address = Some(tx); s.event(json!({"type":"resolve_pairing", "locator":code.locator(), "generation":attempt.generation})); });
@@ -102,7 +102,7 @@ pub(super) async fn run_native(
                     .context("Pairing destination unavailable")?,
                 }
             }
-            #[cfg(not(target_os = "ios"))]
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             {
                 removent_net::discovery::resolve_pairing_locator(code.locator()).await?
             }
@@ -258,7 +258,8 @@ pub(super) async fn run_native(
         attempt.event(
             json!({"type":"ready", "codec":format!("{:?}", session.negotiated.video.codec),
             "audio":params.enabled, "sample_rate":params.sample_rate, "channels":params.channels,
-            "clipboard":clipboard, "refresh":true, "fingerprint":hex::encode(peer_pin), "resolved":resolved}),
+            "clipboard":clipboard, "refresh":true, "mobile_host":session.is_mobile_host(),
+            "fingerprint":hex::encode(peer_pin), "resolved":resolved}),
         );
         let mut pcm_open = params.enabled;
         loop {

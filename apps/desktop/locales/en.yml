@@ -238,6 +238,12 @@ viewer.info_coalesced: Pointer moves merged
 viewer.info_idle_hint: A still desktop can have a low frame rate on a healthy connection.
 viewer.info_input_hint: Send time measures local queuing through socket write, excluding the remote response. Only consecutive pointer moves are merged; keys and clicks stay ordered.
 viewer.disconnect_tooltip: "Disconnect (Ctrl+Cmd+Esc)"
+viewer.mobile_back: "Back"
+viewer.mobile_back_tooltip: "Back (right-click screen)"
+viewer.mobile_home: "Home"
+viewer.mobile_recents: "Recents"
+viewer.mobile_notifications: "Notifications"
+viewer.mobile_lock: "Lock"
 viewer.observing: "Watching"
 viewer.stop_observing: "Stop watching (Ctrl+Cmd+Esc)"
 viewer.waiting: Waiting for video stream

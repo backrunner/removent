@@ -2,12 +2,14 @@ use super::*;
 
 impl Render for ViewerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_hit_target(window);
         let toolbar_visible = !self.ended
             && self
                 .toolbar_until
                 .is_some_and(|until| Instant::now() < until);
 
         let canvas_bounds = self.canvas_bounds.clone();
+        let hit_target = self.hit_target.clone();
         let colors = cx.theme().colors;
         // Text/icons on the fixed dark surface (0x05070A background) do not use theme
         // tokens — muted_foreground lacks contrast on a dark base in the light theme;
@@ -130,6 +132,29 @@ impl Render for ViewerView {
                     this.forward_mouse(ev.position, MouseKind::MiddleUp, window);
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Navigate(gpui::NavigationDirection::Back),
+                cx.listener(|this, ev: &gpui::MouseDownEvent, window, _cx| {
+                    this.forward_navigation(gpui::NavigationDirection::Back, ev.position, window);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(gpui::NavigationDirection::Forward),
+                cx.listener(|this, ev: &gpui::MouseDownEvent, window, _cx| {
+                    this.forward_navigation(
+                        gpui::NavigationDirection::Forward,
+                        ev.position,
+                        window,
+                    );
+                }),
+            )
+            .on_pinch(cx.listener(|this, ev: &gpui::PinchEvent, window, cx| {
+                let had_toolbar = this.toolbar_until.is_some();
+                this.forward_pinch(ev, window);
+                if had_toolbar && this.toolbar_until.is_none() {
+                    cx.notify();
+                }
+            }))
             .on_scroll_wheel(
                 cx.listener(|this, ev: &gpui::ScrollWheelEvent, window, _cx| {
                     // Only scroll when the pointer is over the remote picture; the wire
@@ -137,7 +162,7 @@ impl Render for ViewerView {
                     // which tracks our forwarded mouse moves).
                     let ending =
                         matches!(ev.touch_phase, TouchPhase::Ended | TouchPhase::Cancelled);
-                    if this.frame_px(ev.position, window, false).is_none() {
+                    if !this.pointer_in_remote_picture(ev.position) {
                         if ending && std::mem::take(&mut this.scrolling) {
                             this.engine.send_input_scroll(0, 0., 0., ScrollPhase::Ended);
                         }
@@ -152,13 +177,31 @@ impl Render for ViewerView {
                     // identical to the local gesture.
                     let dx_mm = -f32::from(delta.x) * MM_PER_PX;
                     let dy_mm = -f32::from(delta.y) * MM_PER_PX;
+                    let zero_delta = dx_mm == 0. && dy_mm == 0.;
                     let phase = match ev.touch_phase {
-                        TouchPhase::Started => ScrollPhase::Began,
-                        TouchPhase::Moved => ScrollPhase::Changed,
-                        TouchPhase::Ended | TouchPhase::Cancelled => ScrollPhase::Ended,
+                        TouchPhase::Started => {
+                            this.scrolling = true;
+                            ScrollPhase::Began
+                        }
+                        TouchPhase::Moved => {
+                            if zero_delta {
+                                return;
+                            }
+                            if !this.scrolling {
+                                this.scrolling = true;
+                                ScrollPhase::Began
+                            } else {
+                                ScrollPhase::Changed
+                            }
+                        }
+                        TouchPhase::Ended | TouchPhase::Cancelled => {
+                            if !std::mem::take(&mut this.scrolling) && zero_delta {
+                                return;
+                            }
+                            ScrollPhase::Ended
+                        }
                     };
                     this.forward_mouse(ev.position, MouseKind::Moved, window);
-                    this.scrolling = !ending;
                     this.engine.send_input_scroll(0, dx_mm, dy_mm, phase);
                 }),
             )
@@ -219,8 +262,14 @@ impl Render for ViewerView {
                             let presented = gpui::SurfacePresented(Arc::new(move |at| {
                                 telemetry.presented(pts, at)
                             }));
+                            let hit_target = hit_target.clone();
                             gpui::canvas(
-                                move |bounds, _, _| canvas_bounds.set(Some(bounds)),
+                                move |bounds, _, _| {
+                                    canvas_bounds.set(Some(bounds));
+                                    let mut target = hit_target.get();
+                                    target.canvas_bounds = Some(bounds);
+                                    hit_target.set(target);
+                                },
                                 move |bounds, _, window, _| {
                                     let picture = ObjectFit::Contain.get_bounds(
                                         bounds,
@@ -241,7 +290,12 @@ impl Render for ViewerView {
                             .into_any_element()
                         }
                         (_, Some(image)) => gpui::canvas(
-                            move |bounds, _, _| canvas_bounds.set(Some(bounds)),
+                            move |bounds, _, _| {
+                                canvas_bounds.set(Some(bounds));
+                                let mut target = hit_target.get();
+                                target.canvas_bounds = Some(bounds);
+                                hit_target.set(target);
+                            },
                             move |bounds, _, window, _| {
                                 // Img's intrinsic aspect ratio can expand its percentage
                                 // height under flex layout. Paint in the exact bounds used

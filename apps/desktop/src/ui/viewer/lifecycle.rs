@@ -43,6 +43,7 @@ impl ViewerView {
                     this.pressed_keys.clear();
                     this.buttons = 0;
                     this.scrolling = false;
+                    this.reset_gesture_state_local();
                     cx.notify();
                     window.refresh();
                 });
@@ -59,6 +60,10 @@ impl ViewerView {
                     .update(cx, |this, cx| {
                         if this.ended {
                             return false;
+                        }
+                        #[cfg(target_os = "macos")]
+                        if !this.observing {
+                            mac_trackpad::poll_permission();
                         }
                         this.sample_diagnostics();
                         if this.info_visible {
@@ -114,7 +119,10 @@ impl ViewerView {
                         if state != removent_client::recovery::State::Connected {
                             this.pressed_keys.clear();
                             this.buttons = 0;
+                            this.touch_active = false;
+                            this.last_touch = None;
                             this.scrolling = false;
+                            this.reset_gesture_state_local();
                             this.sent_modifiers = KeyModifiers::empty();
                             this.clip_clear_task = None;
                         }
@@ -134,6 +142,34 @@ impl ViewerView {
             }
         })
         .detach();
+
+        let hit_target: std::rc::Rc<std::cell::Cell<gestures::ViewerHitTarget>> =
+            Default::default();
+        let info_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<gpui::Pixels>>>> =
+            Default::default();
+        #[cfg(target_os = "macos")]
+        let trackpad_reg = if !observing && mac_trackpad::window_number_for(window) != 0 {
+            mac_trackpad::request_accessibility_once(engine.data_root());
+            if let Some((reg, mut rx)) = mac_trackpad::register(window, hit_target.clone()) {
+                use futures::StreamExt as _;
+                cx.spawn(async move |this: gpui::WeakEntity<ViewerView>, cx| {
+                    while let Some(ev) = rx.next().await {
+                        if this
+                            .update(cx, |this, _| this.handle_mac_gesture(ev))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                Some(reg)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         Self {
             recovery,
@@ -166,12 +202,26 @@ impl ViewerView {
             ended: false,
             focus,
             buttons: 0,
+            touch_active: false,
+            last_touch: None,
             scrolling: false,
             sent_modifiers: KeyModifiers::empty(),
             pressed_keys: HashSet::new(),
             last_mouse: None,
             toolbar_hide_seq: 0,
             clip_clear_task: None,
+            hit_target,
+            info_bounds,
+            active_gesture: None,
+            mobile_pinch_active: false,
+            mobile_pinch_span: 0.0,
+            legacy_gesture_active: false,
+            legacy_zoom_residual: 0.0,
+            legacy_dock_kind: None,
+            legacy_dock_accum: 0.0,
+            legacy_dock_fired: false,
+            #[cfg(target_os = "macos")]
+            _trackpad_reg: trackpad_reg,
             _subscriptions: vec![sub_activation],
         }
     }
@@ -211,6 +261,8 @@ impl ViewerView {
                 self.input_epoch = epoch;
                 self.pressed_keys.clear();
                 self.buttons = 0;
+                self.scrolling = false;
+                self.reset_gesture_state_local();
                 self.sent_modifiers = KeyModifiers::empty();
                 self.last_mouse = None;
             }
@@ -230,6 +282,7 @@ impl ViewerView {
                 .set_frame_geometry(self.session_generation, frame.width, frame.height);
             self.width = frame.width;
             self.height = frame.height;
+            self.sync_hit_target(window);
             self.fps_counter += 1;
             self.last_frame = Some(Instant::now());
         }
@@ -268,12 +321,21 @@ impl ViewerView {
 
     pub(super) fn toggle_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.info_visible = !self.info_visible;
+        if !self.info_visible {
+            self.info_bounds.set(None);
+        }
+        self.sync_hit_target(window);
         self.diagnostics = self.engine.client_diagnostics(self.session_generation);
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     pub(super) fn disconnect(&mut self, window: &mut Window) {
+        self.cancel_active_gestures();
+        #[cfg(target_os = "macos")]
+        {
+            self._trackpad_reg = None;
+        }
         self.clip_clear_task = None;
         self.pressed_keys.clear();
         self.buttons = 0;

@@ -239,11 +239,25 @@ mod tests {
     }
 }
 
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(target_os = "android")]
+pub fn capture_frame_rate(_id: u32) -> u8 {
+    crate::android::refresh_rate()
+}
+#[cfg(target_os = "android")]
+impl DisplayGeometry {
+    pub fn all() -> Vec<Self> {
+        crate::android::displays()
+    }
+    pub fn main() -> Option<Self> {
+        Self::all().into_iter().next()
+    }
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
 pub fn capture_frame_rate(_id: u32) -> u8 {
     30
 }
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
 impl DisplayGeometry {
     pub fn all() -> Vec<Self> {
         #[cfg(target_os = "linux")]

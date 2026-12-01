@@ -186,7 +186,7 @@ WSS 容器冷启动时，仅允许凭据唯一定位一个离线房间的控制�
 Hello{ app_version, device_name, os_ver, caps[] }
 HelloAck{ proto_version, caps[], resume_token_opt }
 ```
-- `feature_bits`：按位声明扩展（bit0=file-transfer, bit1=two-way-audio, bit2=hdr, bit5=software AV1 temporal units, bit9=dynamic video profiles, bit10=automation RPC, bit11=automation handover, bit12=H264_ONLY（无 HEVC 解码器）, …）。
+- `feature_bits`：按位声明扩展（bit0=file-transfer, bit1=two-way-audio, bit2=hdr, bit5=software AV1 temporal units, bit9=dynamic video profiles, bit10=automation RPC, bit11=automation handover, bit12=H264_ONLY（无 HEVC 解码器）, bit13=automation driver（桌面 Cua Driver 窗口与浏览器桥接）, bit14=mobile host（移动触控被控端）, bit15=trackpad gestures（触控板手势转发）, …）。
 - 版本不兼容且无公共特性集 → `Error{code=VersionMismatch}` 后关流。
 
 ### 5.2 会话协商
@@ -266,9 +266,18 @@ enum ControlMsg {
     // （FileChunkStream 帧：[u64 transfer_id][u64 offset][u32 len][data]），
     // 避免大流量阻塞控制流队头。
     FileOffer { … } FileAccept { … } FileProgress { … } FileComplete { … } FileCancel { … }
+    Error { code },
+    // 扩展（尾追加，兼容 §8）：
+    NegotiateOffer { n },
+    NegotiateReply { ack },
+    FrameGeometry { width: u32, height: u32 },
+    VideoPreferences { quality },
+    TouchEvent { phase: TouchPhase, points: Vec<TouchPoint> },
+    SystemAction { action: SystemAction },
+    TrackpadGesture { display_id: u64, kind: GestureKind, phase: GesturePhase, delta: f32, velocity: f32 },
 }
 ```
-注：鼠标坐标为目标显示器像素空间（逻辑像素 × 缩放后）的 `f32`；枚举变体只增不改义（§8）。
+注：鼠标坐标为目标显示器像素空间（逻辑像素 × 缩放后）的 `f32`；移动端 `TouchEvent`（最多 10 个触点）采用相对当前视频帧区域的 `[0..=65535]` 归一化坐标 `u16`，并支持 `MOBILE_HOST` 导航与锁屏/通知栏等 `SystemAction`。`MOBILE_HOST` 会声明 `AUTOMATION | AUTOMATION_HANDOVER`，不声明 `AUTOMATION_DRIVER`（不在移动端开启 Browser Use）。声明 `TRACKPAD_GESTURES`（bit 15）时，控制端可通过 `TrackpadGesture` 转发双指缩放、旋转、智能缩放、页面导航及系统调度中心/桌面切换手势（`delta` 为增量变化量）。枚举变体只增不改义（§8）。
 
 原生会话的 `ClipboardSync` 由独立低优先级 bidi 流发送：`CLP1` 四字节魔数，
 随后一条上述长度前缀消息，最后 FIN。每份快照最多 4 MiB、30 秒期限；每端同时

@@ -100,7 +100,8 @@ pub(super) async fn run_connection(
     let host_cfg = HostConfig {
         authentication: ctx.settings.authentication.clone(),
         auth_paths: Some(ctx.paths.clone()),
-        audio_available: cfg!(target_os = "macos") && !ctx.settings.window_server_capture,
+        audio_available: cfg!(any(target_os = "macos", target_os = "android"))
+            && !ctx.settings.window_server_capture,
         preapproved_only: ctx.settings.paired_only,
         device_name: ctx.settings.device_name.clone(),
         admission: ctx.settings.admission,
@@ -112,6 +113,7 @@ pub(super) async fn run_connection(
         } else {
             ctx.local_clip.clone()
         },
+        mobile_host: cfg!(target_os = "android"),
     };
 
     let mut display_awake = None;
@@ -122,6 +124,12 @@ pub(super) async fn run_connection(
         &mut peers,
         &host_cfg,
         interactions,
+        cfg!(any(
+            target_os = "macos",
+            target_os = "linux",
+            windows,
+            target_os = "android"
+        )) && !ctx.settings.window_server_capture,
         || async {
             // Authentication and admission precede this callback, including
             // quick resume. Unapproved peers cannot wake the physical screen.

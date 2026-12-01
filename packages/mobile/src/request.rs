@@ -129,6 +129,13 @@ pub enum Input {
     Text {
         text: String,
     },
+    Touch {
+        phase: removent_proto::TouchPhase,
+        points: Vec<removent_proto::TouchPoint>,
+    },
+    SystemAction {
+        action: removent_proto::SystemAction,
+    },
 }
 
 impl Input {
@@ -198,6 +205,15 @@ impl Input {
                     })
                     .collect()
             }
+            Self::Touch { phase, points } => {
+                ensure!(
+                    points.len() <= removent_proto::MAX_TOUCH_POINTS
+                        && (!points.is_empty() || phase == removent_proto::TouchPhase::Cancel),
+                    "Invalid touch event"
+                );
+                vec![ControlMsg::TouchEvent { phase, points }]
+            }
+            Self::SystemAction { action } => vec![ControlMsg::SystemAction { action }],
         })
     }
 }
@@ -266,5 +282,43 @@ mod tests {
             .messages()
             .is_err()
         );
+        let touch = serde_json::from_value::<Input>(serde_json::json!({
+            "kind": "touch",
+            "phase": "down",
+            "points": [{"id": 0, "x_norm": 1200, "y_norm": 2400, "pressure": 255}]
+        }))
+        .unwrap()
+        .messages()
+        .unwrap();
+        assert!(matches!(touch[0], ControlMsg::TouchEvent { .. }));
+        let too_many: Vec<_> = (0..=removent_proto::MAX_TOUCH_POINTS)
+            .map(|id| removent_proto::TouchPoint {
+                id: id as u32,
+                x_norm: 0,
+                y_norm: 0,
+                pressure: 255,
+            })
+            .collect();
+        assert!(
+            Input::Touch {
+                phase: removent_proto::TouchPhase::Move,
+                points: too_many
+            }
+            .messages()
+            .is_err()
+        );
+        let sys = serde_json::from_value::<Input>(serde_json::json!({
+            "kind": "system_action",
+            "action": "home"
+        }))
+        .unwrap()
+        .messages()
+        .unwrap();
+        assert!(matches!(
+            sys[0],
+            ControlMsg::SystemAction {
+                action: removent_proto::SystemAction::Home
+            }
+        ));
     }
 }

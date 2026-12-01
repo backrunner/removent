@@ -47,6 +47,7 @@ async fn login_window_admission_uses_available_caps_and_never_prompts() {
                 video_fps: 30,
                 input_sink: Some(Arc::new(removent_host::RecorderInputSink::default())),
                 local_clip: None,
+                mobile_host: false,
             };
             let interactions = || HostInteractions {
                 show_pairing_pin: Box::new(|_| panic!("LoginWindow must not pair")),

@@ -20,6 +20,13 @@ impl Session<'_> {
         })).await
     }
 
+    async fn observe(&mut self, command: Value) -> Value {
+        self.sequence += 1;
+        call(self.input, self.output, self.sequence, "removent_observe", json!({
+            "session_id": self.id, "operation_id": format!("obs-{}", self.sequence), "command": command
+        })).await
+    }
+
     async fn driver(&mut self, tool: &str, arguments: Value) -> Value {
         self.command(json!({"action":"driver","generation":self.generation,"tool":tool,"arguments":arguments})).await
     }
@@ -509,14 +516,19 @@ pub(super) async fn exercise(
             .success()
     );
     wait_until_process_exits(pid, "external termination").await;
-    let caps = session.command(json!({"action":"capabilities"})).await;
-    assert_eq!(success(&caps)["browser"]["state"], "setup_required");
+    let caps = success(&session.observe(json!({"action":"capabilities"})).await).clone();
+    assert_eq!(caps["browser"]["state"], "setup_required");
+    let rejected_mutation = session
+        .observe(json!({"action":"type_text","text":"nope"}))
+        .await;
+    assert_eq!(rejected_mutation["isError"], true);
     let reopened = session.driver("browser_prepare", json!({})).await;
     let pid = success(&reopened)["prepared_pid"].as_u64().unwrap();
     drop(executor.manual_input(false).await.unwrap());
-    // An idle host must clean up at takeover, before any further driver calls.
-    wait_until_process_exits(pid, "idle takeover").await;
-    let status = session.command(json!({"action":"control_status"})).await;
+    // Human takeover pauses automation and invalidates observation tokens,
+    // without terminating Cua Driver or the user-observable browser.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let status = session.observe(json!({"action":"control_status"})).await;
     let revision = &success(&status)["revision"];
     tokio::time::sleep(Duration::from_millis(520)).await;
     success(
@@ -524,15 +536,38 @@ pub(super) async fn exercise(
             .command(json!({"action":"resume_control","revision":revision}))
             .await,
     );
-    let old = session.driver("list_windows", json!({})).await;
-    assert_eq!(
-        old["structuredContent"]["error"]["code"],
-        "stale_driver_generation"
+    let survived = session.observe(json!({"action":"driver","generation":session.generation,"tool":"list_windows","arguments":{}})).await;
+    assert_ne!(
+        survived["isError"], true,
+        "Cua Driver should survive takeover: {survived}"
     );
-    let rediscovered = session.command(json!({"action":"driver_tools"})).await;
-    session.generation = success(&rediscovered)["generation"].clone();
     let prepared = session.driver("browser_prepare", json!({})).await;
-    let browser = success(&prepared)["prepared_pid"].as_u64().unwrap();
+    assert_eq!(
+        prepared["structuredContent"]["error"]["code"],
+        "browser_already_prepared"
+    );
+    let win_list = session.driver("list_windows", json!({"pid":pid})).await;
+    let first_win = success(&win_list)
+        .get("result")
+        .and_then(|r| r["windows"].as_array())
+        .and_then(|w| w.first())
+        .and_then(|w| w["window_id"].as_u64())
+        .unwrap_or(1);
+    let verified = session
+        .observe(json!({
+            "action":"driver",
+            "generation":session.generation,
+            "tool":"verify_state",
+            "arguments":{
+                "pid":pid,
+                "window_id":first_win,
+                "timeout_ms":500,
+                "stable_samples":1,
+                "expect":[{"window":{"exists":true}}]
+            }
+        }))
+        .await;
+    assert_ne!(verified["isError"], true, "{verified}");
     let permissions = session.driver("check_permissions", json!({})).await;
     let sidecar = success(&permissions)["result"]["source"]["pid"]
         .as_u64()
@@ -546,7 +581,7 @@ pub(super) async fn exercise(
     );
     // The real Chromium process has a separate group. The host must clean
     // it up on the idle path without relying on a later client command.
-    wait_until_process_exits(browser, "idle driver crash").await;
+    wait_until_process_exits(pid, "idle driver crash").await;
     let refreshed = session.command(json!({"action":"driver_tools"})).await;
     assert_ne!(success(&refreshed)["generation"], session.generation);
     eprintln!(

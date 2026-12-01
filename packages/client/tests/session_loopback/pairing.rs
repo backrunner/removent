@@ -35,6 +35,7 @@ async fn wrong_pin_fails_with_pairing_error() {
             video_fps: 30,
             input_sink: None,
             local_clip: None,
+            mobile_host: false,
         };
         let interactions = HostInteractions {
             show_pairing_pin: Box::new(move |pin| {

@@ -1,6 +1,6 @@
 # Computer Use MCP
 
-macOS 被控端支持通过 MCP 或 CLI 发起已保存的 Removent 连接、观察应用与屏幕并执行操作。可选的 Cua Driver 由 Removent Host 管理，提供精确窗口截图、可访问性树、窗口定向输入和隔离 Chromium 的页面操作。
+macOS、Windows、Linux 桌面端与 Android 被控端均支持通过 MCP 或 CLI 发起已保存的 Removent 连接、观察画面/界面并执行操作。在桌面端，可选的 Cua Driver（v0.70.5）由 Removent Host 管理，提供精确窗口截图、可访问性树、窗口定向输入（含菜单调用、置顶、双击、右键、热键与状态核验）以及隔离或已绑定 Chromium 的页面调试自动化；Android 被控端仅通过无障碍与屏幕采集提供 `AUT1` 触控与界面树操作，不提供 Browser Use。
 
 ## 配置
 
@@ -41,7 +41,7 @@ MCP 客户端配置示例（使用本次代码构建的 app bundle）：
 REMOVENT_BUNDLE_CUA_DRIVER=1 bash scripts/build/package.sh
 ```
 
-打包脚本校验固定的 Cua Driver 0.53.0 预发布归档，将 arm64 执行文件及许可证放入 `RemoventHost.app`，并按 Host 的签名身份签署。可设置 `REMOVENT_CUA_DRIVER_ARCHIVE` 使用同一归档进行离线打包。主控电脑只需要 Removent CLI 或 MCP。上游版本与文件可从发布页核对。[Cua Driver 0.53.0](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.53.0)
+打包脚本校验固定的 Cua Driver 0.70.5 预发布归档，将其执行文件及许可证打入桌面应用及便携归档，同时附带 `removent-mcp`。可设置 `REMOVENT_CUA_DRIVER_ARCHIVE` 使用同一归档进行离线打包。主控电脑只需要 Removent CLI 或 MCP。上游版本与文件可从发布页核对。[Cua Driver 0.70.5](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.70.5)
 
 在被控端已有 `automation_allowed_peers` 授权的前提下启用：
 
@@ -63,6 +63,8 @@ removent-cli automation connect <saved-id>
 
 收到 `{"status":"connected",...}` 后，每行发送一条 JSON 请求并读取一条响应。同一进程内保持会话，截图在 JSON 中返回 base64。关闭 stdin 或按 Ctrl-C 断开 CLI 会话。
 
+如果响应包含 `"shared_connection":true`，CLI 正在借用本机已有连接。连接所有者退出后，空闲的 CLI 会输出 `{"status":"disconnected"}` 并退出，即使 stdin 仍然打开。
+
 ```json
 {"version":1,"operation_id":"caps","command":{"action":"capabilities"}}
 {"version":1,"operation_id":"driver","command":{"action":"driver_tools"}}
@@ -77,6 +79,7 @@ removent-cli automation connect <saved-id>
 | `removent_status` | `connecting`、`connected`、`failed` 或 `disconnected`，含错误、活动操作和远端 `control` 状态 |
 | `removent_disconnect` | 取消连接/任务并清理条目；借用的桌面连接继续存在 |
 | `removent_cancel` | 取消指定 `operation_id`；已发生的输入不回滚 |
+| `removent_observe` | 只读观察工具（`readOnlyHint: true`），拒绝任何会触发远端变更的命令 |
 | `computer` | 输入 `session_id`、唯一 `operation_id` 和 `command` |
 
 连接就绪后先调用能力查询：
@@ -98,7 +101,7 @@ removent-cli automation connect <saved-id>
 
 使用最新窗口树的 `element_token` 点击、输入或设置值。窗口像素操作需要同一窗口最新图片中的 `capture_id` 和图内坐标。窗口观察最长有效 60 秒，重新读取窗口或执行操作后需要使用新观察。窗口操作固定使用后台派发，以驱动返回的 route 和结果为准。`get_window_state` 可在一条调用里返回树与 MCP 图片；复查时可传 `since: "latest"` 取树差量，需要图片时显式指定 `include_screenshot`。远端桌面级操作仍使用 `state`、`snapshot` 和 `screenshot` 等基础命令。
 
-人工接管会立即作废观察并清理已启动的驱动和隔离浏览器。恢复控制或驱动重启后，重新调用 `driver_tools`，并重新读取窗口与页面。结束时调用 `{"action":"driver_close","generation":"..."}` 清理运行时和隔离浏览器。借用桌面连接时，CLI 或 MCP 退出只结束本地借用；RVP 仍在运行时可用 `driver_close` 提前清理。
+人工接管会立即作废观察并失效坐标/元素引用（`invalidate_action_references`），同时保留当前 Cua Driver 进程与已打开的隔离 Chromium 页面，避免页面状态丢失。恢复控制权后无需重启浏览器，只需重新读取窗口树或页面状态刷新引用即可。结束时调用 `{"action":"driver_close","generation":"..."}` 清理运行时和隔离浏览器。借用桌面连接时，CLI 或 MCP 退出只结束本地借用；RVP 仍在运行时可用 `driver_close` 提前清理。
 
 ### Browser Use
 
@@ -120,6 +123,8 @@ removent-cli settings set automation_existing_browser_peers <64位主控证书�
 多个指纹用英文逗号分隔。清空此设置撤销已有 profile 授权。`driver_tools` 的 `browser.existing_profile_enabled` 报告当前连接的授权状态。用 `list_windows` 找到正在运行的 Chromium 窗口，再用 `browser_prepare { pid, window_id }` 请求接入该精确窗口。经被控端用户同意允许浏览器切到前台时，可在这次准备请求加 `allow_foreground: true`，以支持 Chromium 的调试授权流程。
 
 准备后用相同的 `pid` 和 `window_id` 调用 `get_browser_state`。确认绑定为 `exact` 且 `endpoint_access_class` 为 `existing_profile_approved` 后，可使用该窗口的标签页和页面操作。关闭驱动会释放调试会话；Chrome、已有标签页和登录状态继续由原浏览器管理。[Cua Driver 的浏览器指南](https://cua.ai/docs/cua-driver/guides/browsers)
+
+重新绑定时，如果 Host 拒绝了指定的进程或窗口，先前的 `target_id` 会失效。请用正确的进程和窗口重新获取 `target_id`。在同一驱动会话中再次准备同一进程的同一窗口，仍可用原来的 `managed_tab_id` 关闭本会话创建的标签页。
 
 已有 profile 的标签页新建和关闭要求 Chromium 发布本机调试端点。Host 每次都重新验证 Cua Driver 的授权与窗口，并在执行变更前核对本机调试连接的标签页清单。Chrome 可以对该连接再次要求本机确认。若本机输入触发人工接管，当前操作会取消。调试端点含有其他窗口的标签页时，Host 会拒绝变更。[Chrome 调试连接授权](https://developer.chrome.com/blog/chrome-devtools-mcp-debug-your-browser-session)
 
@@ -183,6 +188,8 @@ removent-cli settings set automation_existing_browser_peers <64位主控证书�
 示例中的 `2` 必须替换为当前 revision。恢复要求没有未释放的人工输入，且最后一次人工输入距今至少 500ms。若收到 `manual_busy` 或 `control_changed`，重新观察控制状态，不循环抢占正在使用 viewer 的用户。MCP 在成功恢复后记住新 revision；也可在 `computer` 顶层显式传入 `control_revision`。每次接管或恢复都会作废旧截图坐标和 AX 引用，继续操作前重新截图或读取树。相同 operation ID 始终返回原操作结果，不能用它重新执行已被拒绝的动作。
 
 主控端通过 MCP 或受支持平台的 CLI 建立连接后，可在 macOS、Windows 或 Linux 桌面端选择同一台已保存的设备并点击连接。桌面端会打开带有「正在旁观」标签的只读画面，使用同一条 RVP 会话。Windows 使用当前用户专属的命名管道，macOS 和 Linux 使用当前用户专属的本地 socket。关闭旁观窗口只结束本地订阅；MCP 或 CLI 断开后，旁观窗口显示会话结束。画面使用单帧队列，每秒最多约 30 帧，旁观期间键鼠输入和音频关闭。
+
+如果视频源先结束，旁观也会结束。只要 RVP 连接仍然可用，MCP 和 CLI 就能继续查询控制状态和执行已获授权的操作。
 
 Cua Driver 提供窗口截图、图树组合观察和树差量。通用条件等待及更细的认证阶段仍待实现。首次证书确认和一次性凭据输入由桌面端完成，MCP 和 CLI 连接保存并完成本地信任确认的目标。
 

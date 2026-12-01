@@ -160,6 +160,8 @@ struct ClientChannels {
     cmd: Option<ClientCommands>,
     codec: String,
     observing: bool,
+    mobile_host: bool,
+    trackpad_gestures: bool,
 }
 
 enum ClientCommands {
@@ -215,6 +217,8 @@ impl ClientChannels {
         self.cmd = None;
         self.codec.clear();
         self.observing = false;
+        self.mobile_host = false;
+        self.trackpad_gestures = false;
         self.generation
     }
 }
@@ -266,6 +270,20 @@ impl ClientAttempt {
     fn progress_sink(&self) -> ConnectionProgress {
         let attempt = self.clone();
         Arc::new(move |stage| attempt.progress(stage))
+    }
+
+    fn set_mobile_host(&self, mobile_host: bool) {
+        let mut channels = self.channels.lock().unwrap();
+        if channels.generation == self.generation {
+            channels.mobile_host = mobile_host;
+        }
+    }
+
+    fn set_trackpad_gestures(&self, supported: bool) {
+        let mut channels = self.channels.lock().unwrap();
+        if channels.generation == self.generation {
+            channels.trackpad_gestures = supported;
+        }
     }
 
     fn publish(
@@ -490,6 +508,7 @@ impl Engine {
             Settings::default(),
         );
         engine.client_channels.lock().unwrap().cmd = Some(ClientCommands::Standard(cmd));
+        engine.client_channels.lock().unwrap().trackpad_gestures = true;
         engine.client_channels.lock().unwrap().recovery.connected();
         engine
     }

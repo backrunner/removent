@@ -9,7 +9,10 @@ mod compat_decompression;
 pub mod scale;
 #[cfg(target_vendor = "apple")]
 pub mod video;
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(target_os = "android")]
+#[path = "android/mod.rs"]
+pub mod video;
+#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
 #[path = "portable.rs"]
 pub mod video;
 

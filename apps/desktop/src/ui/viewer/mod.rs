@@ -10,7 +10,7 @@ use gpui::{
 };
 use gpui_component::{ActiveTheme, TITLE_BAR_HEIGHT, TitleBar};
 use removent_core::latest::Receiver;
-use removent_proto::{KeyKind, KeyModifiers, MouseKind, ScrollPhase};
+use removent_proto::{GestureKind, GesturePhase, KeyKind, KeyModifiers, MouseKind, ScrollPhase};
 use rust_i18n::t;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -79,6 +79,8 @@ pub struct ViewerView {
     /// Currently held remote mouse buttons (bit0 left, bit1 right, bit2 middle),
     /// mirrored into every outbound mouse event.
     buttons: u8,
+    touch_active: bool,
+    last_touch: Option<removent_proto::TouchPoint>,
     scrolling: bool,
     /// Modifier state last forwarded to the host; ModifiersChanged events are diffed
     /// against it to derive per-modifier FlagsChanged key events.
@@ -95,6 +97,18 @@ pub struct ViewerView {
     toolbar_hide_seq: u64,
     /// Pending local-clipboard clear (drop = cancel); armed on window focus loss.
     clip_clear_task: Option<Task<()>>,
+    hit_target: std::rc::Rc<std::cell::Cell<gestures::ViewerHitTarget>>,
+    info_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<gpui::Pixels>>>>,
+    active_gesture: Option<GestureKind>,
+    mobile_pinch_active: bool,
+    mobile_pinch_span: f32,
+    legacy_gesture_active: bool,
+    legacy_zoom_residual: f32,
+    legacy_dock_kind: Option<GestureKind>,
+    legacy_dock_accum: f32,
+    legacy_dock_fired: bool,
+    #[cfg(target_os = "macos")]
+    _trackpad_reg: Option<mac_trackpad::TrackpadRegistration>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -129,9 +143,12 @@ pub fn open_viewer_window(
     handle.map(|_| ()).map_err(|e| e.to_string())
 }
 
+mod gestures;
 mod input;
 mod keys;
 mod lifecycle;
+#[cfg(target_os = "macos")]
+mod mac_trackpad;
 mod render;
 #[cfg(test)]
 mod tests;

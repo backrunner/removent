@@ -1,19 +1,23 @@
 use super::*;
-use removent_input::{keyboard::KeyboardInjector, mouse::MouseInjector};
+use removent_input::{
+    keyboard::{inject_key, key_text},
+    mouse::MouseInjector,
+};
 use removent_proto::automation::Button;
 use removent_proto::{KeyKind, KeyModifiers, MouseKind, ScrollPhase};
 mod cleanup;
 
-struct Gesture {
-    keyboard: KeyboardInjector,
+struct Gesture<'a> {
+    modifiers: KeyModifiers,
     mouse: MouseInjector,
     key: Option<(u16, Option<char>)>,
     button: Option<MouseKind>,
     point: (f64, f64),
     scroll: bool,
-    control: crate::control::Control,
+    control: &'a crate::control::Control,
+    cancel: &'a CancellationToken,
 }
-impl Gesture {
+impl Gesture<'_> {
     fn modifiers(&mut self, mods: KeyModifiers) -> Result<(), Failure> {
         for (vk, flag) in [
             (0x37, KeyModifiers::COMMAND),
@@ -21,70 +25,61 @@ impl Gesture {
             (0x3a, KeyModifiers::OPTION),
             (0x3b, KeyModifiers::CONTROL),
         ] {
-            if self.keyboard.modifiers.contains(flag) != mods.contains(flag) {
-                let next = if mods.contains(flag) {
-                    self.keyboard.modifiers | flag
-                } else {
-                    self.keyboard.modifiers & !flag
-                };
-                self.keyboard
-                    .inject(vk, next, KeyKind::FlagsChanged, None)
-                    .map_err(failure)?;
+            if self.modifiers.contains(flag) != mods.contains(flag) {
+                let mut next = self.modifiers;
+                next.set(flag, mods.contains(flag));
+                check_cancel(self.cancel)?;
+                inject_key(vk, next, KeyKind::FlagsChanged, None).map_err(failure)?;
+                self.modifiers = next;
             }
         }
         Ok(())
     }
     fn mouse(&mut self, kind: MouseKind, p: (f64, f64)) -> Result<(), Failure> {
-        self.point = p;
+        check_cancel(self.cancel)?;
         let local = self.control.local_state();
         if cleanup::button_index(kind).is_some_and(|index| local.button(index)) {
             return Ok(());
         }
         let flags = if cleanup::button_index(kind).is_some() {
-            self.keyboard.modifiers | local.modifiers()
+            self.modifiers | local.modifiers()
         } else {
-            self.keyboard.modifiers
+            self.modifiers
         };
-        self.mouse.inject(kind, p.0, p.1, flags).map_err(failure)
+        self.mouse.inject(kind, p.0, p.1, flags).map_err(failure)?;
+        self.point = p;
+        Ok(())
     }
-    fn key(
-        &mut self,
-        vk: u16,
-        text: Option<char>,
-        hold: u32,
-        cancel: &CancellationToken,
-    ) -> Result<(), Failure> {
-        check_cancel(cancel)?;
+    fn key(&mut self, vk: u16, text: Option<char>, hold: u32) -> Result<(), Failure> {
+        check_cancel(self.cancel)?;
+        inject_key(vk, self.modifiers, KeyKind::Down, text).map_err(failure)?;
         self.key = Some((vk, text));
-        self.keyboard
-            .inject(vk, self.keyboard.modifiers, KeyKind::Down, text)
-            .map_err(failure)?;
-        pause(hold, cancel)?;
+        pause(hold, self.cancel)?;
         let local = self.control.local_state();
-        if !local.key(cleanup::native_key(vk)) {
-            self.keyboard
-                .inject(
-                    vk,
-                    self.keyboard.modifiers | local.modifiers(),
-                    KeyKind::Up,
-                    text,
-                )
-                .map_err(failure)?;
+        let native_vk = cleanup::native_key(vk);
+        if !local.key(native_vk) {
+            inject_key(
+                native_vk,
+                self.modifiers | local.modifiers(),
+                KeyKind::Up,
+                text,
+            )
+            .map_err(failure)?;
         }
         self.key = None;
         Ok(())
     }
 }
-impl Drop for Gesture {
+impl Drop for Gesture<'_> {
     fn drop(&mut self) {
         let plan = cleanup::plan(
             self.key.take(),
             self.button.take(),
-            self.keyboard.modifiers,
+            self.modifiers,
             self.control.local_state(),
         );
         if let Some((vk, text)) = plan.key {
-            let _ = self.keyboard.inject(vk, plan.flags, KeyKind::Up, text);
+            let _ = inject_key(vk, plan.flags, KeyKind::Up, text);
         }
         if let Some(up) = plan.button {
             let _ = self
@@ -95,7 +90,7 @@ impl Drop for Gesture {
             let _ = removent_input::inject_scroll_pixels(0., 0., ScrollPhase::Ended);
         }
         for (vk, flags) in plan.modifier_releases {
-            let _ = self.keyboard.inject(vk, flags, KeyKind::FlagsChanged, None);
+            let _ = inject_key(vk, flags, KeyKind::FlagsChanged, None);
         }
     }
 }
@@ -227,8 +222,9 @@ pub fn execute(
     control: &crate::control::Control,
 ) -> Outcome {
     let mut g = Gesture {
-        control: control.clone(),
-        keyboard: Default::default(),
+        control,
+        cancel,
+        modifiers: KeyModifiers::empty(),
         mouse: Default::default(),
         key: None,
         button: None,
@@ -255,9 +251,8 @@ pub fn execute(
                 Button::Middle => (MouseKind::MiddleDown, MouseKind::MiddleUp),
             };
             for _ in 0..*count {
-                check_cancel(cancel)?;
-                g.button = Some(up);
                 g.mouse(down, p)?;
+                g.button = Some(up);
                 pause(*hold_ms, cancel)?;
                 g.mouse(up, p)?;
                 g.button = None;
@@ -271,8 +266,8 @@ pub fn execute(
         } => {
             let a = screen.point(*from)?;
             let b = screen.point(*to)?;
-            g.button = Some(MouseKind::LeftUp);
             g.mouse(MouseKind::LeftDown, a)?;
+            g.button = Some(MouseKind::LeftUp);
             let steps = (*duration_ms / 16).max(1);
             for step in 1..=steps {
                 pause(*duration_ms / steps, cancel)?;
@@ -287,44 +282,73 @@ pub fn execute(
         }
         Command::Scroll { point, dx, dy } => {
             g.mouse(MouseKind::Moved, screen.point(*point)?)?;
-            g.scroll = true;
+            check_cancel(cancel)?;
             // API uses viewport pixels: positive y scrolls content down, matching browser wheel events.
             // The shared injector already converts viewport deltas to CG's sign.
             removent_input::inject_scroll_pixels(*dx, *dy, ScrollPhase::Began).map_err(failure)?;
+            g.scroll = true;
             removent_input::inject_scroll_pixels(0., 0., ScrollPhase::Ended).map_err(failure)?;
             g.scroll = false;
         }
         Command::PressKey { key, hold_ms } => {
             let (mods, vk) = chord(key)?;
             g.modifiers(mods)?;
-            g.key(vk, None, *hold_ms, cancel)?;
+            g.key(vk, None, *hold_ms)?;
         }
         Command::TypeText { text } => {
-            if text
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-            {
+            if text.chars().any(|c| {
+                !matches!(c, '\n' | '\r' | '\t')
+                    && key_text(
+                        removent_input::UNICODE_ONLY_VK,
+                        KeyModifiers::empty(),
+                        Some(c),
+                    )
+                    .is_none()
+            }) {
                 return Err(Failure::new(
                     "invalid_argument",
-                    "Text contains unsupported control characters",
+                    "Text contains unsupported control or macOS function-key characters",
                 ));
             }
-            for c in text.chars() {
+            for c in normalized_type_text(text).chars() {
                 let (vk, text) = match c {
                     '\n' | '\r' => (0x24, None),
                     '\t' => (0x30, None),
                     _ => (removent_input::UNICODE_ONLY_VK, Some(c)),
                 };
-                g.key(vk, text, 0, cancel)?;
+                g.key(vk, text, 0)?;
             }
         }
         _ => return Err(Failure::new("unsupported", "Unsupported input action")),
     }
     executed()
 }
+
+fn normalized_type_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn normalizes_crlf_before_typing() {
+        assert_eq!(normalized_type_text("a\r\nb\r\nc\n"), "a\nb\nc\n");
+    }
+    #[test]
+    fn type_text_rejects_macos_function_key_characters_before_dispatch() {
+        let error = execute(
+            &Command::TypeText {
+                text: "\u{f701}".into(),
+            },
+            &screen::Screen::default(),
+            &CancellationToken::new(),
+            &Default::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "invalid_argument");
+    }
+
     #[test]
     fn chords_validate_before_injecting() {
         assert_eq!(

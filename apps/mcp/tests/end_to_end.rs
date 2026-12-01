@@ -179,24 +179,28 @@ async fn exercise(native: bool, driver_path: Option<String>, existing_profile: O
             video_fps: 30,
             input_sink: Some(Arc::new(removent_host::RecorderInputSink::default())),
             local_clip: None,
+            mobile_host: false,
         };
         let interactions = removent_host::HostInteractions {
             show_pairing_pin: Box::new(|_| panic!("Already paired")),
             admission_prompt: Box::new(|_, _| Box::pin(async { panic!("Already trusted") })),
         };
-        let (s, _, _, commands, sink, source) = removent_host::serve_connection(
+        let (s, _, _, commands, sink, source) = removent_host::serve_connection_with_display(
             conn.clone(),
             &host,
             &mut peers,
             &cfg,
             interactions,
-            removent_proto::DisplayInfo {
-                id: 1,
-                w_px: 320,
-                h_px: 240,
-                scale: 1.,
-                dpi: 96,
-                is_main: true,
+            true,
+            || async {
+                Ok(removent_proto::DisplayInfo {
+                    id: 1,
+                    w_px: 320,
+                    h_px: 240,
+                    scale: 1.,
+                    dpi: 96,
+                    is_main: true,
+                })
             },
         )
         .await

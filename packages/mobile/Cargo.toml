@@ -19,6 +19,16 @@ serde_json.workspace = true
 anyhow.workspace = true
 hex.workspace = true
 
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-sys = { version = "0.6", features = ["audio", "bitmap"] }
+removent-host = { workspace = true }
+removent-automation = { workspace = true }
+removent-media-capture = { workspace = true }
+removent-input = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
 [dev-dependencies]
 tempfile = "3"
 

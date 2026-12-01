@@ -1,6 +1,9 @@
 //! Input injection abstraction: real CGEventPost and a test recorder.
 
-use removent_proto::{KeyKind, KeyModifiers, MouseKind, ScrollPhase};
+use removent_proto::{
+    GestureKind, GesturePhase, KeyKind, KeyModifiers, MouseKind, ScrollPhase, SystemAction,
+    TouchPhase, TouchPoint,
+};
 
 /// Mouse button bits carried in `MouseEvent.buttons` (client convention:
 /// bit0=left, bit1=right, bit2=middle).
@@ -42,6 +45,22 @@ pub trait InputSink: Send + Sync {
     /// Default no-op (test recorders don't need it).
     fn set_capture_dims(&self, _width_px: u32, _height_px: u32) {}
     fn set_capture_display(&self, _display_id: u64) {}
+    fn touch(&self, _phase: TouchPhase, _points: &[TouchPoint]) -> Result<(), String> {
+        Ok(())
+    }
+    fn system_action(&self, _action: SystemAction) -> Result<(), String> {
+        Ok(())
+    }
+    fn gesture(
+        &self,
+        _display_id: u64,
+        _kind: GestureKind,
+        _phase: GesturePhase,
+        _delta: f32,
+        _velocity: f32,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Maps a Moved event to the matching drag kind when a button is held; all
@@ -83,6 +102,7 @@ pub struct RealInputSink {
 struct SessionInjection {
     mouse: removent_input::mouse::MouseInjector,
     keyboard: removent_input::keyboard::KeyboardInjector,
+    gesture: removent_input::gesture::GestureInjector,
     #[cfg(not(target_os = "macos"))]
     scroll: removent_input::keyboard::ScrollInjector,
 }
@@ -189,6 +209,20 @@ impl InputSink for RealInputSink {
         self.capture_display
             .store(display_id, std::sync::atomic::Ordering::Relaxed);
     }
+    fn gesture(
+        &self,
+        _display_id: u64,
+        kind: GestureKind,
+        phase: GesturePhase,
+        delta: f32,
+        velocity: f32,
+    ) -> Result<(), String> {
+        let mut injection = self.injection.lock().unwrap();
+        let modifiers = injection.keyboard.modifiers;
+        injection
+            .gesture
+            .inject(kind, phase, delta as f64, velocity as f64, modifiers)
+    }
 }
 
 /// Tracks pressed keys and held mouse buttons so the host can inject the
@@ -203,6 +237,8 @@ pub struct InputReleaseTracker {
     buttons: u8,
     last_pos: Option<(u64, f32, f32)>,
     scrolling: Option<u64>,
+    touches: std::collections::HashMap<u32, TouchPoint>,
+    gesture: Option<(u64, GestureKind)>,
 }
 
 impl InputReleaseTracker {
@@ -211,6 +247,35 @@ impl InputReleaseTracker {
             || self.mod_keys.iter().any(|vk| *vk != 0x39)
             || self.buttons != 0
             || self.scrolling.is_some()
+            || !self.touches.is_empty()
+            || self.gesture.is_some()
+    }
+    pub fn note_gesture(&mut self, display_id: u64, kind: GestureKind, phase: GesturePhase) {
+        match phase {
+            GesturePhase::Began | GesturePhase::Changed => {
+                self.gesture = Some((display_id, kind));
+            }
+            GesturePhase::Ended | GesturePhase::Cancelled => {
+                self.gesture = None;
+            }
+        }
+    }
+    pub fn note_touch(&mut self, phase: TouchPhase, points: &[TouchPoint]) {
+        match phase {
+            TouchPhase::Down | TouchPhase::Move => {
+                for &p in points {
+                    self.touches.insert(p.id, p);
+                }
+            }
+            TouchPhase::Up => {
+                for p in points {
+                    self.touches.remove(&p.id);
+                }
+            }
+            TouchPhase::Cancel => {
+                self.touches.clear();
+            }
+        }
     }
     pub fn note_scroll(&mut self, display_id: u64, phase: ScrollPhase) {
         self.scrolling = (phase != ScrollPhase::Ended).then_some(display_id);
@@ -266,6 +331,9 @@ impl InputReleaseTracker {
     /// Injects key-up / button-up for everything currently held, then clears
     /// the tracked state. Injection errors are ignored (teardown path).
     pub fn release_all(&mut self, sink: &dyn InputSink) {
+        if let Some((display_id, kind)) = self.gesture.take() {
+            let _ = sink.gesture(display_id, kind, GesturePhase::Cancelled, 0.0, 0.0);
+        }
         if let Some(display_id) = self.scrolling.take() {
             let _ = sink.scroll(display_id, 0., 0., ScrollPhase::Ended);
         }
@@ -293,6 +361,10 @@ impl InputReleaseTracker {
                 }
             }
         }
+        if !self.touches.is_empty() {
+            let cancelled: Vec<TouchPoint> = self.touches.drain().map(|(_, p)| p).collect();
+            let _ = sink.touch(TouchPhase::Cancel, &cancelled);
+        }
     }
 }
 
@@ -316,6 +388,18 @@ pub enum RecordedInput {
         dx: f32,
         dy: f32,
         phase: ScrollPhase,
+    },
+    Touch {
+        phase: TouchPhase,
+        points: Vec<TouchPoint>,
+    },
+    SystemAction(SystemAction),
+    Gesture {
+        display_id: u64,
+        kind: GestureKind,
+        phase: GesturePhase,
+        delta: f32,
+        velocity: f32,
     },
 }
 
@@ -373,135 +457,38 @@ impl InputSink for RecorderInputSink {
         });
         Ok(())
     }
+    fn touch(&self, phase: TouchPhase, points: &[TouchPoint]) -> Result<(), String> {
+        self.events.lock().unwrap().push(RecordedInput::Touch {
+            phase,
+            points: points.to_vec(),
+        });
+        Ok(())
+    }
+    fn system_action(&self, action: SystemAction) -> Result<(), String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(RecordedInput::SystemAction(action));
+        Ok(())
+    }
+    fn gesture(
+        &self,
+        display_id: u64,
+        kind: GestureKind,
+        phase: GesturePhase,
+        delta: f32,
+        velocity: f32,
+    ) -> Result<(), String> {
+        self.events.lock().unwrap().push(RecordedInput::Gesture {
+            display_id,
+            kind,
+            phase,
+            delta,
+            velocity,
+        });
+        Ok(())
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn release_after_resize_keeps_the_same_relative_position() {
-        let sink = RecorderInputSink::default();
-        let mut tracker = InputReleaseTracker::default();
-        tracker.note_mouse(1, 160., 120., MouseKind::LeftDown);
-        tracker.rescale_position((320, 240), (160, 120));
-        tracker.release_all(&sink);
-        assert!(matches!(
-            sink.events.lock().unwrap()[0],
-            RecordedInput::Mouse {
-                x: 80.,
-                y: 60.,
-                kind: MouseKind::LeftUp,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn moved_with_left_button_becomes_left_drag() {
-        assert_eq!(
-            drag_kind_for(BUTTON_LEFT, MouseKind::Moved),
-            MouseKind::LeftDragged
-        );
-        assert_eq!(
-            drag_kind_for(BUTTON_RIGHT, MouseKind::Moved),
-            MouseKind::RightDragged
-        );
-        assert_eq!(
-            drag_kind_for(BUTTON_MIDDLE, MouseKind::Moved),
-            MouseKind::MiddleDragged
-        );
-        assert_eq!(drag_kind_for(0, MouseKind::Moved), MouseKind::Moved);
-    }
-
-    #[test]
-    fn non_moved_kinds_pass_through() {
-        assert_eq!(
-            drag_kind_for(BUTTON_LEFT, MouseKind::LeftDown),
-            MouseKind::LeftDown
-        );
-        assert_eq!(drag_kind_for(0, MouseKind::RightUp), MouseKind::RightUp);
-    }
-
-    #[test]
-    fn takeover_held_state_ignores_latched_caps_lock_but_tracks_gestures() {
-        let mut t = InputReleaseTracker::default();
-        t.note_key(0x39, KeyModifiers::CAPS_LOCK, KeyKind::FlagsChanged);
-        assert!(!t.has_held_input());
-        t.note_key(0x38, KeyModifiers::SHIFT, KeyKind::FlagsChanged);
-        assert!(t.has_held_input());
-        t.note_key(0x38, KeyModifiers::empty(), KeyKind::FlagsChanged);
-        assert!(!t.has_held_input());
-        t.note_scroll(1, ScrollPhase::Began);
-        assert!(t.has_held_input());
-        t.note_scroll(1, ScrollPhase::Ended);
-        assert!(!t.has_held_input());
-    }
-
-    #[test]
-    fn release_tracker_replays_held_keys_and_buttons() {
-        let sink = RecorderInputSink::default();
-        let mut t = InputReleaseTracker::default();
-        t.note_key(0x00, KeyModifiers::empty(), KeyKind::Down);
-        t.note_key(0x01, KeyModifiers::empty(), KeyKind::Down);
-        t.note_key(0x01, KeyModifiers::empty(), KeyKind::Up); // released before teardown: not replayed
-        t.note_mouse(7, 10.0, 20.0, MouseKind::LeftDown);
-        t.note_mouse(7, 12.0, 24.0, MouseKind::Moved);
-        t.release_all(&sink);
-
-        let events = sink.events.lock().unwrap();
-        assert!(events.iter().any(|e| matches!(
-            e,
-            RecordedInput::Key {
-                vk: 0x00,
-                kind: KeyKind::Up,
-                ..
-            }
-        )));
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, RecordedInput::Key { vk: 0x01, .. }))
-        );
-        assert!(events.iter().any(|e| matches!(
-            e,
-            RecordedInput::Mouse {
-                display_id: 7,
-                kind: MouseKind::LeftUp,
-                x,
-                y,
-                ..
-            } if *x == 12.0 && *y == 24.0
-        )));
-        drop(events);
-
-        // State is cleared: a second release_all injects nothing.
-        t.release_all(&sink);
-        assert_eq!(sink.events.lock().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn release_tracker_replays_held_modifiers() {
-        let sink = RecorderInputSink::default();
-        let mut t = InputReleaseTracker::default();
-        // Shift down (0x38 with SHIFT set), Command down (0x37), Shift up again.
-        t.note_key(0x38, KeyModifiers::SHIFT, KeyKind::FlagsChanged);
-        t.note_key(0x37, KeyModifiers::COMMAND, KeyKind::FlagsChanged);
-        t.note_key(0x38, KeyModifiers::empty(), KeyKind::FlagsChanged);
-        t.release_all(&sink);
-
-        let events = sink.events.lock().unwrap();
-        // Only Command is still held: exactly one release, as a FlagsChanged
-        // with the flag cleared (direction inferred as up by inject_key).
-        assert_eq!(events.len(), 1);
-        assert!(matches!(
-            events[0],
-            RecordedInput::Key {
-                vk: 0x37,
-                mods,
-                kind: KeyKind::FlagsChanged,
-                ..
-            } if mods == KeyModifiers::empty()
-        ));
-    }
-}
+mod tests;

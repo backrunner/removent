@@ -44,7 +44,14 @@ impl LocalHeld {
         let mut mods = KeyModifiers::empty();
         for key in [0x37, 0x36, 0x38, 0x3c, 0x3a, 0x3d, 0x3b, 0x3e, 0x3f] {
             if self.key(key) {
-                mods |= removent_input::modifier_of_vk(key).unwrap();
+                mods |= match key {
+                    0x37 | 0x36 => KeyModifiers::COMMAND,
+                    0x38 | 0x3c => KeyModifiers::SHIFT,
+                    0x3a | 0x3d => KeyModifiers::OPTION,
+                    0x3b | 0x3e => KeyModifiers::CONTROL,
+                    0x3f => KeyModifiers::FUNCTION,
+                    _ => continue,
+                };
             }
         }
         mods

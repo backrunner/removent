@@ -118,3 +118,40 @@ fn startup_is_bounded_and_initially_held_physical_input_pauses_automation() {
     assert_eq!(held.status()["local_input_held"], true);
     assert_eq!(held.status()["last_input_source"], "local");
 }
+
+#[tokio::test]
+async fn secure_input_suspends_mutations_then_recovers_to_paused_manual() {
+    let control = Control::default();
+    control.require_monitor();
+    control.monitor_started(false);
+    assert!(control.can_mutate());
+
+    let cancel = CancellationToken::new();
+    let active = control.begin("typing", 0, cancel.clone()).unwrap();
+    assert!(control.monitor_secure_input(true, LocalHeld::default()));
+    assert!(cancel.is_cancelled());
+    drop(active);
+
+    assert!(!control.can_mutate());
+    assert_eq!(control.monitor_status()["state"], "paused");
+    assert_eq!(control.monitor_status()["reason"], "secure_input");
+    assert_eq!(control.status()["last_input_source"], "secure_input");
+    assert_eq!(
+        control.resume(control.revision()).unwrap_err().code,
+        "local_monitor_unavailable"
+    );
+
+    assert!(control.monitor_secure_input(false, LocalHeld::default()));
+    assert_eq!(control.monitor_status()["state"], "ready");
+    assert!(control.monitor_ready());
+    // Must stay paused until explicit resume_control after idle.
+    assert!(!control.can_mutate());
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert!(control.monitor_heartbeat());
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert!(control.monitor_heartbeat());
+    assert_eq!(
+        control.resume(control.revision()).unwrap()["mode"],
+        "automation"
+    );
+}

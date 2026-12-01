@@ -68,6 +68,7 @@ async fn pair_with_grants(
             video_fps: 30,
             input_sink: Some(Arc::new(removent_host::RecorderInputSink::default())),
             local_clip: None,
+            mobile_host: false,
         };
         let result = serve_connection(
             conn.clone(),

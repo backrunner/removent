@@ -6,7 +6,14 @@ use core_foundation::{
     mach_port::{CFMachPort, CFMachPortRef},
     runloop::{CFRunLoop, kCFRunLoopDefaultMode},
 };
-use std::{ffi::c_void, sync::Arc, time::Duration};
+use std::{
+    ffi::c_void,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 mod events;
@@ -16,6 +23,10 @@ use events::{EventMetadata, InputState, LocalEvent};
 const POLL: Duration = Duration::from_millis(100);
 const EVENTS: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 22, 25, 26, 27];
 const HID_STATE: i32 = 1;
+const MOUSE_EVENT_DELTA_X: u32 = 4;
+const MOUSE_EVENT_DELTA_Y: u32 = 5;
+const MOUSE_MOVE_DEBOUNCE_PX: i64 = 6;
+const MOUSE_MOVE_WINDOW: Duration = Duration::from_millis(500);
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -65,6 +76,7 @@ pub fn start(
     session: CancellationToken,
     runtime: &tokio::runtime::Handle,
     permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+    driver_pid: Arc<AtomicU32>,
 ) -> Monitor {
     let stop = session.child_token();
     let thread_stop = stop.clone();
@@ -76,7 +88,7 @@ pub fn start(
         .spawn(move || {
             let _permit = permit;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run(&observer, &thread_stop)
+                run(&observer, &thread_stop, driver_pid)
             }));
             let reason = match result {
                 Ok(Err(reason)) => reason,
@@ -105,24 +117,102 @@ pub fn start(
 }
 
 fn availability() -> Result<(), &'static str> {
-    // These preflight calls never request TCC permission. Carbon's secure-input
-    // query is confined to this one listener thread, not the action worker.
+    // This preflight call never requests TCC permission.
     if !unsafe { CGPreflightListenEventAccess() } {
         return Err("input_monitoring_permission");
     }
-    if unsafe { IsSecureEventInputEnabled() } != 0 {
-        return Err("secure_input");
-    }
     Ok(())
+}
+
+fn secure_input_enabled() -> bool {
+    // Carbon's secure-input query stays confined to this listener thread.
+    unsafe { IsSecureEventInputEnabled() != 0 }
+}
+
+fn is_driver_source(process_id: i64, driver_pid: u32) -> bool {
+    if driver_pid == 0 {
+        return false;
+    }
+    let Ok(pid) = u32::try_from(process_id) else {
+        return false;
+    };
+    if pid == 0 {
+        return false;
+    }
+    if pid == driver_pid {
+        return true;
+    }
+    parent_pid(pid) == Some(driver_pid)
+}
+
+fn parent_pid(pid: u32) -> Option<u32> {
+    let pid32 = i32::try_from(pid).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid32,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    Some(info.pbi_ppid)
 }
 
 struct Observer {
     input: InputState,
     control: Control,
     stop: CancellationToken,
+    driver_pid: Arc<AtomicU32>,
+    move_accum_px: i64,
+    move_accum_at: Instant,
 }
 
-fn run(control: &Control, stop: &CancellationToken) -> Result<(), &'static str> {
+impl Observer {
+    fn sample_hid_input(&mut self) {
+        self.input = InputState::default();
+        for key in 0..128u16 {
+            self.input.apply(LocalEvent::Key {
+                code: key,
+                down: unsafe { CGEventSourceKeyState(HID_STATE, key) },
+            });
+        }
+        for button in 0..32u8 {
+            self.input.apply(LocalEvent::Button {
+                index: button,
+                down: unsafe { CGEventSourceButtonState(HID_STATE, button.into()) },
+            });
+        }
+    }
+
+    fn observe_move_jitter(&mut self, dx: i64, dy: i64) -> bool {
+        if self.move_accum_at.elapsed() > MOUSE_MOVE_WINDOW {
+            self.move_accum_px = 0;
+        }
+        self.move_accum_at = Instant::now();
+        self.move_accum_px = self
+            .move_accum_px
+            .saturating_add(dx.saturating_abs())
+            .saturating_add(dy.saturating_abs());
+        if self.move_accum_px < MOUSE_MOVE_DEBOUNCE_PX {
+            return false;
+        }
+        self.move_accum_px = 0;
+        true
+    }
+}
+
+fn run(
+    control: &Control,
+    stop: &CancellationToken,
+    driver_pid: Arc<AtomicU32>,
+) -> Result<(), &'static str> {
     if stop.is_cancelled() {
         return Ok(());
     }
@@ -132,6 +222,9 @@ fn run(control: &Control, stop: &CancellationToken) -> Result<(), &'static str> 
         input: InputState::default(),
         control: control.clone(),
         stop: stop.clone(),
+        driver_pid,
+        move_accum_px: 0,
+        move_accum_at: Instant::now(),
     });
     let mask = EVENTS.iter().fold(0u64, |mask, kind| mask | (1u64 << kind));
     let before = registration::snapshot()?;
@@ -163,20 +256,7 @@ fn run(control: &Control, stop: &CancellationToken) -> Result<(), &'static str> 
         return Err("tap_disabled");
     }
     registration::verify(&before, &registration::snapshot()?, mask)?;
-    // Include input already held when the session starts. Sample only physical
-    // HID state, before this session can dispatch any automation.
-    for key in 0..128u16 {
-        observer.input.apply(LocalEvent::Key {
-            code: key,
-            down: unsafe { CGEventSourceKeyState(HID_STATE, key) },
-        });
-    }
-    for button in 0..32u8 {
-        observer.input.apply(LocalEvent::Button {
-            index: button,
-            down: unsafe { CGEventSourceButtonState(HID_STATE, button.into()) },
-        });
-    }
+    observer.sample_hid_input();
     // Drain startup events before allowing mutations, so a down/up racing the
     // initial sample cannot be overlooked. Keep startup activity paused.
     CFRunLoop::run_in_mode(
@@ -187,13 +267,32 @@ fn run(control: &Control, stop: &CancellationToken) -> Result<(), &'static str> 
     if stop.is_cancelled() {
         return Err("tap_disabled");
     }
-    control.monitor_started(observer.input.held());
+    let mut was_secure = secure_input_enabled();
+    if was_secure {
+        if !control.monitor_secure_input(true, observer.input) {
+            return Err("monitor_unresponsive");
+        }
+    } else {
+        control.monitor_started(observer.input.held());
+    }
     while !stop.is_cancelled() {
         availability()?;
         if !unsafe { CGEventTapIsEnabled(raw) } {
             return Err("tap_disabled");
         }
-        if !control.monitor_heartbeat() {
+        let secure = secure_input_enabled();
+        if secure {
+            if !control.monitor_secure_input(true, observer.input) {
+                return Err("monitor_unresponsive");
+            }
+            was_secure = true;
+        } else if was_secure {
+            observer.sample_hid_input();
+            if !control.monitor_secure_input(false, observer.input) {
+                return Err("monitor_unresponsive");
+            }
+            was_secure = false;
+        } else if !control.monitor_heartbeat() {
             return Err("monitor_unresponsive");
         }
         CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, POLL, false);
@@ -222,19 +321,32 @@ unsafe extern "C" fn callback(
         }
         use core_graphics::event::EventField;
         let field = |field| unsafe { CGEventGetIntegerValueField(event, field) };
+        let process_id = field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID);
+        if is_driver_source(process_id, observer.driver_pid.load(Ordering::Acquire)) {
+            return;
+        }
         let key = field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
         let Some(input) = events::decode(EventMetadata {
             kind,
             key,
             button: field(EventField::MOUSE_EVENT_BUTTON_NUMBER),
             user_data: field(EventField::EVENT_SOURCE_USER_DATA),
-            process_id: field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID),
+            process_id,
             // Do not infer physical modifiers from aggregate flags, which may
             // include an agent-held modifier or the other Shift key.
             physical_key_down: kind == 12 && unsafe { CGEventSourceKeyState(HID_STATE, key) },
         }) else {
             return;
         };
+        if kind == 5 {
+            let dx = unsafe { CGEventGetIntegerValueField(event, MOUSE_EVENT_DELTA_X) };
+            let dy = unsafe { CGEventGetIntegerValueField(event, MOUSE_EVENT_DELTA_Y) };
+            if !observer.observe_move_jitter(dx, dy) {
+                return;
+            }
+        } else {
+            observer.move_accum_px = 0;
+        }
         observer.input.apply(input);
         observer.control.observe_local(observer.input);
     }));
@@ -257,6 +369,9 @@ mod tests {
                 input: InputState::default(),
                 control: control.clone(),
                 stop: CancellationToken::new(),
+                driver_pid: Arc::new(AtomicU32::new(0)),
+                move_accum_px: 0,
+                move_accum_at: Instant::now(),
             };
             let returned = unsafe {
                 callback(
@@ -271,5 +386,28 @@ mod tests {
             assert_eq!(control.monitor_status()["reason"], "tap_disabled");
             assert_eq!(control.status()["mode"], "manual");
         }
+    }
+
+    #[test]
+    fn mouse_move_debounce_ignores_micro_jitter() {
+        let mut observer = Observer {
+            input: InputState::default(),
+            control: Control::default(),
+            stop: CancellationToken::new(),
+            driver_pid: Arc::new(AtomicU32::new(0)),
+            move_accum_px: 0,
+            move_accum_at: Instant::now(),
+        };
+        assert!(!observer.observe_move_jitter(1, 0));
+        assert!(!observer.observe_move_jitter(2, -1));
+        assert!(observer.observe_move_jitter(2, 0)); // cumulative 6px -> emits
+        assert!(!observer.observe_move_jitter(1, 1));
+    }
+
+    #[test]
+    fn driver_pid_and_self_are_exempt_from_takeover() {
+        let mine = std::process::id();
+        assert!(is_driver_source(i64::from(mine), mine));
+        assert!(!is_driver_source(i64::from(mine), 0));
     }
 }

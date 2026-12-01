@@ -238,6 +238,12 @@ viewer.info_coalesced: 已合并鼠标移动
 viewer.info_idle_hint: 静止画面帧率会降低，不代表连接异常。
 viewer.info_input_hint: 发送耗时是从本地排队到写入连接的时间，不含远端响应。仅合并连续鼠标移动，保留按键与点击顺序。
 viewer.disconnect_tooltip: 断开连接 (Ctrl+Cmd+Esc)
+viewer.mobile_back: 返回
+viewer.mobile_back_tooltip: 返回（右键点击画面）
+viewer.mobile_home: 主屏幕
+viewer.mobile_recents: 最近任务
+viewer.mobile_notifications: 通知栏
+viewer.mobile_lock: 锁屏
 viewer.observing: 正在旁观
 viewer.stop_observing: 停止旁观（Ctrl+Cmd+Esc）
 viewer.waiting: 等待视频流

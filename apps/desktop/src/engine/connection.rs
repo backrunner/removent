@@ -126,6 +126,28 @@ impl Engine {
         self.client_channels.lock().unwrap().observing
     }
 
+    pub fn client_is_mobile_host(&self) -> bool {
+        self.client_channels.lock().unwrap().mobile_host
+    }
+
+    pub fn client_supports_trackpad_gestures(&self) -> bool {
+        self.client_channels.lock().unwrap().trackpad_gestures
+    }
+
+    pub fn data_root(&self) -> &std::path::Path {
+        &self.paths.root
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_client_trackpad_gestures_for_test(&self, enabled: bool) {
+        self.client_channels.lock().unwrap().trackpad_gestures = enabled;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_client_mobile_host_for_test(&self, enabled: bool) {
+        self.client_channels.lock().unwrap().mobile_host = enabled;
+    }
+
     pub fn take_client_frames(&self) -> Option<removent_core::latest::Receiver<VideoFrame>> {
         self.client_channels.lock().unwrap().frames.take()
     }

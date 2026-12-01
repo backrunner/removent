@@ -76,26 +76,26 @@ impl Process {
                     .collect::<Option<Vec<_>>>()
             })
             .ok_or_else(|| failure("Cua Driver did not return the exact window's tab URLs"))?;
-        let mut raw: Vec<_> = pages.iter().map(|page| page.url.as_str()).collect();
-        raw.sort_unstable();
         visible.sort_unstable();
-        if raw != visible {
-            return Err(failure(
-                "The endpoint's tabs differ from those in the selected window",
-            ));
-        }
-        let window = socket.single_window(&pages).await?;
+        let (window, window_pages) = socket.matching_window(&pages, &visible).await?;
         match tool {
             DriverTool::BrowserOpenTab => {
-                self.open_tab(socket, browser.pid, native_window, window, &pages)
-                    .await
+                self.open_tab(
+                    socket,
+                    browser.pid,
+                    native_window,
+                    window,
+                    &pages,
+                    &window_pages,
+                )
+                .await
             }
             DriverTool::BrowserCloseTab => {
                 let tab = &self.managed_tabs[id];
-                if window != tab.window || !pages.iter().any(|page| page.id == tab.target) {
+                if window != tab.window || !window_pages.iter().any(|page| page.id == tab.target) {
                     return Err(failure("The managed tab moved to another window"));
                 }
-                if pages.len() <= 1 {
+                if window_pages.len() <= 1 {
                     return Err(failure(
                         "Closing the final tab would close the browser window",
                     ));
@@ -135,10 +135,15 @@ impl Process {
         pid: u64,
         native_window: u64,
         window: u64,
-        pages: &[Page],
+        all_pages: &[Page],
+        window_pages: &[Page],
     ) -> Outcome {
+        let opener = window_pages
+            .first()
+            .ok_or_else(|| failure("The browser window has no live page"))?;
+        let _ = opener;
         self.managed_tabs
-            .retain(|_, tab| pages.iter().any(|page| page.id == tab.target));
+            .retain(|_, tab| all_pages.iter().any(|page| page.id == tab.target));
         if self.managed_tabs.len() >= 32 {
             return Err(failure("Close a managed tab before opening another"));
         }
@@ -272,25 +277,8 @@ impl TabSocket {
             })
             .ok_or_else(|| failure("Invalid Chromium WebSocket path"))?;
         let listen = format!("127.0.0.1:{port}");
-        let output = tokio::process::Command::new("/usr/sbin/lsof")
-            .args([
-                "-nP",
-                "-a",
-                "-p",
-                &browser.pid.to_string(),
-                &format!("-iTCP:{port}"),
-                "-sTCP:LISTEN",
-                "-Fn",
-            ])
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|_| failure("Cannot verify the DevTools socket owner"))?;
-        if !output.status.success()
-            || BrowserProcess::read(browser.pid) != Some(browser)
-            || !String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .any(|line| line.strip_prefix('n') == Some(&listen))
+        if BrowserProcess::read(browser.pid) != Some(browser)
+            || !browser.owns_devtools_port(port).await
         {
             return Err(failure(
                 "Cannot prove DevTools belongs to the prepared Chromium process",
@@ -362,17 +350,38 @@ impl TabSocket {
         Ok(pages)
     }
 
-    async fn single_window(&mut self, pages: &[Page]) -> Result<u64, Failure> {
-        let first = pages
-            .first()
-            .ok_or_else(|| failure("The browser window has no live page"))?;
-        let window = self.window(&first.id).await?;
-        for page in &pages[1..] {
-            if self.window(&page.id).await? != window {
-                return Err(failure("Tab lifecycle requires a single Chromium window"));
-            }
+    async fn matching_window(
+        &mut self,
+        pages: &[Page],
+        visible: &[&str],
+    ) -> Result<(u64, Vec<Page>), Failure> {
+        if pages.is_empty() {
+            return Err(failure("The browser window has no live page"));
         }
-        Ok(window)
+        let mut by_window: std::collections::BTreeMap<u64, Vec<Page>> = Default::default();
+        for page in pages {
+            let window = self.window(&page.id).await?;
+            by_window.entry(window).or_default().push(Page {
+                id: page.id.clone(),
+                url: page.url.clone(),
+            });
+        }
+        let mut matched = by_window.into_iter().filter(|(_, win_pages)| {
+            let mut urls: Vec<&str> = win_pages.iter().map(|page| page.url.as_str()).collect();
+            urls.sort_unstable();
+            urls.as_slice() == visible
+        });
+        let Some(first) = matched.next() else {
+            return Err(failure(
+                "The endpoint's tabs differ from those in the selected window",
+            ));
+        };
+        if matched.next().is_some() {
+            return Err(failure(
+                "Multiple Chromium windows share the same tabs; distinguish the window URL first",
+            ));
+        }
+        Ok(first)
     }
 
     async fn window(&mut self, target: &str) -> Result<u64, Failure> {

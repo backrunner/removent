@@ -207,6 +207,48 @@ impl ClientSession {
         .await
     }
 
+    pub fn is_mobile_host(&self) -> bool {
+        self.host_features & removent_proto::feature_bits::MOBILE_HOST != 0
+    }
+
+    pub fn supports_trackpad_gestures(&self) -> bool {
+        self.host_features & removent_proto::feature_bits::TRACKPAD_GESTURES != 0
+    }
+
+    pub async fn send_input_gesture(
+        &self,
+        display_id: u64,
+        kind: removent_proto::GestureKind,
+        phase: removent_proto::GesturePhase,
+        delta: f32,
+        velocity: f32,
+    ) -> Result<(), ConnectError> {
+        self.send_input(ControlMsg::TrackpadGesture {
+            display_id,
+            kind,
+            phase,
+            delta,
+            velocity,
+        })
+        .await
+    }
+
+    pub async fn send_input_touch(
+        &self,
+        phase: removent_proto::TouchPhase,
+        points: Vec<removent_proto::TouchPoint>,
+    ) -> Result<(), ConnectError> {
+        self.send_input(ControlMsg::TouchEvent { phase, points })
+            .await
+    }
+
+    pub async fn send_input_system_action(
+        &self,
+        action: removent_proto::SystemAction,
+    ) -> Result<(), ConnectError> {
+        self.send_input(ControlMsg::SystemAction { action }).await
+    }
+
     pub async fn send_clipboard_text(&self, seq: u32, text: &str) -> Result<(), ConnectError> {
         self.send(ControlMsg::ClipboardSync {
             seq,

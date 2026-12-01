@@ -24,7 +24,7 @@ class PortableReleaseTests(unittest.TestCase):
                 binary[:6] = b'\x7fELF\x02\x01'
                 binary[18:20] = b'\x3e\x00'
             files = {f'{root}/{n}' + ('.exe' if windows else ''): bytes(binary)
-                     for n in ('removent', 'removentd', 'removent-tray')}
+                     for n in ('removent', 'removentd', 'removent-tray', 'removent-mcp')}
             files.update({f'{root}/{n}': b'document' for n in ('README.md', 'VALIDATION.md', 'LICENSE')})
             files[f'{root}/BUILD.json'] = json.dumps({
                 'version': '0.2.0', 'platform': platform, 'source_commit': revision,

@@ -56,6 +56,7 @@ async fn full_session_pair_negotiate_media() {
             video_fps: 30,
             input_sink: Some(recorder),
             local_clip: Some(host_clip_for_cfg),
+            mobile_host: false,
         };
         let interactions = HostInteractions {
             show_pairing_pin: Box::new(move |pin| {

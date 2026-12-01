@@ -49,6 +49,12 @@ def main():
             lines = len(path.read_text().splitlines())
             if lines > 650:
                 errors.append(f'{path.relative_to(ROOT)}: {lines} lines exceed 650; split by responsibility')
+    android_java = ROOT / 'apps/android/app/src/main/java'
+    if android_java.exists():
+        for path in android_java.rglob('*.kt'):
+            lines = len(path.read_text().splitlines())
+            if lines > 650:
+                errors.append(f'{path.relative_to(ROOT)}: {lines} lines exceed 650; split by responsibility')
     public_keys = []
     for source, constant in (('packages/updater/src/manifest.rs', 'RELEASE_PUBLIC_KEY_HEX'),
                              ('apps/relay/src/updater/mod.rs', 'PUBLIC_KEY')):

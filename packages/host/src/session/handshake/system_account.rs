@@ -273,6 +273,11 @@ pub(super) fn verify(credentials: &SystemCredentials) -> bool {
     }
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+pub(super) fn verify(_credentials: &SystemCredentials) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

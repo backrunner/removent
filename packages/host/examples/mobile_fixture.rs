@@ -232,6 +232,7 @@ async fn main() -> anyhow::Result<()> {
             video_fps: 30,
             input_sink: Some(recorder.clone()),
             local_clip: Some(clipboard.clone()),
+            mobile_host: false,
         };
         let result = removent_host::serve_connection(
             conn.clone(),

@@ -490,3 +490,394 @@ fn rendered_canvas_fits_window_and_clicks_follow_contained_pixels(cx: &mut TestA
         });
     }
 }
+
+#[gpui::test]
+fn pinch_forwards_magnify_and_focus_loss_cancels(cx: &mut TestAppContext) {
+    let (mut fixture, cx) = setup(cx);
+    cx.simulate_resize(size(px(1000.), px(700.)));
+    cx.run_until_parked();
+    let pic = point(px(500.), px(350.));
+    cx.simulate_mouse_move(pic, None, Default::default());
+    while fixture.commands.try_recv().is_ok() {}
+
+    cx.simulate_event(gpui::PinchEvent {
+        position: pic,
+        delta: 0.0,
+        modifiers: Default::default(),
+        phase: TouchPhase::Started,
+    });
+    assert!(matches!(
+        fixture.commands.try_recv().unwrap(),
+        ControlMsg::MouseEvent {
+            kind: MouseKind::Moved,
+            ..
+        }
+    ));
+    assert!(matches!(
+        fixture.commands.try_recv().unwrap(),
+        ControlMsg::TrackpadGesture {
+            kind: GestureKind::Magnify,
+            phase: GesturePhase::Began,
+            ..
+        }
+    ));
+
+    cx.simulate_event(gpui::PinchEvent {
+        position: pic,
+        delta: 0.15,
+        modifiers: Default::default(),
+        phase: TouchPhase::Moved,
+    });
+    assert!(matches!(
+        fixture.commands.try_recv().unwrap(),
+        ControlMsg::TrackpadGesture {
+            kind: GestureKind::Magnify,
+            phase: GesturePhase::Changed,
+            delta,
+            ..
+        } if (delta - 0.15).abs() < 1e-5
+    ));
+
+    cx.update(|_, cx| {
+        fixture
+            .viewer
+            .update(cx, |view, _| view.release_held_inputs())
+    });
+    assert!(matches!(
+        fixture.commands.try_recv().unwrap(),
+        ControlMsg::TrackpadGesture {
+            kind: GestureKind::Magnify,
+            phase: GesturePhase::Cancelled,
+            ..
+        }
+    ));
+    cx.update(|_, cx| {
+        fixture
+            .viewer
+            .update(cx, |view, _| view.release_held_inputs())
+    });
+    assert!(fixture.commands.try_recv().is_err());
+}
+
+#[gpui::test]
+fn gestures_respect_overlays_letterbox_and_forward_navigation(cx: &mut TestAppContext) {
+    let (mut fixture, cx) = setup(cx);
+    cx.simulate_resize(size(px(1000.), px(700.)));
+    cx.run_until_parked();
+    let canvas = cx.debug_bounds("viewer-canvas").unwrap();
+    let pic = canvas.center();
+
+    cx.simulate_keystrokes("ctrl-cmd-i");
+    cx.run_until_parked();
+    let panel = cx.debug_bounds("viewer-info").unwrap();
+    cx.simulate_mouse_move(panel.center(), None, Default::default());
+    while fixture.commands.try_recv().is_ok() {}
+
+    cx.simulate_event(gpui::PinchEvent {
+        position: panel.center(),
+        delta: 0.2,
+        modifiers: Default::default(),
+        phase: TouchPhase::Started,
+    });
+    cx.simulate_mouse_down(
+        panel.center(),
+        MouseButton::Navigate(gpui::NavigationDirection::Back),
+        Default::default(),
+    );
+    assert!(
+        fixture.commands.try_recv().is_err(),
+        "gestures over viewer-info must stay local"
+    );
+
+    cx.update(|window, cx| {
+        fixture.viewer.update(cx, |view, cx| {
+            let mut hit = view.snapshot_hit_target(1);
+            assert!(hit.contains_remote_point(pic));
+            assert!(!hit.contains_remote_point(panel.center()));
+            // Titlebar and top letterbox margin are outside the 16:9 picture in 1000x700.
+            assert!(!hit.contains_remote_point(point(px(500.), px(10.))));
+            assert!(!hit.contains_remote_point(point(px(500.), canvas.top() + px(2.))));
+            hit.toolbar_visible = true;
+            assert!(!hit.contains_remote_point(point(px(500.), px(TOOLBAR_HOVER_AREA - 5.))));
+            view.toggle_info(window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    cx.simulate_mouse_move(pic, None, Default::default());
+    while fixture.commands.try_recv().is_ok() {}
+    for (dir, expected_delta) in [
+        (gpui::NavigationDirection::Back, -1.0f32),
+        (gpui::NavigationDirection::Forward, 1.0f32),
+    ] {
+        cx.simulate_mouse_down(pic, MouseButton::Navigate(dir), Default::default());
+        assert!(matches!(
+            fixture.commands.try_recv().unwrap(),
+            ControlMsg::MouseEvent {
+                kind: MouseKind::Moved,
+                ..
+            }
+        ));
+        assert!(matches!(
+            fixture.commands.try_recv().unwrap(),
+            ControlMsg::TrackpadGesture {
+                kind: GestureKind::NavigateHorizontal,
+                phase: GesturePhase::Ended,
+                delta,
+                ..
+            } if delta == expected_delta
+        ));
+    }
+}
+
+#[gpui::test]
+fn scroll_wheel_handles_momentum_start_and_zero_delta_ticks(cx: &mut TestAppContext) {
+    let (mut fixture, cx) = setup(cx);
+    cx.simulate_resize(size(px(1000.), px(700.)));
+    cx.run_until_parked();
+    let pic = point(px(500.), px(350.));
+
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: pic,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-10.))),
+        touch_phase: TouchPhase::Started,
+        modifiers: Default::default(),
+    });
+    let _ = fixture.commands.try_recv().unwrap(); // MouseEvent
+    assert!(matches!(
+        fixture.commands.try_recv().unwrap(),
+        ControlMsg::ScrollEvent {
+            phase: ScrollPhase::Began,
+            ..
+        }
+    ));
+
+    // Stationary zero-delta Moved tick is dropped instead of spamming or ending early.
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: pic,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(0.))),
+        touch_phase: TouchPhase::Moved,
+        modifiers: Default::default(),
+    });
+    assert!(fixture.commands.try_recv().is_err());
+
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: pic,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(0.))),
+        touch_phase: TouchPhase::Ended,
+        modifiers: Default::default(),
+    });
+    let _ = fixture.commands.try_recv().unwrap(); // MouseEvent
+    assert!(matches!(
+        fixture.commands.try_recv().unwrap(),
+        ControlMsg::ScrollEvent {
+            phase: ScrollPhase::Ended,
+            ..
+        }
+    ));
+
+    // Momentum begins with GPUI TouchPhase::Moved after fingers lifted.
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: pic,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-8.))),
+        touch_phase: TouchPhase::Moved,
+        modifiers: Default::default(),
+    });
+    let _ = fixture.commands.try_recv().unwrap(); // MouseEvent
+    assert!(matches!(
+        fixture.commands.try_recv().unwrap(),
+        ControlMsg::ScrollEvent {
+            phase: ScrollPhase::Began,
+            ..
+        }
+    ));
+
+    cx.update(|_, cx| {
+        fixture.viewer.update(cx, |view, _| {
+            view.handle_mac_gesture(super::gestures::MacGestureEvent::ScrollMomentumEnded);
+        });
+    });
+    assert!(matches!(
+        fixture.commands.try_recv().unwrap(),
+        ControlMsg::ScrollEvent {
+            phase: ScrollPhase::Ended,
+            ..
+        }
+    ));
+    assert!(fixture.commands.try_recv().is_err());
+}
+
+#[gpui::test]
+fn mobile_host_translates_pinch_swipe_and_dock_vertical(cx: &mut TestAppContext) {
+    let (mut fixture, cx) = setup(cx);
+    cx.simulate_resize(size(px(1000.), px(700.)));
+    cx.run_until_parked();
+    let pic = point(px(500.), px(350.));
+    cx.update(|_, cx| {
+        fixture
+            .viewer
+            .read(cx)
+            .engine
+            .set_client_mobile_host_for_test(true);
+    });
+    cx.simulate_mouse_move(pic, None, Default::default());
+    while fixture.commands.try_recv().is_ok() {}
+
+    cx.simulate_event(gpui::PinchEvent {
+        position: pic,
+        delta: 0.0,
+        modifiers: Default::default(),
+        phase: TouchPhase::Started,
+    });
+    let ControlMsg::TouchEvent {
+        phase: removent_proto::TouchPhase::Down,
+        points: start_pts,
+    } = fixture.commands.try_recv().unwrap()
+    else {
+        panic!("expected touch down");
+    };
+    assert_eq!(start_pts.len(), 2);
+    let initial_span = start_pts[1].x_norm - start_pts[0].x_norm;
+
+    cx.simulate_event(gpui::PinchEvent {
+        position: pic,
+        delta: 0.25,
+        modifiers: Default::default(),
+        phase: TouchPhase::Moved,
+    });
+    let ControlMsg::TouchEvent {
+        phase: removent_proto::TouchPhase::Move,
+        points: move_pts,
+    } = fixture.commands.try_recv().unwrap()
+    else {
+        panic!("expected touch move");
+    };
+    assert!(move_pts[1].x_norm - move_pts[0].x_norm > initial_span);
+
+    cx.simulate_event(gpui::PinchEvent {
+        position: pic,
+        delta: 0.0,
+        modifiers: Default::default(),
+        phase: TouchPhase::Ended,
+    });
+    assert!(matches!(
+        fixture.commands.try_recv().unwrap(),
+        ControlMsg::TouchEvent {
+            phase: removent_proto::TouchPhase::Up,
+            ..
+        }
+    ));
+
+    cx.update(|_, cx| {
+        fixture.viewer.update(cx, |view, _| {
+            view.handle_mac_gesture(super::gestures::MacGestureEvent::Swipe { delta: -1.0 });
+            view.handle_mac_gesture(super::gestures::MacGestureEvent::Dock {
+                kind: GestureKind::DockVertical,
+                phase: GesturePhase::Began,
+                delta: 0.1,
+                velocity: 0.0,
+            });
+            view.handle_mac_gesture(super::gestures::MacGestureEvent::Dock {
+                kind: GestureKind::DockVertical,
+                phase: GesturePhase::Changed,
+                delta: 0.35,
+                velocity: 0.0,
+            });
+            view.handle_mac_gesture(super::gestures::MacGestureEvent::Dock {
+                kind: GestureKind::DockVertical,
+                phase: GesturePhase::Ended,
+                delta: 0.0,
+                velocity: 0.0,
+            });
+        });
+    });
+    assert!(matches!(
+        fixture.commands.try_recv().unwrap(),
+        ControlMsg::SystemAction {
+            action: removent_proto::SystemAction::Back
+        }
+    ));
+    assert!(matches!(
+        fixture.commands.try_recv().unwrap(),
+        ControlMsg::SystemAction {
+            action: removent_proto::SystemAction::Recents
+        }
+    ));
+}
+
+#[gpui::test]
+fn legacy_rvp_host_maps_gestures_to_shortcuts(cx: &mut TestAppContext) {
+    let (mut fixture, cx) = setup(cx);
+    cx.simulate_resize(size(px(1000.), px(700.)));
+    cx.run_until_parked();
+    let pic = point(px(500.), px(350.));
+    cx.update(|_, cx| {
+        fixture
+            .viewer
+            .read(cx)
+            .engine
+            .set_client_trackpad_gestures_for_test(false);
+    });
+    cx.simulate_mouse_move(pic, None, Default::default());
+    while fixture.commands.try_recv().is_ok() {}
+
+    cx.simulate_event(gpui::PinchEvent {
+        position: pic,
+        delta: 0.0,
+        modifiers: Default::default(),
+        phase: TouchPhase::Started,
+    });
+    cx.simulate_event(gpui::PinchEvent {
+        position: pic,
+        delta: 0.10,
+        modifiers: Default::default(),
+        phase: TouchPhase::Moved,
+    });
+    cx.simulate_event(gpui::PinchEvent {
+        position: pic,
+        delta: 0.0,
+        modifiers: Default::default(),
+        phase: TouchPhase::Ended,
+    });
+    let cmds: Vec<_> = std::iter::from_fn(|| fixture.commands.try_recv().ok()).collect();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        ControlMsg::KeyEvent {
+            vk_code: 0x18,
+            modifiers,
+            kind: KeyKind::Down,
+            ..
+        } if modifiers.contains(KeyModifiers::COMMAND)
+    )));
+
+    cx.update(|_, cx| {
+        fixture.viewer.update(cx, |view, _| {
+            view.handle_mac_gesture(super::gestures::MacGestureEvent::Swipe { delta: -1.0 });
+            view.handle_mac_gesture(super::gestures::MacGestureEvent::Dock {
+                kind: GestureKind::DockHorizontal,
+                phase: GesturePhase::Ended,
+                delta: 0.5,
+                velocity: 1.0,
+            });
+        });
+    });
+    let cmds: Vec<_> = std::iter::from_fn(|| fixture.commands.try_recv().ok()).collect();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        ControlMsg::KeyEvent {
+            vk_code: 0x21,
+            modifiers,
+            kind: KeyKind::Down,
+            ..
+        } if modifiers.contains(KeyModifiers::COMMAND)
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        ControlMsg::KeyEvent {
+            vk_code: 0x7C,
+            modifiers,
+            kind: KeyKind::Down,
+            ..
+        } if modifiers.contains(KeyModifiers::CONTROL)
+    )));
+}

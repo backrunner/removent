@@ -141,24 +141,29 @@ async fn fixture_with_native(allowed: bool, native: bool) -> Fixture {
             video_fps: 30,
             input_sink: Some(host_input),
             local_clip: Some(host_clip.clone()),
+            mobile_host: false,
         };
-        let (established, _, _, commands, sink, source) = serve_connection(
-            conn.clone(),
-            &host_id,
-            &mut PeersStore::in_memory(),
-            &cfg,
-            HostInteractions::auto_allow_with_pin_tx(pin_tx),
-            removent_proto::DisplayInfo {
-                id: 1,
-                w_px: 320,
-                h_px: 240,
-                scale: 1.,
-                dpi: 96,
-                is_main: true,
-            },
-        )
-        .await
-        .unwrap();
+        let (established, _, _, commands, sink, source) =
+            removent_host::serve_connection_with_display(
+                conn.clone(),
+                &host_id,
+                &mut PeersStore::in_memory(),
+                &cfg,
+                HostInteractions::auto_allow_with_pin_tx(pin_tx),
+                true,
+                || async {
+                    Ok(removent_proto::DisplayInfo {
+                        id: 1,
+                        w_px: 320,
+                        h_px: 240,
+                        scale: 1.,
+                        dpi: 96,
+                        is_main: true,
+                    })
+                },
+            )
+            .await
+            .unwrap();
         let executor = if allowed {
             Some(if native {
                 Executor::native(established.cancel.clone()).await.unwrap()
@@ -431,7 +436,8 @@ async fn automation_owner_publishes_a_read_only_latest_frame_preview() {
     assert!(f.session.conn.inner().close_reason().is_none());
     let mut viewer = attached.subscribe_preview().await.unwrap();
     assert!(viewer.next_frame().await.unwrap().is_some());
-    drop(owner);
+    // Video may end while the owner and its authenticated control stream live on.
+    drop(frames);
     assert!(
         tokio::time::timeout(Duration::from_secs(2), viewer.next_frame())
             .await
@@ -439,6 +445,14 @@ async fn automation_owner_publishes_a_read_only_latest_frame_preview() {
             .unwrap()
             .is_none()
     );
+    assert!(attached.subscribe_preview().await.is_err());
+    let current = Attachment::find(&f.paths, f.session.conn.peer_fingerprint().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(current.info.preview_codec.is_none());
+    assert!(attached.call(&status).await.unwrap().result.is_ok());
+    drop(owner);
     assert!(f.session.conn.inner().close_reason().is_none());
 }
 

@@ -334,6 +334,86 @@ pub enum ControlMsg {
     VideoPreferences {
         quality: crate::VideoQuality,
     },
+    /// Multi-touch frame sent by a controller targeting a `MOBILE_HOST` peer.
+    /// Coordinates are normalized `[0..=65535]` relative to the current video frame.
+    TouchEvent {
+        phase: TouchPhase,
+        points: Vec<TouchPoint>,
+    },
+    /// OS-level mobile navigation or power/hardware shortcut targeting a `MOBILE_HOST` peer.
+    SystemAction {
+        action: SystemAction,
+    },
+    /// Trackpad gesture forwarded from a macOS controller (`TRACKPAD_GESTURES`).
+    /// `delta` is incremental (scale delta for `Magnify`, degrees for `Rotate`,
+    /// step delta for `Dock*`, direction sign for `NavigateHorizontal`).
+    TrackpadGesture {
+        display_id: u64,
+        kind: GestureKind,
+        phase: GesturePhase,
+        delta: f32,
+        velocity: f32,
+    },
+}
+
+/// Kind of forwarded trackpad gesture carried by [`ControlMsg::TrackpadGesture`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GestureKind {
+    Magnify,
+    Rotate,
+    SmartZoom,
+    NavigateHorizontal,
+    DockHorizontal,
+    DockVertical,
+    DockPinch,
+}
+
+/// Lifecycle phase for [`ControlMsg::TrackpadGesture`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GesturePhase {
+    Began,
+    Changed,
+    Ended,
+    Cancelled,
+}
+
+/// Maximum number of simultaneous touch points permitted in a single `TouchEvent`.
+pub const MAX_TOUCH_POINTS: usize = 10;
+
+/// Lifecycle phase for a [`ControlMsg::TouchEvent`] packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TouchPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+/// Single pointer coordinate in a [`ControlMsg::TouchEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TouchPoint {
+    pub id: u32,
+    pub x_norm: u16,
+    pub y_norm: u16,
+    pub pressure: u8,
+}
+
+/// Mobile OS system action invoked by a remote controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemAction {
+    Back,
+    Home,
+    Recents,
+    Notifications,
+    QuickSettings,
+    LockScreen,
+    VolumeUp,
+    VolumeDown,
+    RotateScreen,
 }
 
 /// Host-selected native connection authentication. Append variants for wire compatibility.

@@ -45,7 +45,11 @@ pub fn plan(
         }
     }
     Plan {
-        key: key.filter(|(vk, _)| !local.key(native_key(*vk))),
+        // A Unicode down uses native vk 0. A physical Command or Control
+        // suppresses its text payload, but still needs the matching key-up.
+        key: key
+            .map(|(vk, text)| (native_key(vk), text))
+            .filter(|(vk, _)| !local.key(*vk)),
         button: button.filter(|up| button_index(*up).is_none_or(|index| !local.button(index))),
         flags,
         modifier_releases,
@@ -89,11 +93,17 @@ mod tests {
             KeyModifiers::empty(),
             LocalHeld::default(),
         );
-        assert_eq!(
-            release.key,
-            Some((removent_input::UNICODE_ONLY_VK, Some('中')))
-        );
+        assert_eq!(release.key, Some((0, Some('中'))));
         let mut local = LocalHeld::default();
+        local.set_key(0x37, true);
+        let takeover = plan(
+            Some((removent_input::UNICODE_ONLY_VK, Some('中'))),
+            None,
+            KeyModifiers::empty(),
+            local,
+        );
+        assert_eq!(takeover.key, release.key);
+        assert_eq!(takeover.flags, KeyModifiers::COMMAND);
         local.set_key(0, true);
         assert!(
             plan(release.key, None, KeyModifiers::empty(), local)

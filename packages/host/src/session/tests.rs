@@ -890,6 +890,7 @@ async fn resume_handshake_rechecks_revoked_trust_and_reduced_capability_grants()
                     video_fps: 30,
                     input_sink: Some(Arc::new(crate::input_sink::RecorderInputSink::default())),
                     local_clip: None,
+                    mobile_host: false,
                 },
                 HostInteractions {
                     show_pairing_pin: Box::new(|_| {}),

@@ -1,10 +1,10 @@
+use crate::driver::Driver;
 use crate::{Outcome, Provider, check_cancel};
 use removent_proto::automation::{Command, Failure};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 mod accessibility;
-pub(super) mod driver;
 mod input;
 pub(super) mod monitor;
 mod screen;
@@ -13,14 +13,14 @@ pub struct Native {
     runtime: tokio::runtime::Handle,
     screen: screen::Screen,
     ax: accessibility::Accessibility,
-    driver: driver::Driver,
+    driver: Driver,
     control: crate::control::Control,
 }
 impl Native {
     pub fn new(
         runtime: tokio::runtime::Handle,
         control: crate::control::Control,
-        driver: driver::Driver,
+        driver: Driver,
     ) -> Self {
         Self {
             runtime,
@@ -58,7 +58,7 @@ impl Native {
         }
         if matches!(command, Command::State {}) {
             return Ok(
-                json!({"apps":accessibility::apps()?,"displays":removent_input::display_list(),
+                json!({"apps":accessibility::apps()?,"displays":crate::displays_json(),
                 "accessibility":removent_input::accessibility_trusted(),"screen_recording":screen::permitted(),
                 "local_input_monitor":self.control.monitor_status()}),
             );
@@ -115,9 +115,9 @@ impl Native {
                 }
             }
             Command::Snapshot { target } => self.ax.snapshot(target, cancel),
-            Command::ElementAction { reference, name } => self.ax.action(reference, name),
-            Command::Focus { reference } => self.ax.focus(reference),
-            Command::SetValue { reference, value } => self.ax.set_value(reference, value),
+            Command::ElementAction { reference, name } => self.ax.action(reference, name, cancel),
+            Command::Focus { reference } => self.ax.focus(reference, cancel),
+            Command::SetValue { reference, value } => self.ax.set_value(reference, value, cancel),
             Command::SelectText {
                 reference,
                 text,
@@ -130,6 +130,7 @@ impl Native {
                 prefix.as_deref(),
                 suffix.as_deref(),
                 *placement,
+                cancel,
             ),
             _ => input::execute(command, &self.screen, cancel, &self.control),
         }
@@ -147,7 +148,7 @@ impl Provider for Native {
     fn invalidate_observations(&mut self) {
         self.screen = Default::default();
         self.ax = Default::default();
-        self.driver.reset();
+        self.driver.invalidate_action_references();
     }
     fn execute(&mut self, command: &Command, cancel: &CancellationToken) -> Outcome {
         objc2::rc::autoreleasepool(|_| self.run(command, cancel))

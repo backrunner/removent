@@ -1,16 +1,105 @@
 use ironrdp::input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
-use removent_proto::{ControlMsg, KeyKind, KeyModifiers};
+use removent_proto::{ControlMsg, GestureKind, GesturePhase, KeyKind, KeyModifiers};
 use std::collections::HashMap;
+
+const MAGNIFY_STEP_THRESHOLD: f32 = 0.08;
+const DOCK_PROGRESS_THRESHOLD: f32 = 0.35;
+const DOCK_VELOCITY_THRESHOLD: f32 = 0.5;
 
 #[derive(Default)]
 pub(super) struct InputState {
     database: Database,
     unicode_keys: HashMap<u16, char>,
     caps_lock: Option<bool>,
+    magnify_residual: f32,
+    dock_kind: Option<GestureKind>,
+    dock_accum: f32,
+    dock_fired: bool,
 }
 
 impl InputState {
+    fn reset_dock(&mut self) {
+        self.dock_kind = None;
+        self.dock_accum = 0.0;
+        self.dock_fired = false;
+    }
+
+    fn push_combo(&self, ops: &mut Vec<Operation>, mods: &[u16], key: u16) {
+        let mut temp_mods = Vec::with_capacity(mods.len());
+        for &code in mods {
+            let scan = Scancode::from_u16(code);
+            if !self.database.is_key_pressed(scan) {
+                ops.push(Operation::KeyPressed(scan));
+                temp_mods.push(scan);
+            }
+        }
+        let target = Scancode::from_u16(key);
+        ops.push(Operation::KeyPressed(target));
+        ops.push(Operation::KeyReleased(target));
+        for scan in temp_mods.into_iter().rev() {
+            ops.push(Operation::KeyReleased(scan));
+        }
+    }
+
+    fn dock_combo(
+        &mut self,
+        kind: GestureKind,
+        phase: GesturePhase,
+        delta: f32,
+        velocity: f32,
+    ) -> Option<(Vec<u16>, u16)> {
+        if self.dock_kind.is_some_and(|prev| prev != kind) {
+            self.reset_dock();
+        }
+        let dir = match phase {
+            GesturePhase::Began => {
+                self.dock_kind = Some(kind);
+                self.dock_accum = delta;
+                self.dock_fired = false;
+                return None;
+            }
+            GesturePhase::Changed => {
+                if self.dock_kind.is_none() {
+                    self.dock_kind = Some(kind);
+                }
+                self.dock_accum += delta;
+                if self.dock_fired || self.dock_accum.abs() < DOCK_PROGRESS_THRESHOLD {
+                    return None;
+                }
+                self.dock_fired = true;
+                self.dock_accum
+            }
+            GesturePhase::Ended => {
+                self.dock_accum += delta;
+                let fired = self.dock_fired;
+                let accum = self.dock_accum;
+                self.reset_dock();
+                if fired {
+                    return None;
+                }
+                if accum.abs() >= 0.05 {
+                    accum
+                } else if velocity.abs() >= DOCK_VELOCITY_THRESHOLD {
+                    velocity
+                } else {
+                    return None;
+                }
+            }
+            GesturePhase::Cancelled => {
+                self.reset_dock();
+                return None;
+            }
+        };
+        match kind {
+            GestureKind::DockHorizontal if dir != 0.0 => {
+                Some((vec![0x1d, 0xe05b], if dir > 0.0 { 0xe04d } else { 0xe04b }))
+            }
+            GestureKind::DockVertical if dir > 0.0 => Some((vec![0xe05b], 0x0f)),
+            GestureKind::DockPinch if dir > 0.0 => Some((vec![0xe05b], 0x20)),
+            _ => None,
+        }
+    }
     pub(super) fn translate(
         &mut self,
         command: ControlMsg,
@@ -119,6 +208,59 @@ impl InputState {
                 }
                 events.extend(self.database.apply(ops));
                 return events;
+            }
+            ControlMsg::TrackpadGesture {
+                kind,
+                phase,
+                delta,
+                velocity,
+                ..
+            } => {
+                if !delta.is_finite() || !velocity.is_finite() {
+                    return Vec::new();
+                }
+                match kind {
+                    GestureKind::Magnify => match phase {
+                        GesturePhase::Began => self.magnify_residual = delta,
+                        GesturePhase::Changed => {
+                            self.magnify_residual += delta;
+                            let notches =
+                                (self.magnify_residual / MAGNIFY_STEP_THRESHOLD).trunc() as i32;
+                            if notches != 0 {
+                                self.magnify_residual -= (notches as f32) * MAGNIFY_STEP_THRESHOLD;
+                                let ctrl = Scancode::from_u16(0x1d);
+                                let had_ctrl = self.database.is_key_pressed(ctrl);
+                                if !had_ctrl {
+                                    ops.push(Operation::KeyPressed(ctrl));
+                                }
+                                ops.push(Operation::WheelRotations(WheelRotations {
+                                    is_vertical: true,
+                                    rotation_units: (notches * 120).clamp(-360, 360) as i16,
+                                }));
+                                if !had_ctrl {
+                                    ops.push(Operation::KeyReleased(ctrl));
+                                }
+                            }
+                        }
+                        GesturePhase::Ended | GesturePhase::Cancelled => {
+                            self.magnify_residual = 0.0;
+                        }
+                    },
+                    GestureKind::NavigateHorizontal
+                        if phase == GesturePhase::Ended && delta != 0.0 =>
+                    {
+                        let arrow = if delta < 0.0 { 0xe04b } else { 0xe04d };
+                        self.push_combo(&mut ops, &[0x38], arrow);
+                    }
+                    GestureKind::DockHorizontal
+                    | GestureKind::DockVertical
+                    | GestureKind::DockPinch => {
+                        if let Some((mods, key)) = self.dock_combo(kind, phase, delta, velocity) {
+                            self.push_combo(&mut ops, &mods, key);
+                        }
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -404,5 +546,60 @@ mod tests {
         assert!(
             matches!(events[0], FastPathInputEvent::KeyboardEvent(flags, 0x12) if flags == KeyboardFlags::RELEASE)
         );
+    }
+
+    #[test]
+    fn trackpad_gestures_translate_to_rdp_zoom_navigation_and_desktop_shortcuts() {
+        let mut state = InputState::default();
+        assert!(
+            state
+                .translate(
+                    ControlMsg::TrackpadGesture {
+                        display_id: 0,
+                        kind: GestureKind::Magnify,
+                        phase: GesturePhase::Changed,
+                        delta: 0.1,
+                        velocity: 0.0,
+                    },
+                    100,
+                    100
+                )
+                .iter()
+                .any(|e| matches!(
+                    e,
+                    FastPathInputEvent::MouseEvent(m)
+                        if m.flags == PointerFlags::VERTICAL_WHEEL && m.number_of_wheel_rotation_units == 120
+                ))
+        );
+        let nav = state.translate(
+            ControlMsg::TrackpadGesture {
+                display_id: 0,
+                kind: GestureKind::NavigateHorizontal,
+                phase: GesturePhase::Ended,
+                delta: -1.0,
+                velocity: 0.0,
+            },
+            100,
+            100,
+        );
+        assert!(nav.iter().any(|e| matches!(
+            e,
+            FastPathInputEvent::KeyboardEvent(flags, 0x4b) if *flags == KeyboardFlags::EXTENDED
+        )));
+        let dock = state.translate(
+            ControlMsg::TrackpadGesture {
+                display_id: 0,
+                kind: GestureKind::DockHorizontal,
+                phase: GesturePhase::Ended,
+                delta: 0.5,
+                velocity: 0.0,
+            },
+            100,
+            100,
+        );
+        assert!(dock.iter().any(|e| matches!(
+            e,
+            FastPathInputEvent::KeyboardEvent(flags, 0x4d) if *flags == KeyboardFlags::EXTENDED
+        )));
     }
 }

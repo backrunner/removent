@@ -93,6 +93,35 @@ impl Engine {
         });
     }
 
+    pub fn send_input_touch(
+        &self,
+        phase: removent_proto::TouchPhase,
+        points: Vec<removent_proto::TouchPoint>,
+    ) {
+        self.try_send_cmd(ControlMsg::TouchEvent { phase, points });
+    }
+
+    pub fn send_input_system_action(&self, action: removent_proto::SystemAction) {
+        self.try_send_cmd(ControlMsg::SystemAction { action });
+    }
+
+    pub fn send_input_gesture(
+        &self,
+        display_id: u64,
+        kind: removent_proto::GestureKind,
+        phase: removent_proto::GesturePhase,
+        delta: f32,
+        velocity: f32,
+    ) {
+        self.try_send_cmd(ControlMsg::TrackpadGesture {
+            display_id,
+            kind,
+            phase,
+            delta,
+            velocity,
+        });
+    }
+
     /// Clear the LOCAL clipboard (NSPasteboard). The viewer's focus-loss clearing
     /// wipes the local pasteboard — where the sensitive remote content landed —
     /// and leaves the remote clipboard alone (it may hold the host user's own

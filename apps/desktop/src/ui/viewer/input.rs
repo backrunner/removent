@@ -20,26 +20,26 @@ impl ViewerView {
             return None;
         }
         let bounds = self.canvas_bounds.get()?;
-        let content_w = f32::from(bounds.size.width);
-        let content_h = f32::from(bounds.size.height);
-        if content_w <= 0. || content_h <= 0. {
+        super::gestures::map_canvas_point(bounds, self.width, self.height, pos, clamp)
+    }
+
+    pub(super) fn mobile_touch_point(
+        &self,
+        x_px: f32,
+        y_px: f32,
+        pressure: u8,
+    ) -> Option<removent_proto::TouchPoint> {
+        if self.width == 0 || self.height == 0 {
             return None;
         }
-        let (fw, fh) = (self.width as f32, self.height as f32);
-        let scale = (content_w / fw).min(content_h / fh);
-        let ox = f32::from(bounds.origin.x) + (content_w - fw * scale) / 2.;
-        let oy = f32::from(bounds.origin.y) + (content_h - fh * scale) / 2.;
-        let x = (f32::from(pos.x) - ox) / scale;
-        let y = (f32::from(pos.y) - oy) / scale;
-        if clamp {
-            // Wire coordinates are capture-frame pixels; the host remaps them
-            // into display coordinates (capture dims → display dims).
-            Some((x.clamp(0., fw - 1.), y.clamp(0., fh - 1.)))
-        } else if x < 0. || y < 0. || x >= fw || y >= fh {
-            None
-        } else {
-            Some((x, y))
-        }
+        let max_x = (self.width as f32 - 1.).max(1.);
+        let max_y = (self.height as f32 - 1.).max(1.);
+        Some(removent_proto::TouchPoint {
+            id: 0,
+            x_norm: ((x_px / max_x) * 65535.0).round().clamp(0.0, 65535.0) as u16,
+            y_norm: ((y_px / max_y) * 65535.0).round().clamp(0.0, 65535.0) as u16,
+            pressure,
+        })
     }
 
     /// Forward a mouse event; `kind` drag variants are derived host-side from the
@@ -50,6 +50,55 @@ impl ViewerView {
         kind: MouseKind,
         window: &Window,
     ) {
+        if self.engine.client_is_mobile_host() {
+            if !self.input_active() {
+                return;
+            }
+            match kind {
+                MouseKind::LeftDown => {
+                    if let Some((x, y)) = self.frame_px(pos, window, false)
+                        && let Some(point) = self.mobile_touch_point(x, y, 255)
+                    {
+                        self.touch_active = true;
+                        self.last_touch = Some(point);
+                        self.engine
+                            .send_input_touch(removent_proto::TouchPhase::Down, vec![point]);
+                    }
+                }
+                MouseKind::Moved if self.touch_active => {
+                    if let Some((x, y)) = self.frame_px(pos, window, true)
+                        && let Some(point) = self.mobile_touch_point(x, y, 255)
+                    {
+                        self.last_touch = Some(point);
+                        self.engine
+                            .send_input_touch(removent_proto::TouchPhase::Move, vec![point]);
+                    }
+                }
+                MouseKind::LeftUp if self.touch_active => {
+                    self.touch_active = false;
+                    let point = self
+                        .frame_px(pos, window, true)
+                        .and_then(|(x, y)| self.mobile_touch_point(x, y, 0))
+                        .or_else(|| {
+                            self.last_touch.map(|mut p| {
+                                p.pressure = 0;
+                                p
+                            })
+                        });
+                    self.last_touch = None;
+                    if let Some(point) = point {
+                        self.engine
+                            .send_input_touch(removent_proto::TouchPhase::Up, vec![point]);
+                    }
+                }
+                MouseKind::RightDown => {
+                    self.engine
+                        .send_input_system_action(removent_proto::SystemAction::Back);
+                }
+                _ => {}
+            }
+            return;
+        }
         let clamp = matches!(
             kind,
             MouseKind::LeftUp | MouseKind::RightUp | MouseKind::MiddleUp
@@ -112,8 +161,10 @@ impl ViewerView {
     /// and a stuck Command turns every local click into Cmd+click.
     pub(super) fn release_held_inputs(&mut self) {
         if self.engine.client_generation() != self.session_generation {
+            self.reset_gesture_state_local();
             return;
         }
+        self.cancel_active_gestures();
         if std::mem::take(&mut self.scrolling) {
             self.engine.send_input_scroll(0, 0., 0., ScrollPhase::Ended);
         }
@@ -137,7 +188,13 @@ impl ViewerView {
             }
             self.sent_modifiers = released;
         }
-        if let Some((x, y)) = self.last_mouse {
+        if std::mem::take(&mut self.touch_active) {
+            self.buttons = 0;
+            self.engine.send_input_touch(
+                removent_proto::TouchPhase::Cancel,
+                self.last_touch.take().into_iter().collect(),
+            );
+        } else if let Some((x, y)) = self.last_mouse {
             // (button bit, release kind); the bitmask shrinks as we go so the
             // host-side drag derivation unwinds cleanly.
             const HELD: [(u8, MouseKind); 3] = [

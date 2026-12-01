@@ -135,6 +135,17 @@ pub struct Failure {
 }
 
 impl Failure {
+    pub fn transport_interrupted(command: &Command) -> Self {
+        if command.mutates() {
+            Self::new(
+                "outcome_unknown",
+                "Transport interrupted; do not repeat a mutation with a new operation ID",
+            )
+        } else {
+            Self::new("unavailable", "Cannot read the remote automation response")
+        }
+    }
+
     pub fn new(code: &str, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),

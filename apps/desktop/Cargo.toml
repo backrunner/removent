@@ -46,5 +46,9 @@ gpui-platform = { package = "gpui-pre-platform", version = "0.3", features = ["t
 removent-media-codec = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 core-foundation = { workspace = true }
+core-graphics = { workspace = true }
 core-video = { version = "0.5.2", features = ["metal"] }
+objc2 = { workspace = true }
+raw-window-handle = "0.6"

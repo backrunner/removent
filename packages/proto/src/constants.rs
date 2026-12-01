@@ -80,4 +80,8 @@ pub mod feature_bits {
     pub const PAIRING_INVITATION: u64 = 1 << 7;
     /// Per-connection resolution range, up to 4K and 240 fps.
     pub const DYNAMIC_VIDEO: u64 = 1 << 9;
+    /// Peer hosts a mobile touch-first OS surface (supports TouchEvent and SystemAction).
+    pub const MOBILE_HOST: u64 = 1 << 14;
+    /// Peer supports trackpad gesture forwarding (`ControlMsg::TrackpadGesture`).
+    pub const TRACKPAD_GESTURES: u64 = 1 << 15;
 }

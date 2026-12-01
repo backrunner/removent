@@ -411,10 +411,11 @@ struct ConnectionForm: View {
 
 struct TouchModePicker: View {
     @Binding var mode: TouchMode
+    var modes: [TouchMode] = TouchMode.desktopCases
 
     var body: some View {
         Picker(selection: $mode) {
-            ForEach(TouchMode.allCases, id: \.self) { Text($0.title).tag($0) }
+            ForEach(modes, id: \.self) { Text($0.title).tag($0) }
         } label: {
             Label(L("Input mode", "输入方式"), systemImage: "hand.point.up.left")
         }

@@ -20,7 +20,7 @@ pub use session::ControlPumpDeps;
 pub use session::validate_resume as validate_resume_for;
 pub use session::{
     EstablishedSession, HostConfig, HostError, HostInteractions, HostMediaFeeds, serve_connection,
-    spawn_audio_loop, spawn_control_pump, spawn_video_loop,
+    serve_connection_with_display, spawn_audio_loop, spawn_control_pump, spawn_video_loop,
 };
 pub use vnc::{VncConfig, serve_vnc};
 

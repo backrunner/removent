@@ -49,6 +49,7 @@ async fn second_connection_gets_busy_reject() {
             video_fps: 30,
             input_sink: None,
             local_clip: None,
+            mobile_host: false,
         };
         // First connection: pairing + admission (auto-allow), then held open so the
         // second connection finds the host busy.

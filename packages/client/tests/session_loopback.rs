@@ -74,5 +74,5 @@ mod invitations;
 mod security;
 
 #[path = "session_loopback/automation.rs"]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod automation;

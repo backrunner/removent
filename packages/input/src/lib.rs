@@ -1,24 +1,43 @@
 //! Native keyboard/mouse injection, clipboard, and display geometry.
 
+#[cfg(target_os = "android")]
+pub mod android;
 #[cfg(target_vendor = "apple")]
 pub mod clipboard;
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(target_os = "android")]
+#[path = "android/clipboard.rs"]
+pub mod clipboard;
+#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
 #[path = "portable/clipboard.rs"]
 pub mod clipboard;
 pub mod display;
 #[cfg(target_vendor = "apple")]
+pub mod gesture;
+#[cfg(target_os = "android")]
+#[path = "android/gesture.rs"]
+pub mod gesture;
+#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
+#[path = "portable/gesture.rs"]
+pub mod gesture;
+#[cfg(target_vendor = "apple")]
 pub mod keyboard;
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(target_os = "android")]
+#[path = "android/keyboard.rs"]
+pub mod keyboard;
+#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
 #[path = "portable/keyboard.rs"]
 pub mod keyboard;
 #[cfg(target_vendor = "apple")]
 pub mod mouse;
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(target_os = "android")]
+#[path = "android/mouse.rs"]
+pub mod mouse;
+#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
 #[path = "portable/mouse.rs"]
 pub mod mouse;
 #[cfg(target_vendor = "apple")]
 pub mod origin;
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(not(any(target_vendor = "apple", target_os = "android")))]
 mod portable;
 
 pub use clipboard::{ClipboardError, change_count, read, read_text, write_text};
@@ -41,7 +60,12 @@ unsafe extern "C" {
     fn AXIsProcessTrustedWithOptions(options: *const std::ffi::c_void) -> bool;
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "android")]
+pub fn accessibility_trusted() -> bool {
+    android::accessibility_trusted()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "android")))]
 pub fn accessibility_trusted() -> bool {
     portable::available()
 }

@@ -58,7 +58,10 @@ def verify(directory, version, revision):
             if not content(document):
                 raise ValueError(f'Empty document: {document}')
         windows = platform.startswith('windows')
-        for binary in ('removent', 'removentd', 'removent-tray'):
+        binaries = ['removent', 'removentd', 'removent-tray', 'removent-mcp']
+        if f'{prefix}/cua-driver' + ('.exe' if windows else '') in files:
+            binaries.append('cua-driver')
+        for binary in binaries:
             binary += '.exe' if windows else ''
             data, mode = files[f'{prefix}/{binary}']
             if windows:

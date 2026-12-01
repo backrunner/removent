@@ -57,11 +57,14 @@ jobs:
             cargo test --locked -p removent-core --lib settings::tests::concurrent_writers_publish_complete_private_files -- --exact
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-      - name: Build desktop, host, tray and native probe
+      - name: Build desktop, host, tray, mcp and native probe
         id: native_build
-        run: cargo build --locked --release -p removent-app -p removent-daemon -p removent-tray -p removent-host -p removent-client --bins --example desktop_smoke --example ipc_smoke --example desktop_session_smoke --example credential_smoke --example tray_probe --example tray_session
-      - name: Check MCP automation controller
-        run: cargo check --locked --release -p removent-mcp
+        run: cargo build --locked --release -p removent-app -p removent-daemon -p removent-tray -p removent-host -p removent-mcp -p removent-client --bins --example desktop_smoke --example ipc_smoke --example desktop_session_smoke --example credential_smoke --example tray_probe --example tray_session
+      - name: Test Computer Use sessions and sharing
+        shell: bash
+        run: |
+          cargo test --locked -p removent-mcp --test end_to_end
+          cargo test --locked -p removent-client --test session_loopback automation::
       - name: Check Linux CLI automation controller
         if: runner.os == 'Linux'
         run: cargo check --locked --release -p removent-cli

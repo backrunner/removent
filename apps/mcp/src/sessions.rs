@@ -34,45 +34,86 @@ impl Sessions {
     pub fn hosts(&self) -> Result<Value, Failure> {
         removent_client::automation::saved_hosts(&self.paths, &self.identity)
     }
-    pub fn connect(self: &Arc<Self>, saved_id: String) -> Result<Value, Failure> {
-        let mut entries = self.entries.lock().unwrap();
-        if let Some((id, _)) = entries.iter().find(|(_, e)| e.destination == saved_id) {
-            return Ok(json!({"session_id":id,"status":"existing","next":"removent_status"}));
-        }
-        if entries.len() >= 8 {
-            return Err(Failure::new(
-                "session_limit",
-                "Disconnect an existing session first",
-            ));
-        }
-        let id = hex::encode(rand::random::<[u8; 16]>());
-        let cancel = CancellationToken::new();
-        entries.insert(
-            id.clone(),
-            Entry {
-                destination: saved_id.clone(),
-                cancel: cancel.clone(),
-                task: None,
-                connection: None,
-                error: None,
-                active: Default::default(),
-            },
-        );
-        let owner = self.clone();
-        let task_id = id.clone();
-        let task = tokio::spawn(async move {
-            let connected = tokio::select! {biased;_=cancel.cancelled()=>return,
-            result=Connection::connect_saved(&owner.paths,&owner.identity,&owner.settings,&saved_id)=>result};
-            let mut entries = owner.entries.lock().unwrap();
-            if let Some(entry) = entries.get_mut(&task_id) {
-                match connected {
-                    Ok(connection) => entry.connection = Some(Arc::new(connection)),
-                    Err(error) => entry.error = Some(error.to_string()),
-                }
+    pub async fn connect(self: &Arc<Self>, saved_id: String) -> Result<Value, Failure> {
+        let ready_notify = {
+            let mut entries = self.entries.lock().unwrap();
+            if let Some((id, entry)) = entries.iter().find(|(_, e)| e.destination == saved_id) {
+                let status = if entry.error.is_some() {
+                    "failed"
+                } else if entry.connection.is_some() {
+                    "connected"
+                } else {
+                    "connecting"
+                };
+                return Ok(json!({"session_id":id,"status":status,"next":"removent_status"}));
             }
-        });
-        entries.get_mut(&id).unwrap().task = Some(task);
-        Ok(json!({"session_id":id,"status":"connecting","next":"removent_status"}))
+            if entries.len() >= 8 {
+                return Err(Failure::new(
+                    "session_limit",
+                    "Disconnect an existing session first",
+                ));
+            }
+            let id = hex::encode(rand::random::<[u8; 16]>());
+            let cancel = CancellationToken::new();
+            let ready_notify = Arc::new(tokio::sync::Notify::new());
+            entries.insert(
+                id.clone(),
+                Entry {
+                    destination: saved_id.clone(),
+                    cancel: cancel.clone(),
+                    task: None,
+                    connection: None,
+                    error: None,
+                    active: Default::default(),
+                },
+            );
+            let owner = self.clone();
+            let task_id = id.clone();
+            let notify_done = ready_notify.clone();
+            let task = tokio::spawn(async move {
+                let connected = tokio::select! {biased;_=cancel.cancelled()=>return,
+                result=Connection::connect_saved(&owner.paths,&owner.identity,&owner.settings,&saved_id)=>result};
+                {
+                    let mut entries = owner.entries.lock().unwrap();
+                    if let Some(entry) = entries.get_mut(&task_id) {
+                        match connected {
+                            Ok(connection) => entry.connection = Some(Arc::new(connection)),
+                            Err(error) => entry.error = Some(error.to_string()),
+                        }
+                        notify_done.notify_waiters();
+                        return;
+                    }
+                }
+                notify_done.notify_waiters();
+                // Disconnect/EOF removed this entry just as the handshake finished.
+                if let Ok(connection) = connected {
+                    connection.disconnect().await;
+                }
+            });
+            entries.get_mut(&id).unwrap().task = Some(task);
+            (id, ready_notify)
+        };
+        let (id, notify) = ready_notify;
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_millis(200), notify.notified()).await;
+        let (status, error) = {
+            let entries = self.entries.lock().unwrap();
+            match entries.get(&id) {
+                Some(entry) if entry.error.is_some() => ("failed", entry.error.clone()),
+                Some(entry) if entry.connection.is_some() => ("connected", None),
+                _ => ("connecting", None),
+            }
+        };
+        Ok(json!({
+            "session_id": id,
+            "status": status,
+            "error": error,
+            "next": match status {
+                "connected" => "removent_status",
+                "connecting" => "removent_status",
+                _ => "removent_disconnect",
+            }
+        }))
     }
     pub async fn status(&self, id: &str) -> Result<Value, Failure> {
         let (connection, error, active) = {
@@ -87,7 +128,12 @@ impl Sessions {
         let status = if error.is_some() {
             "failed"
         } else if let Some(connection) = &connection {
-            if connection.alive().await {
+            if connection.check_alive().await.map_err(|_| {
+                Failure::new(
+                    "unavailable",
+                    "Cannot check the local session broker; retry removent_status",
+                )
+            })? {
                 "connected"
             } else {
                 "disconnected"
@@ -129,7 +175,11 @@ impl Sessions {
             json!({"session_id":id,"status":status,"error":error,"control":control,
             "automation_protocol":connection.as_ref().map(|c|c.features()&removent_proto::feature_bits::AUTOMATION!=0),
             "shared_connection":connection.as_ref().map(|c|c.shared()),"active_operations":active,
-            "next":if status=="connected"{"computer: capabilities"}else{"removent_status"}}),
+            "next":match status {
+                "connected" => "computer: capabilities",
+                "connecting" => "removent_status",
+                _ => "removent_disconnect",
+            }}),
         )
     }
     pub async fn disconnect(&self, id: &str) -> Result<Value, Failure> {
@@ -216,7 +266,7 @@ impl Sessions {
         tokio::select! {biased;
             _=cancel.cancelled()=>Err(Failure::new("cancelled","Operation cancelled; observe state before deciding what to do next")),
             _=request_cancel.cancelled()=>Err(Failure::new("cancelled","MCP request cancelled; earlier input may have been applied")),
-            response=connection.call(&request)=>response.map_err(|_|Failure::new("outcome_unknown","Transport interrupted; do not repeat a mutation with a new operation ID"))?.result,
+            response=connection.call(&request)=>response.map_err(|_| Failure::transport_interrupted(&request.command))?.result,
         }
     }
     pub async fn shutdown(&self) {
@@ -234,7 +284,7 @@ fn missing() -> Failure {
 async fn close(entry: Entry) {
     entry.cancel.cancel();
     if let Some(task) = entry.task {
-        task.abort();
+        let _ = task.await;
     }
     if let Some(connection) = entry.connection {
         connection.disconnect().await;

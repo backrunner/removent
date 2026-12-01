@@ -16,7 +16,7 @@ objc2 = { workspace = true }
 objc2-foundation = { workspace = true }
 objc2-app-kit = { workspace = true }
 
-[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+[target.'cfg(not(any(target_vendor = "apple", target_os = "android")))'.dependencies]
 enigo = { version = "0.6", default-features = false, features = ["x11rb"] }
 xcap = "0.9"
 arboard = { version = "3", default-features = false }

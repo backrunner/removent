@@ -35,6 +35,58 @@ impl ViewerView {
                                 cx.notify();
                             })),
                     )
+                    .when(
+                        self.engine.client_is_mobile_host() && !self.observing,
+                        |el| {
+                            use removent_proto::SystemAction;
+                            let actions = [
+                                (
+                                    "mobile-back",
+                                    t!("viewer.mobile_back").to_string(),
+                                    Some(t!("viewer.mobile_back_tooltip").to_string()),
+                                    SystemAction::Back,
+                                ),
+                                (
+                                    "mobile-home",
+                                    t!("viewer.mobile_home").to_string(),
+                                    None,
+                                    SystemAction::Home,
+                                ),
+                                (
+                                    "mobile-recents",
+                                    t!("viewer.mobile_recents").to_string(),
+                                    None,
+                                    SystemAction::Recents,
+                                ),
+                                (
+                                    "mobile-notifications",
+                                    t!("viewer.mobile_notifications").to_string(),
+                                    None,
+                                    SystemAction::Notifications,
+                                ),
+                                (
+                                    "mobile-lock",
+                                    t!("viewer.mobile_lock").to_string(),
+                                    None,
+                                    SystemAction::LockScreen,
+                                ),
+                            ];
+                            el.child(div().w(px(1.)).h(px(16.)).mx_1().bg(colors.border))
+                                .children(actions.into_iter().map(|(id, label, tip, action)| {
+                                    let btn =
+                                        Button::new(id).label(label).ghost().compact().on_click(
+                                            cx.listener(move |this, _, _, _cx| {
+                                                this.engine.send_input_system_action(action);
+                                            }),
+                                        );
+                                    if let Some(tip) = tip {
+                                        btn.tooltip(tip)
+                                    } else {
+                                        btn
+                                    }
+                                }))
+                        },
+                    )
                     .child(div().w(px(1.)).h(px(16.)).mx_1().bg(colors.border))
                     .child(
                         Button::new("disconnect")
@@ -172,12 +224,36 @@ impl ViewerView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Navigate(gpui::NavigationDirection::Back),
+                |_, _, cx| cx.stop_propagation(),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(gpui::NavigationDirection::Forward),
+                |_, _, cx| cx.stop_propagation(),
+            )
             .on_mouse_move(cx.listener(|this, _, _, cx| {
                 if this.buttons == 0 {
                     cx.stop_propagation();
                 }
             }))
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_pinch(|_, _, cx| cx.stop_propagation())
+            .child({
+                let info_bounds = self.info_bounds.clone();
+                let hit_target = self.hit_target.clone();
+                gpui::canvas(
+                    move |bounds, _, _| {
+                        info_bounds.set(Some(bounds));
+                        let mut target = hit_target.get();
+                        target.info_bounds = Some(bounds);
+                        hit_target.set(target);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+            })
             .child(
                 div()
                     .flex()

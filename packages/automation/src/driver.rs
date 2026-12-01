@@ -2,8 +2,11 @@
 use crate::Outcome;
 use removent_proto::automation::{DriverTool, Failure};
 use serde_json::{Map, Value, json};
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -23,6 +26,7 @@ pub(crate) struct Driver {
     existing_profiles: bool,
     runtime: Option<tokio::runtime::Runtime>,
     process: Option<Process>,
+    active_pid: Arc<AtomicU32>,
 }
 
 impl Driver {
@@ -30,12 +34,21 @@ impl Driver {
         self.process.is_some()
     }
 
+    pub fn active_pid_handle(&self) -> Arc<AtomicU32> {
+        self.active_pid.clone()
+    }
+
     pub fn new(path: PathBuf, browser_enabled: bool, existing_profiles: bool) -> Self {
+        let name = if cfg!(windows) {
+            "cua-driver.exe"
+        } else {
+            "cua-driver"
+        };
         let path = if path.as_os_str() == "bundled" {
             std::env::current_exe()
                 .ok()
                 .and_then(|path| path.canonicalize().ok())
-                .map(|path| path.with_file_name("cua-driver"))
+                .map(|path| path.with_file_name(name))
                 .unwrap_or(path)
         } else {
             path
@@ -46,6 +59,7 @@ impl Driver {
             existing_profiles: browser_enabled && existing_profiles,
             runtime: None,
             process: None,
+            active_pid: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -53,12 +67,7 @@ impl Driver {
         if self.path.as_os_str().is_empty() {
             return "disabled";
         }
-        if !self.path.is_absolute()
-            || !self
-                .path
-                .metadata()
-                .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
-        {
+        if !self.path.is_absolute() || !is_runnable_file(&self.path) {
             return "executable_unavailable";
         }
         "configured"
@@ -142,6 +151,10 @@ impl Driver {
                 }
                 Ok(process)
             })?);
+            self.active_pid.store(
+                self.process.as_ref().map_or(0, Process::pid),
+                Ordering::Release,
+            );
         }
         let process = self.process.as_ref().unwrap();
         let tools: Vec<_> = DriverTool::ALL.iter().filter_map(|&tool| {
@@ -167,9 +180,12 @@ impl Driver {
                 .filter(|key| properties.contains_key(*key))
                 .collect();
             for key in ["pid", "window_id"] {
-                if tool.has_window_target() && !required.contains(&key) {
+                if tool.requires_window_id() && !required.contains(&key) {
                     required.push(key);
                 }
+            }
+            if tool == DriverTool::BringToFront && !required.contains(&"pid") {
+                required.push("pid");
             }
             if tool == DriverTool::BrowserClick {
                 required.push("ref");
@@ -236,6 +252,13 @@ impl Driver {
                 "Use the prepared browser or call driver_close before switching profiles",
             ));
         }
+        if tool == DriverTool::GetBrowserState
+            && (args.contains_key("pid") || args.contains_key("window_id"))
+        {
+            // Starting a rebind retires the previous target even if the new
+            // identity is refused locally before reaching Cua Driver.
+            process.forget_target();
+        }
         if tool.browser() && tool != DriverTool::BrowserPrepare {
             process.check_browser_target(tool, args)?;
         }
@@ -245,11 +268,6 @@ impl Driver {
             process.capture_geometry(args)?
         };
         let args = process.arguments(tool, args)?;
-        if tool == DriverTool::GetBrowserState && args_window.is_some() {
-            // A failed or approximate rebind must not leave the old window
-            // authorized through its previous target ID.
-            process.forget_target();
-        }
         if tool.browser() || tool.mutates() {
             // A browser mutation can rerender or navigate before its response.
             // A new browser observation also replaces the prior reference set.
@@ -374,6 +392,7 @@ impl Driver {
     }
 
     pub fn reset(&mut self) {
+        self.active_pid.store(0, Ordering::Release);
         if let Some(process) = self.process.take() {
             self.runtime.as_ref().unwrap().block_on(process.stop());
         }
@@ -448,4 +467,22 @@ fn stale() -> Failure {
         "stale_driver_generation",
         "Call driver_tools and obtain fresh window or browser observations",
     )
+}
+
+fn is_runnable_file(path: &std::path::Path) -> bool {
+    let Ok(info) = path.metadata() else {
+        return false;
+    };
+    if !info.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        info.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }

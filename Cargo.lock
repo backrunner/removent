@@ -8596,8 +8596,10 @@ name = "removent-app"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "block2 0.6.2",
  "chrono",
  "core-foundation 0.10.1",
+ "core-graphics 0.25.0",
  "core-video",
  "cpal",
  "ed25519-dalek 2.2.0",
@@ -8609,7 +8611,9 @@ dependencies = [
  "hex",
  "image",
  "libc",
+ "objc2 0.6.5",
  "qrcode",
+ "raw-window-handle",
  "removent-client",
  "removent-core",
  "removent-input",
@@ -8653,6 +8657,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8875,6 +8880,7 @@ dependencies = [
  "flate2",
  "image",
  "metal",
+ "ndk-sys",
  "objc",
  "openh264",
  "opus",
@@ -8893,8 +8899,14 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "hex",
+ "jni 0.21.1",
+ "ndk-sys",
+ "removent-automation",
  "removent-client",
  "removent-core",
+ "removent-host",
+ "removent-input",
+ "removent-media-capture",
  "removent-net",
  "removent-proto",
  "removent-relay-transport",
@@ -8902,6 +8914,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

@@ -35,8 +35,10 @@ def main():
     if out.exists(): shutil.rmtree(out)
     out.mkdir(parents=True)
     suffix = ".exe" if args.target.startswith("windows") else ""
-    for name in ("removent", "removentd", "removent-tray"):
+    for name in ("removent", "removentd", "removent-tray", "removent-mcp"):
         shutil.copy2(args.bin_dir / (name + suffix), out)
+    if driver_archive := os.environ.get("REMOVENT_CUA_DRIVER_ARCHIVE"):
+        install_cua_driver(Path(driver_archive), args.target, suffix, out)
     guide = (root / "docs/guides/windows-linux.md").read_text()
     (out / "README.md").write_text(guide.replace("../validation/windows-linux-2026-11-13.md", "VALIDATION.md"))
     shutil.copy2(root / "docs/validation/windows-linux-2026-11-13.md", out / "VALIDATION.md")
@@ -70,4 +72,54 @@ def main():
         with tarfile.open(archive,"w:gz") as t: t.add(out, arcname=out.name)
     archive.with_name(archive.name + ".sha256").write_text(hashlib.sha256(archive.read_bytes()).hexdigest()+"  "+archive.name+"\n")
     print(archive)
+
+PINNED_CUA_DRIVER_0_70_5 = {
+    "windows-x86_64": {
+        "6c37d644bb570743ed45221fab16221d8bed72448a569f226dc5d35db7f3aa85",
+        "76135f4972b67afc8e721628302d50f2c6746e8fadbf187cb0998c57c6c3793a",
+    },
+    "linux-x86_64": {
+        "f254becdcc1a1952aabe8beda95cee73f253344bb20f8044891bc3dbd136fe14",
+        "8b2e08823216ef03c2ad8641f6574e70504f4415de25739a4289207f6a3a017d",
+    },
+    "linux-aarch64": {
+        "a841816d7f4d06b9f9845ebff355ae785e06b9fce7941544efa28daf75c5f378",
+        "a879fb35cc94aad82ffc3eed39b4a59bfb05d9f4b9f8e36bbc38432bc3cd5047",
+    },
+}
+
+def install_cua_driver(archive: Path, target: str, suffix: str, out: Path):
+    with archive.open("rb") as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+        if digest not in PINNED_CUA_DRIVER_0_70_5[target]:
+            raise ValueError(f"Cua Driver archive {archive} does not match pinned 0.70.5 SHA-256 for {target}")
+        source.seek(0)
+        wanted = {
+            "cua-driver" + suffix: ("cua-driver" + suffix, True),
+            "LICENSE": ("CuaDriver-LICENSE.txt", False),
+            "THIRD_PARTY_NOTICES.md": ("CuaDriver-THIRD_PARTY_NOTICES.md", False),
+        }
+        if archive.suffix == ".zip":
+            with zipfile.ZipFile(source) as zf:
+                for item in zf.infolist():
+                    if item.is_dir(): continue
+                    base = Path(item.filename).name
+                    if base in wanted:
+                        dest_name, _ = wanted[base]
+                        (out / dest_name).write_bytes(zf.read(item))
+        else:
+            with tarfile.open(fileobj=source, mode="r:gz") as tf:
+                for member in tf:
+                    if not member.isfile(): continue
+                    base = Path(member.name).name
+                    if base in wanted:
+                        dest_name, executable = wanted[base]
+                        dest = out / dest_name
+                        with tf.extractfile(member) as content, dest.open("wb") as output:
+                            shutil.copyfileobj(content, output)
+                        if executable:
+                            dest.chmod(0o755)
+        if not (out / ("cua-driver" + suffix)).is_file():
+            raise ValueError(f"Missing cua-driver{suffix} inside {archive}")
+
 if __name__ == "__main__": main()

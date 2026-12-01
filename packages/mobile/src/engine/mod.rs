@@ -105,7 +105,7 @@ pub struct State {
     pin: Option<oneshot::Sender<credentials::Answer>>,
     certificate: Option<oneshot::Sender<bool>>,
     auth_mode: removent_core::AuthenticationMode,
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     pairing_address: Option<
         oneshot::Sender<
             std::result::Result<removent_client::connection::ConnectionAddress, String>,
@@ -122,7 +122,7 @@ impl State {
         self.control = None;
         self.pin = None;
         self.certificate = None;
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             self.pairing_address = None;
         }
@@ -399,7 +399,7 @@ impl Engine {
                 port,
                 error,
             } => {
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", target_os = "android"))]
                 {
                     let mut state = self.shared.state.lock().unwrap();
                     ensure!(state.generation == generation, "Connection was cancelled");
@@ -420,10 +420,10 @@ impl Engine {
                         .map_err(|_| anyhow::anyhow!("Lookup cancelled"))?;
                     Ok(Value::Null)
                 }
-                #[cfg(not(target_os = "ios"))]
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
                 {
                     let _ = (generation, host, port, error);
-                    anyhow::bail!("System Bonjour is only used on iOS")
+                    anyhow::bail!("System Bonjour is only used on iOS and Android")
                 }
             }
             Command::ConfirmCertificate { generation, accept } => {

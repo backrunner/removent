@@ -22,6 +22,9 @@ objc = "0.2"
 openh264 = "0.9"
 image = { version = "0.25", default-features = false }
 
+[target.'cfg(target_os = "android")'.dependencies]
+ndk-sys = { version = "0.6", features = ["media"] }
+
 [dev-dependencies]
 flate2 = "1"
 png = "0.18"

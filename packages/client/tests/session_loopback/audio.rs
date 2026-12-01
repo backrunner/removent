@@ -51,6 +51,7 @@ async fn audio_disabled_session_uses_single_media_stream() {
             video_fps: 30,
             input_sink: None,
             local_clip: Some(removent_core::MemoryClipboard::new()),
+            mobile_host: false,
         };
         let interactions = HostInteractions {
             show_pairing_pin: Box::new(|_| panic!("trusted peer must not pair")),

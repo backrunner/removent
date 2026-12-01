@@ -25,13 +25,15 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 libc = { workspace = true }
 crossbeam-queue = "0.3"
+url = "2"
+hex = { workspace = true }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
 ironrdp = { version = "0.17", features = ["connector", "session", "graphics", "input"] }
 ironrdp-tokio = { version = "0.10", features = ["reqwest-native-tls"] }
 ironrdp-bulk = "0.1"
 tokio-native-tls = "0.3"
 x509-cert = "0.3"
-url = "2"
-hex = { workspace = true }
 
 [dev-dependencies]
 removent-input.workspace = true
@@ -50,6 +52,9 @@ tracing-subscriber = { workspace = true }
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 security-framework = "3"
 security-framework-sys = "2"
+
+[target.'cfg(unix)'.dependencies]
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", features = ["windows-native"] }

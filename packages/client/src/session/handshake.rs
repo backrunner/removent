@@ -116,6 +116,8 @@ pub async fn connect_session_with_confirmation(
                 | removent_proto::feature_bits::AUTOMATION_HANDOVER
                 | removent_proto::feature_bits::AUTOMATION_DRIVER
                 | removent_proto::feature_bits::AUTOMATION
+                | removent_proto::feature_bits::MOBILE_HOST
+                | removent_proto::feature_bits::TRACKPAD_GESTURES
                 | if cfg.pairing_code.is_some() {
                     removent_proto::feature_bits::PAIRING_INVITATION
                 } else {

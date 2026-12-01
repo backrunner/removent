@@ -9,6 +9,10 @@ pub mod presentation;
 pub use input_queue::{InputSender, InputSnapshot};
 pub mod jitter;
 pub mod keychain;
+#[cfg(not(target_os = "android"))]
+pub mod rdp;
+#[cfg(target_os = "android")]
+#[path = "rdp_stub.rs"]
 pub mod rdp;
 pub mod recovery;
 pub mod saved;

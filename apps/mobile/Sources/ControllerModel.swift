@@ -29,6 +29,7 @@ final class ControllerModel: ObservableObject {
     @Published var remoteClipboard = false
     @Published var remoteAudio = false
     @Published var canRefresh = false
+    @Published var isMobileHost = false
     @Published var frameSize = CGSize.zero
     @Published var fps = 0
     @Published var receivedFrames = 0
@@ -186,7 +187,7 @@ final class ControllerModel: ObservableObject {
         ready = false; needsPIN = false; certificatePrompt = nil; isConnecting = true; frameSize = .zero; receivedFrames = 0; fps = 0
         lastPresentedPTS = nil; lastPresentedTime = nil; presentationGaps.removeAll(keepingCapacity:true)
         sampleFrames = 0; sampleTime = CACurrentMediaTime()
-        codec = ""; remoteClipboard = false; remoteAudio = false; canRefresh = false; audio.stop()
+        codec = ""; remoteClipboard = false; remoteAudio = false; canRefresh = false; isMobileHost = false; audio.stop()
         status = L("Connecting…", "正在连接…"); presentingSession = true
         UIApplication.shared.isIdleTimerDisabled = true
     }
@@ -198,7 +199,7 @@ final class ControllerModel: ObservableObject {
         let result = try? call(["op":"disconnect"]) as? [String:Any]
         generation = (result?["generation"] as? NSNumber)?.uint64Value ?? generation + 1
         recovering = false; networkOverlay = false; networkOffline = false
-        ready = false; needsPIN = false; certificatePrompt = nil; isConnecting = false; audio.stop()
+        ready = false; needsPIN = false; certificatePrompt = nil; isConnecting = false; isMobileHost = false; audio.stop()
         status = L("Disconnected", "连接已断开")
         UIApplication.shared.isIdleTimerDisabled = false
         if dismiss { presentingSession = false; error = nil; retryCommand = nil; pendingInvitation = nil }
@@ -241,6 +242,12 @@ final class ControllerModel: ObservableObject {
     func key(_ code: Int, modifiers: Int = 0) {
         input(["kind":"key", "code":code, "modifiers":modifiers, "down":true])
         input(["kind":"key", "code":code, "modifiers":0, "down":false])
+    }
+    func sendTouch(phase: String, points: [[String: Any]]) {
+        input(["kind": "touch", "phase": phase, "points": points])
+    }
+    func sendSystemAction(_ action: MobileSystemAction) {
+        input(["kind": "system_action", "action": action.rawValue])
     }
     @discardableResult
     func sendClipboard(_ text: String) -> Bool {
@@ -396,6 +403,7 @@ final class ControllerModel: ObservableObject {
             remoteClipboard = event["clipboard"] as? Bool ?? false
             remoteAudio = event["audio"] as? Bool ?? false
             canRefresh = event["refresh"] as? Bool ?? false
+            isMobileHost = event["mobile_host"] as? Bool ?? false
             status = L("Connected", "已连接")
             if var draft = pendingInvitation, let resolved = event["resolved"] as? [String:Any], let host = resolved["host"] as? String, let port = resolved["port"] as? Int {
                 pendingInvitation = nil
@@ -421,7 +429,7 @@ final class ControllerModel: ObservableObject {
                 : L("Could not save credentials. Check Keychain access.", "无法保存凭据，请检查钥匙串权限。")
         case "closed":
             recovering = false; networkOverlay = false; networkOffline = false
-            ready = false; needsPIN = false; certificatePrompt = nil; isConnecting = false; audio.stop(); UIApplication.shared.isIdleTimerDisabled = false
+            ready = false; needsPIN = false; certificatePrompt = nil; isConnecting = false; isMobileHost = false; audio.stop(); UIApplication.shared.isIdleTimerDisabled = false
             status = L("Disconnected", "连接已断开"); error = event["error"] as? String
             if error?.contains("saved_native_credentials_failed") == true {
                 error = L("Saved credentials were rejected. Close this session and edit the connection to update them.", "已保存的凭据未通过验证，请关闭会话并编辑连接以更新凭据。")

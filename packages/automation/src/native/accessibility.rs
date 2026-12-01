@@ -86,8 +86,14 @@ fn actions(element: &CFType) -> Vec<String> {
     let array = unsafe { CFArray::<CFType>::wrap_under_create_rule(value) };
     array.iter().take(32).filter_map(|v| string(&v)).collect()
 }
-fn set(element: &CFType, name: &str, value: CFTypeRef) -> Result<(), Failure> {
+fn set(
+    element: &CFType,
+    name: &str,
+    value: CFTypeRef,
+    cancel: &CancellationToken,
+) -> Result<(), Failure> {
     let name = CFString::new(name);
+    check_cancel(cancel)?;
     ax_result(unsafe {
         AXUIElementSetAttributeValue(element.as_CFTypeRef(), name.as_concrete_TypeRef(), value)
     })
@@ -229,7 +235,7 @@ impl Accessibility {
             json!({"target":format!("app:{}",process.pid),"generation":self.generation,"nodes":nodes,"truncated":truncated || !queue.is_empty(),"references_expire_seconds":60}),
         )
     }
-    pub fn action(&self, id: &str, name: &str) -> Outcome {
+    pub fn action(&self, id: &str, name: &str, cancel: &CancellationToken) -> Outcome {
         let element = self.reference(id)?;
         if !actions(element).iter().any(|n| n == name) {
             return Err(Failure::new(
@@ -238,23 +244,30 @@ impl Accessibility {
             ));
         }
         let name = CFString::new(name);
+        check_cancel(cancel)?;
         ax_result(unsafe {
             AXUIElementPerformAction(element.as_CFTypeRef(), name.as_concrete_TypeRef())
         })?;
         executed()
     }
-    pub fn focus(&self, id: &str) -> Outcome {
+    pub fn focus(&self, id: &str, cancel: &CancellationToken) -> Outcome {
         let element = self.reference(id)?;
         set(
             element,
             "AXFocused",
             core_foundation::boolean::CFBoolean::true_value().as_CFTypeRef(),
+            cancel,
         )?;
         executed()
     }
-    pub fn set_value(&self, id: &str, value: &str) -> Outcome {
+    pub fn set_value(&self, id: &str, value: &str, cancel: &CancellationToken) -> Outcome {
         let element = self.reference(id)?;
-        set(element, "AXValue", CFString::new(value).as_CFTypeRef())?;
+        set(
+            element,
+            "AXValue",
+            CFString::new(value).as_CFTypeRef(),
+            cancel,
+        )?;
         executed()
     }
     pub fn select(
@@ -264,6 +277,7 @@ impl Accessibility {
         prefix: Option<&str>,
         suffix: Option<&str>,
         placement: TextPlacement,
+        cancel: &CancellationToken,
     ) -> Outcome {
         let element = self.reference(id)?;
         if secure(element) {
@@ -289,7 +303,7 @@ impl Accessibility {
             return Err(failure("Cannot create text range"));
         }
         let range = unsafe { CFType::wrap_under_create_rule(raw) };
-        set(element, "AXSelectedTextRange", range.as_CFTypeRef())?;
+        set(element, "AXSelectedTextRange", range.as_CFTypeRef(), cancel)?;
         executed()
     }
 }

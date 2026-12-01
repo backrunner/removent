@@ -17,6 +17,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cancel.child_token(),
         )
     };
+    // A startup permission verdict can change the control revision during
+    // the first read. Wait for the monitor before collecting diagnostics.
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let status = run("monitor", Command::ControlStatus {}).await?;
+            if status["local_input_monitor"]["state"] != "starting" {
+                return Ok::<_, removent_proto::automation::Failure>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
     let capabilities = run("capabilities", Command::Capabilities {}).await?;
     let state = run("state", Command::State {}).await?;
     let mut report = serde_json::json!({"capabilities":capabilities,"app_count":state["apps"].as_array().map(Vec::len),"display_count":state["displays"].as_array().map(Vec::len)});

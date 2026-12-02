@@ -1,0 +1,211 @@
+name: Release Relay
+
+on:
+  push:
+    tags: ['relay-v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing Relay release tag, for example relay-v0.2.0'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-relay-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  relay-macos-intel:
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: relay-macos-intel
+      - run: cargo test --locked --release -p removent-relay -p removent-relay-transport
+      - run: cargo build --locked --release -p removent-relay
+      - run: python3 scripts/relay/test_relay_launchd.py --live --binary target/release/removent-relay
+
+  relay-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            platform: linux-aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: relay-${{ matrix.target }}
+          shared-key: linux
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools cmake
+      - name: Build and test static native relay
+        env:
+          RELAY_TARGET: ${{ matrix.target }}
+          CC: musl-gcc
+        run: |
+          cargo test --locked --release -p removent-relay -p removent-relay-transport --target "$RELAY_TARGET"
+          cargo build --locked --release -p removent-relay --target "$RELAY_TARGET"
+          readelf -l "target/$RELAY_TARGET/release/removent-relay" > "$RUNNER_TEMP/relay-elf.txt"
+          if grep -q INTERP "$RUNNER_TEMP/relay-elf.txt"; then
+            echo 'Relay must be statically linked' >&2
+            exit 1
+          fi
+      - name: Package release binary
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELAY_TARGET: ${{ matrix.target }}
+          RELAY_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          PLATFORM=$(python3 scripts/release/release_version.py "$RELEASE_TAG" platform)
+          SEMVER_TAG=$(python3 scripts/release/release_version.py "$RELEASE_TAG" semver_tag)
+          test "$PLATFORM" = "relay"
+          test "$SEMVER_TAG" = "$(python3 scripts/release/release_meta.py tag)"
+          python3 scripts/release/package_relay.py --version "$SEMVER_TAG" --platform "$RELAY_PLATFORM" --binary "target/$RELAY_TARGET/release/removent-relay"
+          sudo install -m 755 "target/$RELAY_TARGET/release/removent-relay" /usr/local/bin/removent-relay
+          sudo python3 scripts/relay/test_relay_systemd.py --live
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relay-${{ matrix.platform }}
+          path: dist/relay/*
+          if-no-files-found: error
+
+  publish-relay:
+    needs: [relay-linux, relay-macos-intel]
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+      - name: Validate Relay release tag
+        id: meta
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          PLATFORM=$(python3 scripts/release/release_version.py "$RELEASE_TAG" platform)
+          VERSION=$(python3 scripts/release/release_version.py "$RELEASE_TAG" version)
+          SEMVER_TAG=$(python3 scripts/release/release_version.py "$RELEASE_TAG" semver_tag)
+          CHANNEL=$(python3 scripts/release/release_version.py "$RELEASE_TAG" channel)
+          test "$PLATFORM" = "relay"
+          test "$SEMVER_TAG" = "$(python3 scripts/release/release_meta.py tag)"
+          test "$(git rev-parse "$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "semver_tag=$SEMVER_TAG" >> "$GITHUB_OUTPUT"
+          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
+      - name: Require successful Relay CI on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/wait_for_ci.py --workflows relay.yml
+      - name: Import Developer ID certificate
+        uses: apple-actions/import-codesign-certs@v3
+        with:
+          p12-file-base64: ${{ secrets.APPLE_CERTIFICATE }}
+          p12-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          shared-key: build
+      - name: Install OpenSSL for manifest signing
+        run: brew install openssl@3
+      - name: Build, sign, and notarize macOS universal relay
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          SEMVER_TAG: ${{ steps.meta.outputs.semver_tag }}
+        run: |
+          set -euo pipefail
+          umask 077
+          RELAY_NOTARY_DIR=$(mktemp -d "${TMPDIR:-/tmp}/removent-relay-notary.XXXXXXXX")
+          trap 'rm -rf "$RELAY_NOTARY_DIR" "$RUNNER_TEMP/notary.p8"' EXIT
+          if [ -n "$APPLE_API_KEY_BASE64" ]; then
+            export APPLE_API_KEY_PATH="$RUNNER_TEMP/notary.p8"
+            printf '%s' "$APPLE_API_KEY_BASE64" | base64 --decode > "$APPLE_API_KEY_PATH"
+          fi
+          MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --locked --release -p removent-relay --target aarch64-apple-darwin --target x86_64-apple-darwin
+          lipo -create target/aarch64-apple-darwin/release/removent-relay target/x86_64-apple-darwin/release/removent-relay -output "$RELAY_NOTARY_DIR/removent-relay"
+          codesign --force --timestamp --options runtime --sign "$APPLE_SIGNING_IDENTITY" "$RELAY_NOTARY_DIR/removent-relay"
+          python3 scripts/relay/test_relay_launchd.py --live --binary "$RELAY_NOTARY_DIR/removent-relay"
+          ditto -c -k --keepParent "$RELAY_NOTARY_DIR/removent-relay" "$RELAY_NOTARY_DIR/removent-relay.zip"
+          scripts/release/notarize.sh "$RELAY_NOTARY_DIR/removent-relay.zip"
+          python3 scripts/release/package_relay.py --version "$SEMVER_TAG" --platform macos-universal --binary "$RELAY_NOTARY_DIR/removent-relay"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: relay-linux-*
+          path: dist/relay
+          merge-multiple: true
+      - name: Verify and publish Relay GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          SEMVER_TAG: ${{ steps.meta.outputs.semver_tag }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export UPDATE_SIGNING_KEY_FILE="$RUNNER_TEMP/update-signing-key.pem"
+          trap 'rm -f "$UPDATE_SIGNING_KEY_FILE"' EXIT
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$UPDATE_SIGNING_KEY_FILE"
+          python3 scripts/release/package_relay.py --version "$SEMVER_TAG" --verify
+          python3 scripts/release/gen_relay_updates.py --version "$VERSION" --release-tag "$TAG" --key "$UPDATE_SIGNING_KEY_FILE"
+          RELAY_ASSETS=()
+          for RELAY_PLATFORM in linux-x86_64 linux-aarch64 macos-universal; do
+            RELAY_ASSET="dist/relay/removent-relay-${SEMVER_TAG}-${RELAY_PLATFORM}.tar.gz"
+            RELAY_ASSETS+=("$RELAY_ASSET" "$RELAY_ASSET.sha256" "dist/relay/relay-latest-${RELAY_PLATFORM}.json")
+          done
+          RELEASE_FLAGS=(--latest=false)
+          if [ "$CHANNEL" = "beta" ]; then
+            RELEASE_FLAGS+=(--prerelease)
+          fi
+          NOTES_FLAGS=(--generate-notes)
+          if [ -f "docs/releases/${TAG}.md" ]; then
+            NOTES_FLAGS=(--notes-file "docs/releases/${TAG}.md")
+          fi
+          gh release create "$TAG" --repo backrunner/removent \
+            "${RELAY_ASSETS[@]}" \
+            --verify-tag --title "Removent Relay v${VERSION}" \
+            "${NOTES_FLAGS[@]}" "${RELEASE_FLAGS[@]}"

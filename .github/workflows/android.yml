@@ -4,10 +4,23 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  # Tags gate on their exact main commit, so let main finish validation.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   android:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -31,20 +44,35 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: android-ndk-r27c
+          cache-on-failure: true
 
       - name: Build Rust JNI libraries
-        run: ./scripts/build/build_android.sh --release --all-abis
+        run: bash scripts/build/build_android.sh --release --all-abis
 
       - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.11.1'
 
-      - name: Run unit tests and build release APK
+      - name: Run unit tests, lint, and build APKs
         working-directory: apps/android
-        run: gradle testDebugUnitTest assembleRelease
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease
+
+      - name: Package APK artifacts and checksums
+        run: |
+          mkdir -p dist/android/debug dist/android/release
+          cp apps/android/app/build/outputs/apk/debug/app-debug.apk dist/android/debug/Removent-android-debug.apk
+          cp apps/android/app/build/outputs/apk/release/app-release.apk dist/android/release/Removent-android-release.apk
+          (cd dist/android/debug && sha256sum Removent-android-debug.apk > Removent-android-debug.apk.sha256)
+          (cd dist/android/release && sha256sum Removent-android-release.apk > Removent-android-release.apk.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: removent-android-debug
+          path: dist/android/debug/*
+          if-no-files-found: error
+          retention-days: 14
 
       - uses: actions/upload-artifact@v4
         with:
           name: removent-android-release
-          path: apps/android/app/build/outputs/apk/release/*.apk
+          path: dist/android/release/*
           if-no-files-found: error
+          retention-days: 14

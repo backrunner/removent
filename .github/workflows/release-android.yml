@@ -1,0 +1,145 @@
+name: Release Android
+
+on:
+  push:
+    tags: ['android-v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing Android release tag, for example android-v0.2.0'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-android-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Validate Android release tag
+        id: meta
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          PLATFORM=$(python3 scripts/release/release_version.py "$RELEASE_TAG" platform)
+          VERSION=$(python3 scripts/release/release_version.py "$RELEASE_TAG" version)
+          CHANNEL=$(python3 scripts/release/release_version.py "$RELEASE_TAG" channel)
+          test "$PLATFORM" = "android"
+          test "$(git rev-parse "$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
+
+      - name: Require successful Android CI on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/wait_for_ci.py --workflows android.yml
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK and NDK r27c
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-ndk-r27c
+          cache-on-failure: true
+
+      - name: Build Rust JNI libraries
+        run: bash scripts/build/build_android.sh --release --all-abis
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build and sign Android release APK
+        env:
+          ANDROID_VERSION_NAME: ${{ steps.meta.outputs.version }}
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/android-release.jks"' EXIT
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/android-release.jks"
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/android-release.jks"
+            echo "Signing Android release APK with configured release keystore."
+          else
+            echo "Android release keystore secrets not configured; falling back to debug signing."
+          fi
+          cd apps/android
+          ./gradlew testDebugUnitTest lintDebug assembleRelease \
+            -PversionName="$ANDROID_VERSION_NAME" \
+            -PversionCode="$ANDROID_VERSION_CODE"
+
+      - name: Package release APK and checksums
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          umask 022
+          mkdir -p dist/android
+          APK="Removent-${VERSION}-android-universal.apk"
+          cp apps/android/app/build/outputs/apk/release/app-release.apk "dist/android/${APK}"
+          (cd dist/android && sha256sum "$APK" > "${APK}.sha256" && sha256sum "$APK" > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: removent-android-${{ steps.meta.outputs.tag }}
+          path: dist/android/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish Android GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+        run: |
+          set -euo pipefail
+          APK="dist/android/Removent-${VERSION}-android-universal.apk"
+          RELEASE_FLAGS=(--latest=false)
+          if [ "$CHANNEL" = "beta" ]; then
+            RELEASE_FLAGS+=(--prerelease)
+          fi
+          NOTES_FLAGS=(--generate-notes)
+          if [ -f "docs/releases/${TAG}.md" ]; then
+            NOTES_FLAGS=(--notes-file "docs/releases/${TAG}.md")
+          fi
+          gh release create "$TAG" --repo backrunner/removent \
+            "$APK" "${APK}.sha256" dist/android/SHA256SUMS \
+            --verify-tag --title "Removent Android v${VERSION}" \
+            "${NOTES_FLAGS[@]}" "${RELEASE_FLAGS[@]}"

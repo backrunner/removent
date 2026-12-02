@@ -16,8 +16,9 @@ def signing_payload(manifest):
             ("version", "platform", "url", "sha256", "binary_sha256"))).encode("utf-8")
 
 
-def generate(directory, version, key, *, check_key=True):
+def generate(directory, version, key, *, check_key=True, release_tag=None):
     tag = "v" + version
+    download_tag = release_tag or tag
     verify(directory, tag)
     if check_key:
         check_release_key(str(key))
@@ -35,7 +36,7 @@ def generate(directory, version, key, *, check_key=True):
         manifest = {
             "version": version,
             "platform": platform,
-            "url": f"https://github.com/backrunner/removent/releases/download/{tag}/{asset.name}",
+            "url": f"https://github.com/backrunner/removent/releases/download/{download_tag}/{asset.name}",
             "sha256": hashlib.sha256(asset.read_bytes()).hexdigest(),
             "binary_sha256": hashlib.sha256(binary).hexdigest(),
         }
@@ -46,7 +47,8 @@ def generate(directory, version, key, *, check_key=True):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--release-tag", default=None)
     parser.add_argument("--directory", type=Path, default=Path("dist/relay"))
     parser.add_argument("--key", required=True, type=Path)
     args = parser.parse_args()
-    generate(args.directory, args.version, args.key)
+    generate(args.directory, args.version, args.key, release_tag=args.release_tag)

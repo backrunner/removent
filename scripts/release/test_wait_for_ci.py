@@ -38,6 +38,12 @@ class ReleaseGateTests(unittest.TestCase):
                 ('release-sha', workflow) for workflow in ('ci.yml', 'relay.yml', 'desktop-platforms.yml')])
             self.assertEqual(output.read_text(), 'desktop_run_id=3\n')
 
+    def test_custom_workflow_subset_for_platform_releases(self):
+        with patch.object(wait_for_ci.subprocess, 'check_output', return_value='android-sha\n'), \
+                patch.object(wait_for_ci, 'wait_for_workflow', return_value=42) as gate:
+            wait_for_ci.main(['--workflows', 'android.yml'])
+        self.assertEqual([call.args for call in gate.call_args_list], [('android-sha', 'android.yml')])
+
 
 if __name__ == '__main__':
     unittest.main()

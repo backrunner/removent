@@ -2,6 +2,7 @@
 """Fail closed before uploading: metadata, hashes, signatures and notarization."""
 import hashlib
 import json
+import os
 import pathlib
 import plistlib
 import re
@@ -86,9 +87,10 @@ def verify_bundle(bundle):
 def main():
     zip_path = DIST / f'Removent-{VERSION}-macos-arm64.zip'
     dmg = DIST / f'Removent-{VERSION}-macos-arm64.dmg'
+    release_tag = os.environ.get('RELEASE_TAG', f'v{VERSION}')
     manifest = json.loads((DIST / 'latest.json').read_text())
     assert manifest['version'] == VERSION
-    assert manifest['url'] == f'https://github.com/backrunner/removent/releases/download/v{VERSION}/{zip_path.name}'
+    assert manifest['url'] == f'https://github.com/backrunner/removent/releases/download/{release_tag}/{zip_path.name}'
     assert manifest['sha256'] == hashlib.file_digest(zip_path.open('rb'), 'sha256').hexdigest()
     with tempfile.TemporaryDirectory() as td:
         public = pathlib.Path(td) / 'key.pem'

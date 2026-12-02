@@ -2,11 +2,11 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
+    tags: ['v*', 'desktop-v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag, for example v0.1.0'
+        description: 'Existing release tag, for example v0.2.0 or desktop-v0.2.0'
         required: true
         type: string
 
@@ -22,7 +22,44 @@ env:
   RELEASE_BUILD_NUMBER: ${{ github.run_number }}
 
 jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      platform: ${{ steps.meta.outputs.platform }}
+      version: ${{ steps.meta.outputs.version }}
+      semver_tag: ${{ steps.meta.outputs.semver_tag }}
+      include_relay: ${{ steps.meta.outputs.include_relay }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - id: meta
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          PLATFORM=$(python3 scripts/release/release_version.py "$RELEASE_TAG" platform)
+          VERSION=$(python3 scripts/release/release_version.py "$RELEASE_TAG" version)
+          SEMVER_TAG=$(python3 scripts/release/release_version.py "$RELEASE_TAG" semver_tag)
+          if [ "$PLATFORM" != "all" ] && [ "$PLATFORM" != "desktop" ]; then
+            echo "Unsupported tag for Release workflow: $RELEASE_TAG ($PLATFORM)" >&2
+            exit 1
+          fi
+          INCLUDE_RELAY=0
+          if [ "$PLATFORM" = "all" ]; then
+            INCLUDE_RELAY=1
+          fi
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "platform=$PLATFORM" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "semver_tag=$SEMVER_TAG" >> "$GITHUB_OUTPUT"
+          echo "include_relay=$INCLUDE_RELAY" >> "$GITHUB_OUTPUT"
+
   relay-macos-intel:
+    needs: [resolve]
+    if: ${{ needs.resolve.outputs.include_relay == '1' }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
     runs-on: macos-15-intel
@@ -38,7 +75,10 @@ jobs:
       - run: cargo test --locked --release -p removent-relay -p removent-relay-transport
       - run: cargo build --locked --release -p removent-relay
       - run: python3 scripts/relay/test_relay_launchd.py --live --binary target/release/removent-relay
+
   relay-linux:
+    needs: [resolve]
+    if: ${{ needs.resolve.outputs.include_relay == '1' }}
     strategy:
       fail-fast: false
       matrix:
@@ -80,12 +120,12 @@ jobs:
           fi
       - name: Package release binary
         env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          SEMVER_TAG: ${{ needs.resolve.outputs.semver_tag }}
           RELAY_TARGET: ${{ matrix.target }}
           RELAY_PLATFORM: ${{ matrix.platform }}
         run: |
-          test "$RELEASE_TAG" = "$(python3 scripts/release/release_meta.py tag)"
-          python3 scripts/release/package_relay.py --version "$RELEASE_TAG" --platform "$RELAY_PLATFORM" --binary "target/$RELAY_TARGET/release/removent-relay"
+          test "$SEMVER_TAG" = "$(python3 scripts/release/release_meta.py tag)"
+          python3 scripts/release/package_relay.py --version "$SEMVER_TAG" --platform "$RELAY_PLATFORM" --binary "target/$RELAY_TARGET/release/removent-relay"
           sudo install -m 755 "target/$RELAY_TARGET/release/removent-relay" /usr/local/bin/removent-relay
           sudo python3 scripts/relay/test_relay_systemd.py --live
       - uses: actions/upload-artifact@v4
@@ -93,8 +133,10 @@ jobs:
           name: relay-${{ matrix.platform }}
           path: dist/relay/*
           if-no-files-found: error
+
   release:
-    needs: [relay-linux, relay-macos-intel]
+    needs: [resolve, relay-linux, relay-macos-intel]
+    if: ${{ always() && needs.resolve.result == 'success' && (needs.relay-linux.result == 'success' || needs.relay-linux.result == 'skipped') && (needs.relay-macos-intel.result == 'success' || needs.relay-macos-intel.result == 'skipped') }}
     runs-on: macos-26
     timeout-minutes: 120
     permissions:
@@ -109,7 +151,13 @@ jobs:
         id: main_ci
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release/wait_for_ci.py
+          INCLUDE_RELAY: ${{ needs.resolve.outputs.include_relay }}
+        run: |
+          if [ "$INCLUDE_RELAY" = "1" ]; then
+            python3 scripts/release/wait_for_ci.py --workflows ci.yml relay.yml desktop-platforms.yml
+          else
+            python3 scripts/release/wait_for_ci.py --workflows ci.yml desktop-platforms.yml
+          fi
       - name: Verify notarization credentials
         env:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
@@ -160,18 +208,21 @@ jobs:
           python3 -m pip install -r scripts/release/requirements-release.txt
       - name: Validate source and release tag
         env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          SEMVER_TAG: ${{ needs.resolve.outputs.semver_tag }}
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
-          test "$RELEASE_TAG" = "$(python3 scripts/release/release_meta.py tag)"
+          test "$SEMVER_TAG" = "$(python3 scripts/release/release_meta.py tag)"
           test "$(git rev-parse "$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
-          test -f "docs/releases/${RELEASE_TAG}.md"
+          test -f "docs/releases/${RELEASE_TAG}.md" || test -f "docs/releases/${SEMVER_TAG}.md"
           # The exact SHA already passed formatting, Clippy, all tests and
           # development packaging in main CI. Repeat the signing self-test here.
           python3 scripts/release/gen_latest.py --self-test
       - name: Build and notarize
         env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_INCLUDE_RELAY: ${{ needs.resolve.outputs.include_relay }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
@@ -211,9 +262,10 @@ jobs:
             dist/latest.json
             dist/SHA256SUMS
             dist/relay/*
-          if-no-files-found: error
+          if-no-files-found: ignore
           retention-days: 30
       - uses: actions/download-artifact@v4
+        if: ${{ needs.resolve.outputs.include_relay == '1' }}
         with:
           pattern: relay-linux-*
           path: dist/relay
@@ -231,6 +283,8 @@ jobs:
       - name: Publish verified release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_INCLUDE_RELAY: ${{ needs.resolve.outputs.include_relay }}
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail

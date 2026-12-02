@@ -27,13 +27,19 @@ libc = { workspace = true }
 crossbeam-queue = "0.3"
 url = "2"
 hex = { workspace = true }
+ironrdp = { version = "0.17", features = ["connector", "session", "graphics", "input"] }
+ironrdp-bulk = "0.1"
+x509-cert = "0.3"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-ironrdp = { version = "0.17", features = ["connector", "session", "graphics", "input"] }
 ironrdp-tokio = { version = "0.10", features = ["reqwest-native-tls"] }
-ironrdp-bulk = "0.1"
 tokio-native-tls = "0.3"
-x509-cert = "0.3"
+
+[target.'cfg(target_os = "android")'.dependencies]
+ironrdp-tokio = { version = "0.10" }
+tokio-rustls = "0.26"
+rustls = { workspace = true }
+webpki-roots = "1"
 
 [dev-dependencies]
 removent-input.workspace = true

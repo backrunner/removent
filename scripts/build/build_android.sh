@@ -59,6 +59,7 @@ fi
 
 TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/$HOST_TAG"
 API_LEVEL=28
+export ANDROID_NDK_HOME="$NDK_DIR"
 export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$TOOLCHAIN/bin:/usr/bin:/bin:$PATH"
 if command -v rustup >/dev/null 2>&1; then
   export RUSTC="$(rustup which --toolchain stable rustc)"
@@ -106,11 +107,12 @@ build_one() {
   export ANDROID_ABI="$abi_cmake"
 
   cd "$ROOT"
-  cargo rustc --locked -p removent-mobile --lib --target "$triple" ${cargo_flags[@]+"${cargo_flags[@]}"} -- --crate-type cdylib
+  cargo rustc --locked -p removent-mobile --lib --crate-type cdylib --target "$triple" ${cargo_flags[@]+"${cargo_flags[@]}"}
 
   local out_dir="$ROOT/apps/android/app/src/main/jniLibs/$target_abi"
   mkdir -p "$out_dir"
   cp "$CARGO_TARGET_DIR/$triple/$profile/libremovent_mobile.so" "$out_dir/libremovent_mobile.so"
+  cp "$TOOLCHAIN/sysroot/usr/lib/$triple/libc++_shared.so" "$out_dir/libc++_shared.so"
 }
 
 if [ "$abi" = "all" ]; then

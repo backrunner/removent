@@ -16,7 +16,6 @@ use removent_proto::ControlMsg;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
-use tokio_native_tls::{TlsConnector, TlsStream, native_tls};
 use tracing::Instrument;
 use x509_cert::der::Decode;
 
@@ -24,6 +23,8 @@ use crate::DecodedFrame;
 use crate::connection::{ConnectionProgress, ConnectionRequest, ConnectionStage, report_progress};
 
 mod input;
+mod tls;
+use tls::RdpStream;
 
 pub struct RdpSession {
     pub cmd_tx: mpsc::Sender<ControlMsg>,
@@ -37,8 +38,6 @@ impl Drop for RdpSession {
         self.task.abort();
     }
 }
-
-type RdpStream = TokioFramed<TlsStream<TcpStream>>;
 
 pub async fn connect_rdp(request: ConnectionRequest) -> Result<RdpSession> {
     connect_rdp_with_progress(request, None).await
@@ -80,17 +79,12 @@ async fn handshake(
 ) -> Result<(ConnectionResult, RdpStream)> {
     report_progress(progress, ConnectionStage::Connecting);
     let host = request.address.host.clone();
+    let accept_invalid_certificate = request.accept_invalid_certificate;
     let tcp = TcpStream::connect((host.as_str(), request.address.port))
         .await
         .context("RDP TCP connection")?;
     tcp.set_nodelay(true)?;
     let local_addr = tcp.local_addr()?;
-    let tls = native_tls::TlsConnector::builder()
-        .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
-        .danger_accept_invalid_certs(request.accept_invalid_certificate)
-        .danger_accept_invalid_hostnames(request.accept_invalid_certificate)
-        .build()
-        .context("RDP TLS configuration")?;
     let mut connector = connector::ClientConnector::new(connector_config(request), local_addr);
     let mut framed = TokioFramed::new(tcp);
     report_progress(progress, ConnectionStage::Negotiating);
@@ -103,15 +97,8 @@ async fn handshake(
         "Unexpected data before RDP TLS handshake"
     );
     report_progress(progress, ConnectionStage::Authenticating);
-    let tls_stream = TlsConnector::from(tls)
-        .connect(&host, tcp)
-        .await
-        .context("RDP TLS handshake or server certificate validation failed")?;
-    let cert = tls_stream
-        .get_ref()
-        .peer_certificate()?
-        .context("RDP server certificate missing")?;
-    let cert = x509_cert::Certificate::from_der(&cert.to_der()?)?;
+    let (mut framed, cert_der) = tls::upgrade_tls(&host, tcp, accept_invalid_certificate).await?;
+    let cert = x509_cert::Certificate::from_der(&cert_der)?;
     let public_key = cert
         .tbs_certificate()
         .subject_public_key_info()
@@ -120,12 +107,11 @@ async fn handshake(
         .context("RDP server public key is not byte-aligned")?
         .to_vec();
     let upgraded = ironrdp_tokio::mark_as_upgraded(upgrade, &mut connector);
-    let mut framed = TokioFramed::new(tls_stream);
     let result = ironrdp_tokio::connect_finalize(
         upgraded,
         connector,
         &mut framed,
-        &mut ironrdp_tokio::reqwest::ReqwestNetworkClient::new(),
+        &mut tls::new_network_client(),
         host.into(),
         public_key,
         None,
@@ -158,7 +144,17 @@ fn connector_config(request: ConnectionRequest) -> connector::Config {
         client_build: 0,
         client_name: "Removent".into(),
         client_dir: "C:\\Windows\\System32\\mstscax.dll".into(),
-        platform: MajorPlatformType::MACINTOSH,
+        platform: if cfg!(target_os = "android") {
+            MajorPlatformType::ANDROID
+        } else if cfg!(target_os = "ios") {
+            MajorPlatformType::IOS
+        } else if cfg!(windows) {
+            MajorPlatformType::WINDOWS
+        } else if cfg!(target_os = "macos") {
+            MajorPlatformType::MACINTOSH
+        } else {
+            MajorPlatformType::UNIX
+        },
         enable_server_pointer: true,
         request_data: None,
         autologon: true,

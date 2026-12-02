@@ -184,3 +184,65 @@ fn client_contract_cannot_start_a_port_scan() {
         serde_json::from_value::<Command>(json!({"op":"scan", "vnc":true, "rdp":true})).is_err()
     );
 }
+
+#[test]
+fn wake_configure_validates_direct_target_and_roundtrips() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::new(dir.path().to_str().unwrap(), "WakeMobile").unwrap();
+    let saved = engine
+        .command(Command::Save {
+            request: serde_json::from_value(json!({
+                "protocol": "removent",
+                "host": "192.168.1.40",
+                "port": 48688
+            }))
+            .unwrap(),
+            name: "Studio Mac".into(),
+            id: None,
+            credential_id: None,
+        })
+        .unwrap();
+    let id = saved["id"].as_str().unwrap().to_string();
+
+    assert!(
+        engine
+            .command(Command::WakeConfigure {
+                id: Some(id.clone()),
+                request: None,
+                name: None,
+                mac_address: Some("invalid-mac".into()),
+                destination: Some("255.255.255.255".into()),
+                port: Some("9".into()),
+            })
+            .is_err()
+    );
+
+    let configured = engine
+        .command(Command::WakeConfigure {
+            id: Some(id.clone()),
+            request: None,
+            name: None,
+            mac_address: Some("02-11-22-33-44-aa".into()),
+            destination: Some("192.168.1.255".into()),
+            port: Some("9".into()),
+        })
+        .unwrap();
+    assert_eq!(
+        configured["wake_on_lan"]["mac_address"],
+        "02:11:22:33:44:AA"
+    );
+    assert_eq!(configured["wake_on_lan"]["destination"], "192.168.1.255");
+    assert_eq!(configured["wake_on_lan"]["port"], 9);
+
+    let cleared = engine
+        .command(Command::WakeConfigure {
+            id: Some(id),
+            request: None,
+            name: None,
+            mac_address: Some("".into()),
+            destination: None,
+            port: None,
+        })
+        .unwrap();
+    assert!(cleared.get("wake_on_lan").is_none());
+}

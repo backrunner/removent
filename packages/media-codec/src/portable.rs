@@ -17,6 +17,9 @@ pub fn av1_hardware_support() -> Av1HardwareSupport {
         encoder: false,
     }
 }
+pub fn hevc_hardware_support() -> (bool, bool) {
+    (false, false)
+}
 #[derive(Debug, thiserror::Error)]
 pub enum VideoError {
     #[error("H264: {0}")]

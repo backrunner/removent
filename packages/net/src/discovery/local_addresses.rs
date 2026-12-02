@@ -57,7 +57,7 @@ impl LocalDiscoveryAddresses {
                     interface.ifa_addr,
                     len as libc::socklen_t,
                     host.as_mut_ptr(),
-                    host.len() as libc::socklen_t,
+                    host.len() as _,
                     ptr::null_mut(),
                     0,
                     libc::NI_NUMERICHOST,

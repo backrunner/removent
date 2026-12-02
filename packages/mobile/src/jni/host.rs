@@ -2,10 +2,12 @@
 
 use super::{call_string_method, jstring_to_rust, rust_to_jstring, with_jni};
 use crate::android_automation::notify_android_manual_input;
-use crate::android_host::{
-    AndroidHostManager, HostBridge, HostStartConfig, paired_peers_json, remove_paired_peer,
-    set_peer_automation,
+use crate::android_host::config::{
+    host_invitation_generate_json, host_invitation_revoke, host_invitation_status_json,
+    host_otp_setup_json, host_relay_load_json, host_relay_save, paired_peers_json,
+    remove_paired_peer, set_peer_automation,
 };
+use crate::android_host::{AndroidHostManager, HostBridge, HostStartConfig};
 use jni::JNIEnv;
 use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JShortArray, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jstring};
@@ -295,4 +297,128 @@ pub extern "system" fn Java_com_alkinum_removent_bridge_NativeBridge_nativeHostR
         return 0;
     };
     remove_paired_peer(&dir, &fp).unwrap_or(false) as jboolean
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_alkinum_removent_bridge_NativeBridge_nativeHostIsCaptureActive<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+) -> jboolean {
+    removent_media_capture::sck::is_android_capture_active() as jboolean
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_alkinum_removent_bridge_NativeBridge_nativeHostOtpSetup<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    data_dir: JString<'local>,
+    device_name: JString<'local>,
+    regenerate: jboolean,
+) -> jstring {
+    let (Some(dir), Some(name)) = (
+        jstring_to_rust(&mut env, data_dir),
+        jstring_to_rust(&mut env, device_name),
+    ) else {
+        return rust_to_jstring(&mut env, "{}");
+    };
+    let json = host_otp_setup_json(&dir, &name, regenerate != 0)
+        .unwrap_or_else(|e| serde_json::json!({"error": e.to_string()}).to_string());
+    rust_to_jstring(&mut env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_alkinum_removent_bridge_NativeBridge_nativeHostInvitationStatus<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    data_dir: JString<'local>,
+) -> jstring {
+    let Some(dir) = jstring_to_rust(&mut env, data_dir) else {
+        return rust_to_jstring(&mut env, r#"{"active":false}"#);
+    };
+    let json = host_invitation_status_json(&dir).unwrap_or_else(|_| r#"{"active":false}"#.into());
+    rust_to_jstring(&mut env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_alkinum_removent_bridge_NativeBridge_nativeHostGenerateInvitation<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    data_dir: JString<'local>,
+) -> jstring {
+    let Some(dir) = jstring_to_rust(&mut env, data_dir) else {
+        return rust_to_jstring(&mut env, r#"{"active":false}"#);
+    };
+    let json = match host_invitation_generate_json(&dir) {
+        Ok(out) => {
+            if let Some(g) = HOST_BRIDGE_REF.lock().unwrap().clone() {
+                let _ = manager().restart_if_running(Arc::new(JniHostBridge(g)));
+            }
+            out
+        }
+        Err(e) => serde_json::json!({"active": false, "error": e.to_string()}).to_string(),
+    };
+    rust_to_jstring(&mut env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_alkinum_removent_bridge_NativeBridge_nativeHostRevokeInvitation<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    data_dir: JString<'local>,
+) -> jboolean {
+    let Some(dir) = jstring_to_rust(&mut env, data_dir) else {
+        return 0;
+    };
+    let ok = host_invitation_revoke(&dir).is_ok();
+    if ok && let Some(g) = HOST_BRIDGE_REF.lock().unwrap().clone() {
+        let _ = manager().restart_if_running(Arc::new(JniHostBridge(g)));
+    }
+    ok as jboolean
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_alkinum_removent_bridge_NativeBridge_nativeHostLoadRelay<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    data_dir: JString<'local>,
+) -> jstring {
+    let Some(dir) = jstring_to_rust(&mut env, data_dir) else {
+        return rust_to_jstring(&mut env, r#"{"enabled":false}"#);
+    };
+    let json = host_relay_load_json(&dir).unwrap_or_else(|e| {
+        serde_json::json!({"enabled": false, "error": e.to_string()}).to_string()
+    });
+    rust_to_jstring(&mut env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_alkinum_removent_bridge_NativeBridge_nativeHostSaveRelay<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    data_dir: JString<'local>,
+    config_json: JString<'local>,
+) -> jstring {
+    let (Some(dir), Some(cfg)) = (
+        jstring_to_rust(&mut env, data_dir),
+        jstring_to_rust(&mut env, config_json),
+    ) else {
+        return rust_to_jstring(&mut env, "Missing relay config");
+    };
+    match host_relay_save(&dir, &cfg) {
+        Ok(()) => {
+            if let Some(g) = HOST_BRIDGE_REF.lock().unwrap().clone() {
+                let _ = manager().restart_if_running(Arc::new(JniHostBridge(g)));
+            }
+            std::ptr::null_mut()
+        }
+        Err(e) => rust_to_jstring(&mut env, &format!("{e:#}")),
+    }
 }

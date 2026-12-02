@@ -9,8 +9,23 @@ pub(super) fn platform_version() -> String {
     "iOS".into()
 }
 
-/// Desktop version is queried once; iOS cannot spawn subprocesses.
-#[cfg(not(target_os = "ios"))]
+#[cfg(target_os = "android")]
+pub(super) fn platform_version() -> String {
+    "Android".into()
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn platform_version() -> String {
+    "Windows".into()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn platform_version() -> String {
+    "Linux".into()
+}
+
+/// Desktop version is queried once; mobile platforms cannot spawn `sw_vers`.
+#[cfg(target_os = "macos")]
 pub(super) fn platform_version() -> String {
     static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let version = V.get_or_init(|| {

@@ -105,7 +105,9 @@ pub async fn connect_session_with_confirmation(
             magic: removent_proto::MAGIC,
             proto_version: removent_proto::PROTO_VERSION,
             // Honest declaration: file-transfer/two-way-audio are both unimplemented.
-            feature_bits: (if cfg!(target_vendor = "apple") {
+            feature_bits: (if cfg!(target_vendor = "apple")
+                || removent_media_codec::hevc_hardware_support().0
+            {
                 0
             } else {
                 removent_proto::feature_bits::H264_ONLY

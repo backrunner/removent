@@ -20,7 +20,7 @@ pub use audio::{Application, AudioDecoder, AudioEncoder, AudioError, FRAME_SAMPL
 pub use video::{
     AV1_CODEC_TYPE, Av1HardwareSupport, DecodedBgra, EncodedVideoFrame, VideoDecoder, VideoEncoder,
     VideoError, annexb_has_idr, av1_hardware_support, avcc_to_annexb, extract_param_sets,
-    split_annexb_nals,
+    hevc_hardware_support, split_annexb_nals,
 };
 
 #[cfg(target_vendor = "apple")]

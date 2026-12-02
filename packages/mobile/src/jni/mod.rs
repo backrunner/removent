@@ -37,7 +37,8 @@ pub(super) fn with_jni<T>(
     let mut env = vm
         .attach_current_thread()
         .map_err(|e| format!("JNI attach failed: {e}"))?;
-    env.with_local_frame::<_, _, String>(32, f)
+    env.with_local_frame(32, |env| jni::errors::Result::Ok(f(env)))
+        .map_err(|e| format!("JNI local frame failed: {e}"))?
 }
 
 pub(super) fn call_string_method(
@@ -51,7 +52,7 @@ pub(super) fn call_string_method(
             .iter()
             .map(|s| env.new_string(s).map_err(|e| e.to_string()))
             .collect::<Result<_, _>>()?;
-        let j_vals: Vec<JValue<'_, '_>> = j_strings.iter().map(JValue::Object).collect();
+        let j_vals: Vec<JValue<'_, '_>> = j_strings.iter().map(|s| JValue::Object(s)).collect();
         let ret = env
             .call_method(obj.as_obj(), method, sig, &j_vals)
             .map_err(|e| format!("JNI call {method} failed: {e}"))?
@@ -132,6 +133,19 @@ impl AndroidKeychain for JniKeychain {
 
 struct JniClipboard;
 impl AndroidClipboard for JniClipboard {
+    fn change_count(&self) -> Result<u64, String> {
+        let Some(r) = CLIPBOARD_REF.get() else {
+            return Err("Clipboard bridge not set".into());
+        };
+        with_jni(|env| {
+            let count = env
+                .call_method(r.as_obj(), "changeCount", "()J", &[])
+                .map_err(|e| format!("JNI call changeCount failed: {e}"))?
+                .j()
+                .map_err(|e| format!("JNI return changeCount invalid: {e}"))?;
+            Ok(count.max(0) as u64)
+        })
+    }
     fn read_text(&self) -> Result<Option<String>, String> {
         let Some(r) = CLIPBOARD_REF.get() else {
             return Err("Clipboard bridge not set".into());
@@ -333,6 +347,17 @@ pub extern "system" fn Java_com_alkinum_removent_bridge_NativeBridge_nativeDisco
     take_c_string(&mut env, out)
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_alkinum_removent_bridge_NativeBridge_nativeSetNetworkOnline<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    online: jboolean,
+) {
+    removent_client::recovery::set_android_network_online(online != 0);
+}
+
 /// Blits the latest pending BGRA frame into an `RGBA_8888` Android `Bitmap`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_alkinum_removent_bridge_NativeBridge_nativeBlitFrame<'local>(
@@ -368,7 +393,7 @@ pub extern "system" fn Java_com_alkinum_removent_bridge_NativeBridge_nativeBlitF
         ndk_sys::AndroidBitmap_getInfo(env.get_raw().cast(), bitmap.as_raw().cast(), &mut info)
     };
     if rc != 0
-        || info.format != ndk_sys::AndroidBitmapFormat::ANDROID_BITMAP_FORMAT_RGBA_8888.0
+        || info.format != ndk_sys::AndroidBitmapFormat::ANDROID_BITMAP_FORMAT_RGBA_8888.0 as i32
         || info.width != peek.width
         || info.height != peek.height
     {

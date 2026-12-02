@@ -30,7 +30,15 @@ struct ActiveCapture {
     stopped_tx: mpsc::Sender<CaptureError>,
 }
 
+struct LastRgbaFrame {
+    bytes: Vec<u8>,
+    width: usize,
+    height: usize,
+    pts_us: i64,
+}
+
 static ACTIVE: Mutex<Option<ActiveCapture>> = Mutex::new(None);
+static LAST_RGBA: Mutex<Option<LastRgbaFrame>> = Mutex::new(None);
 static PERMISSION_GRANTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -86,6 +94,50 @@ pub fn start_display_capture(
     start_remote_capture(id, w, h, video, audio, 60)
 }
 
+pub fn is_android_capture_active() -> bool {
+    ACTIVE.lock().is_ok_and(|guard| guard.is_some())
+}
+
+pub fn clear_cached_android_frame() {
+    if let Ok(mut guard) = LAST_RGBA.lock() {
+        *guard = None;
+    }
+}
+
+fn rgba_to_bgra_frame(
+    rgba: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    pts_us: i64,
+    generation: u64,
+) -> Option<CapturedVideoFrame> {
+    let expected = src_w.saturating_mul(src_h).saturating_mul(4);
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || rgba.len() < expected {
+        return None;
+    }
+    let mut bgra = if src_w == dst_w && src_h == dst_h {
+        rgba[..expected].to_vec()
+    } else {
+        let img =
+            image::RgbaImage::from_raw(src_w as u32, src_h as u32, rgba[..expected].to_vec())?;
+        image::imageops::resize(
+            &img,
+            dst_w as u32,
+            dst_h as u32,
+            image::imageops::FilterType::Triangle,
+        )
+        .into_raw()
+    };
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let mut frame = CapturedVideoFrame::new(bgra, dst_w, dst_h, pts_us);
+    frame.generation = generation;
+    Some(frame)
+}
+
 pub fn start_remote_capture(
     _id: u32,
     w: u32,
@@ -98,9 +150,26 @@ pub fn start_remote_capture(
     if w == 0 || h == 0 {
         return Err(CaptureError::Sc("invalid capture dimensions".into()));
     }
-    let health = Arc::new(Mutex::new(CaptureHealth::polling(Instant::now())));
+    // Static Android screens emit no new ImageReader frames; use event-driven health
+    // and immediately seed the new session from the cached screen frame if present.
+    let health = Arc::new(Mutex::new(CaptureHealth::new(Instant::now())));
     let (stopped_tx, stopped_rx) = mpsc::channel(1);
     let generation = crate::next_capture_generation();
+    if let Ok(guard) = LAST_RGBA.lock()
+        && let Some(cached) = guard.as_ref()
+        && let Some(frame) = rgba_to_bgra_frame(
+            &cached.bytes,
+            cached.width,
+            cached.height,
+            w as usize,
+            h as usize,
+            cached.pts_us,
+            generation,
+        )
+        && video.send(frame).is_ok()
+    {
+        health.lock().unwrap().frame();
+    }
     *ACTIVE.lock().unwrap() = Some(ActiveCapture {
         video,
         audio,
@@ -119,37 +188,35 @@ pub fn start_remote_capture(
 
 /// Pushes an `RGBA_8888` frame produced by `ImageReader` into the active session.
 pub fn push_android_rgba_frame(rgba: &[u8], src_w: usize, src_h: usize, pts_us: i64) -> bool {
+    let expected = src_w.saturating_mul(src_h).saturating_mul(4);
+    if src_w == 0 || src_h == 0 || rgba.len() < expected {
+        return false;
+    }
+    if let Ok(mut last) = LAST_RGBA.lock() {
+        *last = Some(LastRgbaFrame {
+            bytes: rgba[..expected].to_vec(),
+            width: src_w,
+            height: src_h,
+            pts_us,
+        });
+    }
     let Ok(guard) = ACTIVE.lock() else {
         return false;
     };
     let Some(active) = guard.as_ref() else {
         return false;
     };
-    let expected = src_w.saturating_mul(src_h).saturating_mul(4);
-    if src_w == 0 || src_h == 0 || rgba.len() < expected {
+    let Some(frame) = rgba_to_bgra_frame(
+        &rgba[..expected],
+        src_w,
+        src_h,
+        active.width,
+        active.height,
+        pts_us,
+        active.generation,
+    ) else {
         return false;
-    }
-    let mut bgra = if src_w == active.width && src_h == active.height {
-        rgba[..expected].to_vec()
-    } else {
-        let Some(img) =
-            image::RgbaImage::from_raw(src_w as u32, src_h as u32, rgba[..expected].to_vec())
-        else {
-            return false;
-        };
-        image::imageops::resize(
-            &img,
-            active.width as u32,
-            active.height as u32,
-            image::imageops::FilterType::Triangle,
-        )
-        .into_raw()
     };
-    for px in bgra.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
-    let mut frame = CapturedVideoFrame::new(bgra, active.width, active.height, pts_us);
-    frame.generation = active.generation;
     let sent = active.video.send(frame).is_ok();
     if sent {
         active.health.lock().unwrap().frame();
@@ -190,5 +257,41 @@ pub fn notify_android_capture_stopped(reason: &str, unauthorized: bool) {
             CaptureError::Sc(reason.to_string())
         };
         let _ = active.stopped_tx.try_send(err);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_screen_replays_cached_frame_without_health_timeout() {
+        clear_cached_android_frame();
+        set_android_capture_permission(true);
+        assert!(!is_android_capture_active());
+        assert!(!push_android_rgba_frame(
+            &[
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255
+            ],
+            2,
+            2,
+            100
+        ));
+
+        let (tx, mut rx) = removent_core::latest::channel();
+        let cap = start_remote_capture(1, 2, 2, tx, None, 60).unwrap();
+        assert!(is_android_capture_active());
+        let first = rx.try_recv().expect("cached frame should seed immediately");
+        assert_eq!(first.width, 2);
+        assert_eq!(first.height, 2);
+        assert!(
+            cap.health
+                .lock()
+                .unwrap()
+                .failure(Instant::now() + std::time::Duration::from_secs(30))
+                .is_none()
+        );
+        drop(cap);
+        assert!(!is_android_capture_active());
     }
 }

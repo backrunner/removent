@@ -11,6 +11,7 @@ pub enum ClipboardError {
 }
 
 pub trait AndroidClipboard: Send + Sync {
+    fn change_count(&self) -> Result<u64, String>;
     fn read_text(&self) -> Result<Option<String>, String>;
     fn write_text(&self, text: &str) -> Result<(), String>;
 }
@@ -22,10 +23,10 @@ pub fn set_android_clipboard(provider: Arc<dyn AndroidClipboard>) {
 }
 
 pub fn change_count() -> Result<u64, ClipboardError> {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    read_text()?.hash(&mut h);
-    Ok(h.finish())
+    let provider = PROVIDER.get().ok_or(ClipboardError::Unavailable)?;
+    provider
+        .change_count()
+        .map_err(|_| ClipboardError::Unavailable)
 }
 
 pub fn read(format: removent_proto::ClipFormat) -> Result<Vec<u8>, ClipboardError> {

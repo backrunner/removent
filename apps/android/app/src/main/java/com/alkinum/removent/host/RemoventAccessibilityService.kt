@@ -93,19 +93,13 @@ class RemoventAccessibilityService : AccessibilityService() {
                 )
             )
         }
-        mainHandler.post {
-            scheduleTouchStep(phase, incoming)
-        }
+        mainHandler.post { scheduleTouchStep(phase, incoming) }
         return null
     }
 
     private fun scheduleTouchStep(phase: String, points: List<Triple<Int, Float, Float>>) {
         synchronized(gestureLock) {
             val step = { runTouchStep(phase, points) }
-            if (dispatchingGesture && phase == "move") {
-                pendingGestureStep = step
-                return
-            }
             if (dispatchingGesture) {
                 pendingGestureStep = step
                 return
@@ -211,9 +205,7 @@ class RemoventAccessibilityService : AccessibilityService() {
                 }
 
                 override fun onCancelled(gestureDescription: GestureDescription?) {
-                    synchronized(gestureLock) {
-                        activeStrokes.clear()
-                    }
+                    synchronized(gestureLock) { activeStrokes.clear() }
                     finishGestureStep()
                 }
             },
@@ -236,6 +228,35 @@ class RemoventAccessibilityService : AccessibilityService() {
         }
         if (next != null) {
             mainHandler.post(next)
+        }
+    }
+
+    fun handleSmoothScroll(x: Float, y: Float, dxMm: Double, dyMm: Double) {
+        lastInjectedAtMs = System.currentTimeMillis()
+        val dm = resources.displayMetrics
+        val maxX = max(1f, (dm.widthPixels - 8).toFloat())
+        val maxY = max(1f, (dm.heightPixels - 8).toFloat())
+        val sx = x.coerceIn(8f, maxX)
+        val sy = y.coerceIn(8f, maxY)
+        val ex = (sx + (dxMm * 18.0).toFloat()).coerceIn(8f, maxX)
+        val ey = (sy + (dyMm * 18.0).toFloat()).coerceIn(8f, maxY)
+        if (kotlin.math.abs(ex - sx) < 2f && kotlin.math.abs(ey - sy) < 2f) return
+        val path = Path().apply {
+            moveTo(sx, sy)
+            lineTo(ex, ey)
+        }
+        mainHandler.post {
+            val stroke = StrokeDescription(path, 0L, 120L, false)
+            val ok = dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, mainHandler)
+            if (!ok) {
+                val root = rootInActiveWindow ?: return@post
+                val action = if (dyMm >= 0) {
+                    AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                } else {
+                    AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                }
+                root.performAction(action)
+            }
         }
     }
 
@@ -267,6 +288,7 @@ class RemoventAccessibilityService : AccessibilityService() {
     }
 
     private fun toggleAutoRotate(): Boolean {
+        if (!Settings.System.canWrite(this)) return false
         return try {
             val cur = Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0)
             Settings.System.putInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, if (cur == 0) 1 else 0)
@@ -329,31 +351,32 @@ class RemoventAccessibilityService : AccessibilityService() {
             return svc.handleSystemAction(action)
         }
 
-        fun injectKeyPayload(context: Context, payloadJson: String): String? {
+        fun injectKeyPayload(payloadJson: String): String? {
             val obj = JSONObject(payloadJson)
             if (obj.optString("kind") == "scroll") {
                 val svc = instance ?: return "Accessibility service is not enabled"
-                val root = svc.rootInActiveWindow ?: return null
-                val dy = obj.optDouble("dy", 0.0)
-                val action = if (dy >= 0) AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD else AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                root.performAction(action)
+                val dm = svc.resources.displayMetrics
+                val x = obj.optDouble("x", dm.widthPixels / 2.0).toFloat()
+                val y = obj.optDouble("y", dm.heightPixels / 2.0).toFloat()
+                svc.handleSmoothScroll(x, y, obj.optDouble("dx", 0.0), obj.optDouble("dy", 0.0))
                 return null
             }
             val down = obj.optString("kind") == "down"
+            val modifiers = obj.optInt("modifiers", 0)
+            val meta = RemoventAccessibilityInput.mapModifiers(modifiers)
             val unicode = if (obj.isNull("unicode")) null else obj.optString("unicode")
-            if (!unicode.isNullOrEmpty() && down && RemoventImeService.commitText(unicode)) {
+            val macVk = obj.optInt("vk_code", -1)
+
+            if (!unicode.isNullOrEmpty() && down && (modifiers and 20) == 0 && RemoventImeService.commitText(unicode)) {
                 return null
             }
-            val macVk = obj.optInt("vk_code", -1)
-            val androidCode = mapMacVkToAndroidKeyCode(macVk)
+            val androidCode = RemoventAccessibilityInput.mapMacVkToAndroidKeyCode(macVk)
             if (androidCode != KeyEvent.KEYCODE_UNKNOWN) {
-                if (ShizukuDispatcher.injectKeyEvent(androidCode, 0, down)) return null
-                if (RemoventImeService.sendKey(androidCode, 0, down)) return null
-                if (down) {
-                    when (androidCode) {
-                        KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BACK -> instance?.performGlobalAction(GLOBAL_ACTION_BACK)
-                    }
-                }
+                if (ShizukuDispatcher.injectKeyEvent(androidCode, meta, down)) return null
+                if (RemoventImeService.sendKey(androidCode, meta, down)) return null
+            }
+            if (RemoventAccessibilityInput.handleNodeFallback(instance, macVk, modifiers, down, unicode)) {
+                return null
             }
             return null
         }
@@ -372,7 +395,7 @@ class RemoventAccessibilityService : AccessibilityService() {
                 .toString()
         }
 
-        fun collectStateJson(context: Context): String {
+        fun collectStateJson(): String {
             val svc = instance
             val rootPkg = svc?.rootInActiveWindow?.packageName?.toString()
             val apps = JSONArray()
@@ -405,10 +428,7 @@ class RemoventAccessibilityService : AccessibilityService() {
                     val tx = req.optDouble("to_x").toFloat()
                     val ty = req.optDouble("to_y").toFloat()
                     val dur = req.optLong("duration_ms", 250L).coerceIn(40L, 2500L)
-                    val path = Path().apply {
-                        moveTo(fx, fy)
-                        lineTo(tx, ty)
-                    }
+                    val path = Path().apply { moveTo(fx, fy); lineTo(tx, ty) }
                     actionAck(svc.dispatchSyncTapOrDrag(path, dur))
                 }
                 "scroll" -> {
@@ -525,22 +545,6 @@ class RemoventAccessibilityService : AccessibilityService() {
             } else {
                 JSONObject().put("error", "Accessibility gesture or node action failed").toString()
             }
-        }
-
-        private fun mapMacVkToAndroidKeyCode(vk: Int): Int = when (vk) {
-            0x24, 0x4C -> KeyEvent.KEYCODE_ENTER
-            0x30 -> KeyEvent.KEYCODE_TAB
-            0x31 -> KeyEvent.KEYCODE_SPACE
-            0x33 -> KeyEvent.KEYCODE_DEL
-            0x35 -> KeyEvent.KEYCODE_ESCAPE
-            0x73 -> KeyEvent.KEYCODE_MOVE_HOME
-            0x75 -> KeyEvent.KEYCODE_FORWARD_DEL
-            0x77 -> KeyEvent.KEYCODE_MOVE_END
-            0x7B -> KeyEvent.KEYCODE_DPAD_LEFT
-            0x7C -> KeyEvent.KEYCODE_DPAD_RIGHT
-            0x7D -> KeyEvent.KEYCODE_DPAD_DOWN
-            0x7E -> KeyEvent.KEYCODE_DPAD_UP
-            else -> KeyEvent.KEYCODE_UNKNOWN
         }
     }
 }

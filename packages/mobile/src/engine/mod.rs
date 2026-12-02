@@ -77,6 +77,20 @@ pub enum Command {
     Delete {
         id: String,
     },
+    WakeSend {
+        id: Option<String>,
+        mac_address: Option<String>,
+        destination: Option<String>,
+        port: Option<String>,
+    },
+    WakeConfigure {
+        id: Option<String>,
+        request: Option<Request>,
+        name: Option<String>,
+        mac_address: Option<String>,
+        destination: Option<String>,
+        port: Option<String>,
+    },
 }
 
 pub struct Engine {
@@ -393,6 +407,35 @@ impl Engine {
                 SavedConnections::load(&self.shared.paths)?.remove_with_password(&id)?;
                 Ok(Value::Null)
             }
+            Command::WakeSend {
+                id,
+                mac_address,
+                destination,
+                port,
+            } => wake::send_wake(
+                &self.shared.paths,
+                self.runtime.as_ref().unwrap(),
+                id.as_deref(),
+                mac_address.as_deref(),
+                destination.as_deref(),
+                port.as_deref(),
+            ),
+            Command::WakeConfigure {
+                id,
+                request,
+                name,
+                mac_address,
+                destination,
+                port,
+            } => wake::configure_wake(
+                &self.shared.paths,
+                id.as_deref(),
+                request.as_ref(),
+                name.as_deref(),
+                mac_address.as_deref(),
+                destination.as_deref(),
+                port.as_deref(),
+            ),
             Command::PairingAddress {
                 generation,
                 host,
@@ -537,5 +580,6 @@ mod tests;
 mod compatibility;
 pub(crate) mod credentials;
 mod native;
+mod wake;
 use compatibility::{addresses, run};
 use native::run_native;

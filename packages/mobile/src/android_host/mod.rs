@@ -1,8 +1,11 @@
 //! Android host service wrapper over `removent-host`.
 
+pub mod config;
+
 use anyhow::{Context, Result, ensure};
+use removent_core::authentication::{AuthenticationSettings, PairingPolicy};
 use removent_core::{
-    AdmissionMode, AuthenticationMode, DataPaths, PeersStore, Settings, TextClipboard, identity,
+    AdmissionMode, AuthenticationMode, DataPaths, Settings, TextClipboard, identity,
 };
 use removent_host::input_sink::InputSink;
 use removent_host::runner::{HostCallbacks, HostEvent, HostRunnerConfig, serve_forever};
@@ -31,7 +34,11 @@ pub struct HostStartConfig {
     pub data_dir: String,
     pub device_name: String,
     pub auth_mode: Option<AuthenticationMode>,
+    #[serde(default)]
+    pub pairing_policy: Option<PairingPolicy>,
     pub password: Option<String>,
+    #[serde(default)]
+    pub otp_secret: Option<String>,
     pub audio_enabled: Option<bool>,
     pub clipboard_enabled: Option<bool>,
     pub paired_only: Option<bool>,
@@ -53,11 +60,22 @@ pub struct HostStatus {
     pub device_fingerprint: String,
 }
 
+struct AdmissionGuard(Option<Arc<dyn HostBridge>>);
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        if let Some(bridge) = self.0.take() {
+            bridge.on_event(r#"{"type":"admission_resolved"}"#);
+        }
+    }
+}
+
 struct AndroidInputSink {
     bridge: Arc<dyn HostBridge>,
     capture_dims: Mutex<Option<(u32, u32)>>,
     capture_display: AtomicU64,
     last_mouse_id: Mutex<Option<TouchPoint>>,
+    last_pointer_px: Mutex<Option<(f32, f32)>>,
 }
 
 impl AndroidInputSink {
@@ -81,6 +99,13 @@ impl AndroidInputSink {
             y_norm: ((y_px / max_y) * 65535.0).round().clamp(0.0, 65535.0) as u16,
             pressure,
         }
+    }
+
+    fn record_pointer(&self, pt: &TouchPoint) {
+        let (w, h) = self.target_dims();
+        let x = (f32::from(pt.x_norm) / 65535.0) * (w.saturating_sub(1) as f32);
+        let y = (f32::from(pt.y_norm) / 65535.0) * (h.saturating_sub(1) as f32);
+        *self.last_pointer_px.lock().unwrap() = Some((x, y));
     }
 
     fn resolved_points(&self, points: &[TouchPoint]) -> Vec<serde_json::Value> {
@@ -107,14 +132,15 @@ impl InputSink for AndroidInputSink {
         _buttons: u8,
         kind: MouseKind,
     ) -> Result<(), String> {
+        let pt = self.normalize_capture_px(x_px, y_px, 255);
+        self.record_pointer(&pt);
         match kind {
+            MouseKind::Moved => Ok(()),
             MouseKind::LeftDown => {
-                let pt = self.normalize_capture_px(x_px, y_px, 255);
                 *self.last_mouse_id.lock().unwrap() = Some(pt);
                 self.touch(TouchPhase::Down, &[pt])
             }
             MouseKind::LeftDragged => {
-                let pt = self.normalize_capture_px(x_px, y_px, 255);
                 *self.last_mouse_id.lock().unwrap() = Some(pt);
                 self.touch(TouchPhase::Move, &[pt])
             }
@@ -158,8 +184,13 @@ impl InputSink for AndroidInputSink {
         if phase == ScrollPhase::Ended || (dx_mm.abs() < 0.1 && dy_mm.abs() < 0.1) {
             return Ok(());
         }
+        let (w, h) = self.target_dims();
+        let (px, py) =
+            (*self.last_pointer_px.lock().unwrap()).unwrap_or((w as f32 / 2.0, h as f32 / 2.0));
         let payload = json!({
             "kind": "scroll",
+            "x": px,
+            "y": py,
             "dx": dx_mm,
             "dy": dy_mm,
         });
@@ -167,6 +198,9 @@ impl InputSink for AndroidInputSink {
     }
 
     fn touch(&self, phase: TouchPhase, points: &[TouchPoint]) -> Result<(), String> {
+        if let Some(first) = points.first() {
+            self.record_pointer(first);
+        }
         let phase_str = serde_json::to_value(phase)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
@@ -247,6 +281,8 @@ impl AndroidHostManager {
         let mut st = self.status.lock().unwrap();
         st.running = false;
         st.listening = false;
+        st.relay_connected = false;
+        st.relay_error = None;
         st.pairing_pin = None;
         st.active_session_id = None;
         st.active_peer_name = None;
@@ -255,6 +291,10 @@ impl AndroidHostManager {
     }
 
     pub fn kick_controller(&self, bridge: Arc<dyn HostBridge>) -> Result<()> {
+        self.restart_if_running(bridge)
+    }
+
+    pub fn restart_if_running(&self, bridge: Arc<dyn HostBridge>) -> Result<()> {
         let cfg = self
             .active
             .lock()
@@ -288,8 +328,21 @@ impl AndroidHostManager {
         if let Some(mode) = cfg.auth_mode {
             settings.authentication.mode = mode;
         }
+        if let Some(policy) = cfg.pairing_policy {
+            settings.authentication.pairing_policy = policy;
+        }
         if let Some(password) = &cfg.password {
             settings.authentication.password = password.clone();
+        }
+        if let Some(secret) = &cfg.otp_secret
+            && !secret.trim().is_empty()
+        {
+            settings.authentication.otp_secret = secret.trim().to_string();
+        }
+        if settings.authentication.mode == AuthenticationMode::Otp
+            && settings.authentication.otp_secret.trim().is_empty()
+        {
+            settings.authentication.otp_secret = AuthenticationSettings::generate_otp_secret();
         }
         if let Some(paired_only) = cfg.paired_only {
             settings.paired_only = paired_only;
@@ -327,6 +380,7 @@ impl AndroidHostManager {
             capture_dims: Mutex::new(None),
             capture_display: AtomicU64::new(0),
             last_mouse_id: Mutex::new(None),
+            last_pointer_px: Mutex::new(None),
         });
         let local_clip: Option<Arc<dyn TextClipboard>> =
             clipboard_enabled.then(|| Arc::new(CoreClipboardAdapter) as Arc<dyn TextClipboard>);
@@ -343,16 +397,18 @@ impl AndroidHostManager {
                     return;
                 };
                 let pin_bridge = bridge.clone();
+                let pin_status = status_ref.clone();
                 let adm_bridge = bridge.clone();
                 let evt_bridge = bridge.clone();
                 let cbs = HostCallbacks {
                     show_pairing_pin: Box::new(move |pin| {
-                        status_ref.lock().unwrap().pairing_pin = Some(pin.clone());
+                        pin_status.lock().unwrap().pairing_pin = Some(pin.clone());
                         pin_bridge.on_pairing_pin(&pin);
                     }),
                     admission_prompt: Box::new(move |peer_name, fp16| {
                         let b = adm_bridge.clone();
                         Box::pin(async move {
+                            let _guard = AdmissionGuard(Some(b.clone()));
                             let handle = tokio::task::spawn_blocking(move || {
                                 b.request_admission(&peer_name, &fp16)
                             });
@@ -445,59 +501,4 @@ impl AndroidHostManager {
         };
         Ok(val.to_string())
     }
-}
-
-pub fn paired_peers_json(data_dir: &str) -> Result<String> {
-    let paths = DataPaths {
-        root: data_dir.into(),
-    };
-    let settings = Settings::load(&paths).unwrap_or_default();
-    let peers = PeersStore::load(&paths)?;
-    let list: Vec<serde_json::Value> = peers
-        .all()
-        .iter()
-        .map(|p| {
-            let automation_allowed = settings
-                .automation_allowed_peers
-                .split(',')
-                .any(|fp| fp.trim() == p.fingerprint);
-            json!({
-                "fingerprint": p.fingerprint,
-                "name": p.name,
-                "short_fp": p.short_fp,
-                "trusted": p.trusted,
-                "automation_allowed": automation_allowed,
-            })
-        })
-        .collect();
-    Ok(serde_json::Value::Array(list).to_string())
-}
-
-pub fn set_peer_automation(data_dir: &str, fp_hex: &str, allowed: bool) -> Result<()> {
-    let paths = DataPaths {
-        root: data_dir.into(),
-    };
-    let mut settings = Settings::load(&paths).unwrap_or_default();
-    let mut current: Vec<String> = settings
-        .automation_allowed_peers
-        .split(',')
-        .map(str::trim)
-        .filter(|s| s.len() == 64 && *s != fp_hex)
-        .map(str::to_string)
-        .collect();
-    if allowed && fp_hex.len() == 64 {
-        current.push(fp_hex.to_string());
-    }
-    settings.automation_allowed_peers = current.join(",");
-    settings.save(&paths)?;
-    Ok(())
-}
-
-pub fn remove_paired_peer(data_dir: &str, fp_hex: &str) -> Result<bool> {
-    let paths = DataPaths {
-        root: data_dir.into(),
-    };
-    set_peer_automation(data_dir, fp_hex, false)?;
-    let mut peers = PeersStore::load(&paths)?;
-    peers.remove(fp_hex).map_err(Into::into)
 }

@@ -8722,10 +8722,12 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-native-tls",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
  "url",
+ "webpki-roots 1.0.9",
  "windows-sys 0.61.2",
  "x509-cert 0.3.0",
  "zeroize",
@@ -8901,6 +8903,7 @@ dependencies = [
  "hex",
  "jni 0.21.1",
  "ndk-sys",
+ "qrcode",
  "removent-automation",
  "removent-client",
  "removent-core",
@@ -8915,6 +8918,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "toml 1.1.8+spec-1.1.0",
  "tracing",
 ]
 

@@ -20,7 +20,7 @@ impl AndroidControl {
 pub type AndroidProviderFactory =
     Arc<dyn Fn(AndroidControl) -> Box<dyn Provider + Send> + Send + Sync>;
 
-struct BoxedProvider(Box<dyn Provider + Send>);
+pub(crate) struct BoxedProvider(Box<dyn Provider + Send>);
 
 impl Provider for BoxedProvider {
     fn execute(

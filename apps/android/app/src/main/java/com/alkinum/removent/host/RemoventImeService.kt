@@ -30,14 +30,21 @@ class RemoventImeService : InputMethodService() {
         fun isEnabled(context: Context): Boolean {
             val expected = ComponentName(context, RemoventImeService::class.java)
             val imm = context.getSystemService(InputMethodManager::class.java) ?: return false
-            val enabledByList = imm.enabledInputMethodList.any { it.component == expected }
-            if (enabledByList) return true
-            val setting = Settings.Secure.getString(
+            return imm.enabledInputMethodList.any { it.component == expected }
+        }
+
+        fun isSelected(context: Context): Boolean {
+            if (activeRef.get() != null) return true
+            val expected = ComponentName(context, RemoventImeService::class.java)
+            val current = Settings.Secure.getString(
                 context.contentResolver,
-                Settings.Secure.ENABLED_INPUT_METHODS,
+                Settings.Secure.DEFAULT_INPUT_METHOD,
             ) ?: return false
-            return setting.contains(expected.flattenToShortString()) ||
-                setting.contains(expected.flattenToString())
+            return ComponentName.unflattenFromString(current) == expected
+        }
+
+        fun showInputMethodPicker(context: Context) {
+            context.getSystemService(InputMethodManager::class.java)?.showInputMethodPicker()
         }
 
         fun commitText(text: String): Boolean {

@@ -1,18 +1,24 @@
 # Removent for Android
 
-Direct-distributed Android APK supporting both Controller and Controlled Host roles over RVP (`removent` QUIC protocol).
+Direct-distributed Android APK supporting full Controller and Controlled Host roles over Removent (`RVP/1`), plus VNC/ARD and RDP controller connections.
 
 ## Capabilities
 
-- **Controller**: Connect to macOS, Windows, Linux, or Android devices via LAN discovery (`NsdManager`), saved bookmarks, pairing codes, or `removent://` links, with hardware `AMediaCodec` video decode, low-latency `AAudio` stereo playback, keyboard/clipboard forwarding, and multi-touch control (`Touch screen` mode when controlling `MOBILE_HOST`).
-- **Controlled Host (`MOBILE_HOST`)**: Share device screen and audio over RVP using persistent `MediaProjection` + `AudioPlaybackCapture` (`AMediaCodec` H.264/HEVC encoding), receive 10-point continuous multi-touch (`TouchEvent`) and OS navigation shortcuts (`SystemAction`) through `AccessibilityService`, accept text via `RemoventImeService` (or optional Shizuku fallback), and serve `AUT1` Computer Use commands for explicitly authorized paired peers (no Browser Use / CDP bridge on Android).
+- **Controller**:
+  - Protocols: Removent (direct QUIC, WebSocket/QUIC Relay, 12-digit one-time invitation codes, `removent://` links), VNC/ARD, and RDP (TLS via `rustls` + CredSSP/NLA).
+  - Authentication & Security: Mutual Ed25519 TLS with sequential TOFU relay/host certificate verification, System Account, Access Password, TOTP, 6-digit Pairing PIN, and Android Keystore-encrypted credential storage (`NativeCredentials` editor + post-connect saving).
+  - Passive multi-protocol LAN discovery (`NsdManager` + `MulticastLock`) with saved-bookmark deduplication, per-connection quality ceilings (`Low` / `Standard` / `High (2K)` / `Ultra (4K)`), Wake-on-LAN (`wake_send` / `wake_configure`), hardware `AMediaCodec` H.264/HEVC decode, low-latency `AAudio` stereo playback, Direct Touch / Trackpad / 10-finger `Touch screen` / hardware mouse & keyboard input, clipboard sheet, performance HUD, and connectivity-aware recovery.
+- **Controlled Host (`MOBILE_HOST`)**:
+  - Screen & audio sharing via persistent `MediaProjection` + `AudioPlaybackCapture` (`AMediaCodec` H.264/HEVC encoding) with Quick Settings tile (`RemoventQuickSettingsService`) and notification controls.
+  - 10-point continuous multi-touch (`TouchEvent`), smooth scroll gestures, OS navigation shortcuts (`SystemAction`), text input via `RemoventImeService` / `AccessibilityNodeInfo` fallback / optional Shizuku, and `AUT1` Computer Use for explicitly authorized peers.
+  - Authentication & remote access: Reactive 6-digit PIN, proactive 12-digit single-use invitation codes (`5 min` TTL with share/copy), Access Password, Authenticator TOTP (QR matrix + Base32 setup), Host Relay tunnel (`relay-host.toml`), and 30s Admission control.
 
 ## Build
 
-Requires Android SDK (API 35), NDK r27+, Rust `stable` with `aarch64-linux-android` (and optionally `x86_64-linux-android`), JDK 21, and Gradle 8.11+.
+Install Android SDK Platform 35, NDK r27c, JDK 21 and the Rust `stable` targets `aarch64-linux-android` and `x86_64-linux-android`. The Gradle wrapper supplies Gradle 8.11.1.
 
 ```sh
-./scripts/build/build_android.sh --release --apk
+./scripts/build/build_android.sh --all-abis --apk
 ```
 
-Output native libraries are placed under `app/src/main/jniLibs/<abi>/libremovent_mobile.so`.
+Run this command from the repository root to compile `libremovent_mobile.so` for both `arm64-v8a` and `x86_64` and build `apps/android/app/build/outputs/apk/debug/app-debug.apk`. After editing Rust code, rerun `./scripts/build/build_android.sh` to refresh the JNI libraries before launching from Android Studio.

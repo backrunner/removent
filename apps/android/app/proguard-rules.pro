@@ -1,2 +1,4 @@
 -keep class com.alkinum.removent.bridge.** { *; }
 -keep class com.alkinum.removent.host.** { *; }
+-keep class rikka.shizuku.** { *; }
+-dontwarn rikka.shizuku.**

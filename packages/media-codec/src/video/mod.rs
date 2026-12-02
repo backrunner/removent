@@ -48,6 +48,10 @@ pub fn av1_hardware_support() -> Av1HardwareSupport {
     Av1HardwareSupport { decoder, encoder }
 }
 
+pub fn hevc_hardware_support() -> (bool, bool) {
+    (true, true)
+}
+
 fn is_hevc(codec: removent_proto::CodecId) -> bool {
     matches!(codec, removent_proto::CodecId::Hevc)
 }

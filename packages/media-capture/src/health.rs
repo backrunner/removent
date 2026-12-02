@@ -25,6 +25,7 @@ impl CaptureHealth {
     }
 
     #[cfg(any(not(target_vendor = "apple"), test))]
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub(crate) fn polling(now: Instant) -> Self {
         Self {
             last_poll_frame: Some(now),

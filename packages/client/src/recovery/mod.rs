@@ -11,6 +11,8 @@ use std::{
 use tokio::{sync::watch, time::Instant};
 
 mod network;
+#[cfg(target_os = "android")]
+pub use network::set_android_network_online;
 #[cfg(test)]
 mod tests;
 

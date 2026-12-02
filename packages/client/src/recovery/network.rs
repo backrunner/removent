@@ -53,9 +53,32 @@ fn flags_online(flags: u32) -> bool {
         && (flags & REQUIRED == 0 || (flags & AUTOMATIC != 0 && flags & INTERVENTION == 0))
 }
 
-// The desktop and mobile applications currently target Apple platforms.
-// Other library consumers retain bounded transport recovery without OS gating.
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(target_os = "android")]
+mod android_reachability {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ANDROID_ONLINE: AtomicBool = AtomicBool::new(true);
+
+    pub fn set_online(online: bool) {
+        ANDROID_ONLINE.store(online, Ordering::Relaxed);
+    }
+
+    pub fn is_online() -> bool {
+        ANDROID_ONLINE.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn online() -> bool {
+    android_reachability::is_online()
+}
+
+#[cfg(target_os = "android")]
+pub fn set_android_network_online(online: bool) {
+    android_reachability::set_online(online);
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
 pub(super) fn online() -> bool {
     true
 }

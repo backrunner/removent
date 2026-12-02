@@ -61,12 +61,24 @@ pub(super) fn preferred_video_codec(
     bitrate_kbps: u32,
     fps: u8,
 ) -> CodecId {
-    let fallback = if cfg!(not(target_vendor = "apple"))
-        || peer_features & removent_proto::feature_bits::H264_ONLY != 0
+    let (w, h) = fit_capture_dims(display_w, display_h);
+    let allow_hevc = (cfg!(target_vendor = "apple")
+        || removent_media_codec::hevc_hardware_support().1)
+        && peer_features & removent_proto::feature_bits::H264_ONLY == 0;
+    let fallback = if allow_hevc
+        && (cfg!(target_vendor = "apple")
+            || removent_media_codec::VideoEncoder::new(
+                CodecId::Hevc,
+                w as usize,
+                h as usize,
+                bitrate_kbps,
+                fps,
+            )
+            .is_ok())
     {
-        CodecId::H264
-    } else {
         CodecId::Hevc
+    } else {
+        CodecId::H264
     };
     let requested = std::env::var("REMOVENT_VIDEO_CODEC")
         .ok()
@@ -74,7 +86,6 @@ pub(super) fn preferred_video_codec(
     if !requested || peer_features & removent_proto::feature_bits::SOFTWARE_AV1 == 0 {
         return fallback;
     }
-    let (w, h) = fit_capture_dims(display_w, display_h);
     if removent_media_codec::VideoEncoder::new(
         CodecId::Av1,
         w as usize,

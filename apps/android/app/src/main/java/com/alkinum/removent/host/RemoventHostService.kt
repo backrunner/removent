@@ -6,6 +6,7 @@ import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -14,6 +15,7 @@ import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.drawable.Icon
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
@@ -23,17 +25,21 @@ import android.media.AudioRecord
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Base64
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import com.alkinum.removent.R
 import com.alkinum.removent.bridge.NativeBridge
+import com.alkinum.removent.ui.MainActivity
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -49,9 +55,15 @@ class RemoventHostService : Service() {
     private var audioThread: Thread? = null
     private var audioRecord: AudioRecord? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     @Volatile
     private var audioRunning = false
+    @Volatile
+    private var forceFirstPush = true
+    @Volatile
+    private var lastStandbySnapshotMs = 0L
     private var curWidth = 0
     private var curHeight = 0
     private var curDpi = 160
@@ -74,13 +86,22 @@ class RemoventHostService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopProjectionAndHost()
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopProjectionAndHost()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_KICK -> {
+                NativeBridge.nativeHostKickController()
+                activePeerName = null
+                refreshNotification()
+                RemoventQuickSettingsService.requestUpdate(this)
+                return START_NOT_STICKY
+            }
         }
 
-        val notification = buildNotification()
+        val notification = buildNotification(null)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         } else {
@@ -99,6 +120,7 @@ class RemoventHostService : Service() {
             return START_NOT_STICKY
         }
         val hostConfigJson = intent?.getStringExtra(EXTRA_HOST_CONFIG) ?: return START_NOT_STICKY
+        acquireLocks()
         startProjection(resultCode, data)
         val err = NativeBridge.nativeHostStart(hostConfigJson, hostBridge)
         if (!err.isNullOrBlank()) {
@@ -107,7 +129,10 @@ class RemoventHostService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        acquireWakeLock()
+        isRunning = true
+        activePeerName = null
+        refreshNotification()
+        RemoventQuickSettingsService.requestUpdate(this)
         hostListener?.onHostStarted()
         return START_NOT_STICKY
     }
@@ -137,6 +162,7 @@ class RemoventHostService : Service() {
         curWidth = w
         curHeight = h
         curDpi = dpi
+        forceFirstPush = true
         startEpochUs = System.nanoTime() / 1000L
         NativeBridge.nativeHostUpdateDisplay(w, h, dpi, currentRefreshRate())
         NativeBridge.nativeHostSetPermissions(true, RemoventAccessibilityService.isEnabled(this))
@@ -166,6 +192,7 @@ class RemoventHostService : Service() {
         curWidth = w
         curHeight = h
         curDpi = dpi
+        forceFirstPush = true
         NativeBridge.nativeHostUpdateDisplay(w, h, dpi, currentRefreshRate())
         val nextReader = createImageReader(w, h, handler)
         val oldReader = imageReader
@@ -174,7 +201,6 @@ class RemoventHostService : Service() {
         imageReader = nextReader
         oldReader?.setOnImageAvailableListener(null, null)
         oldReader?.close()
-        // Re-assert MediaProjection reference stays retained by instance field.
         check(proj === mediaProjection)
     }
 
@@ -187,6 +213,11 @@ class RemoventHostService : Service() {
                     null
                 } ?: return@setOnImageAvailableListener
                 try {
+                    val active = NativeBridge.nativeHostIsCaptureActive()
+                    val nowMs = SystemClock.elapsedRealtime()
+                    if (!active && !forceFirstPush && nowMs - lastStandbySnapshotMs < 2000L) {
+                        return@setOnImageAvailableListener
+                    }
                     val plane = img.planes.firstOrNull() ?: return@setOnImageAvailableListener
                     val width = img.width
                     val height = img.height
@@ -214,8 +245,12 @@ class RemoventHostService : Service() {
                         latestSnapshotW = width
                         latestSnapshotH = height
                     }
-                    val ptsUs = (System.nanoTime() / 1000L) - startEpochUs
-                    NativeBridge.nativeHostPushVideoFrame(latestPackedRgba, width, height, ptsUs)
+                    lastStandbySnapshotMs = nowMs
+                    if (active || forceFirstPush) {
+                        forceFirstPush = false
+                        val ptsUs = (System.nanoTime() / 1000L) - startEpochUs
+                        NativeBridge.nativeHostPushVideoFrame(latestPackedRgba, width, height, ptsUs)
+                    }
                 } finally {
                     img.close()
                 }
@@ -256,17 +291,23 @@ class RemoventHostService : Service() {
         audioThread = Thread({
             val samples = ShortArray(chunkShorts)
             while (audioRunning) {
-                val read = rec.read(samples, 0, chunkShorts, AudioRecord.READ_BLOCKING)
-                if (read > 0) {
+                var offset = 0
+                while (offset < chunkShorts && audioRunning) {
+                    val read = rec.read(samples, offset, chunkShorts - offset, AudioRecord.READ_BLOCKING)
+                    if (read <= 0) break
+                    offset += read
+                }
+                if (offset == chunkShorts && audioRunning && NativeBridge.nativeHostIsCaptureActive()) {
                     val ptsUs = (System.nanoTime() / 1000L) - startEpochUs
-                    val payload = if (read == samples.size) samples else samples.copyOf(read)
-                    NativeBridge.nativeHostPushAudioFrame(payload, ptsUs)
+                    NativeBridge.nativeHostPushAudioFrame(samples, ptsUs)
                 }
             }
         }, "removent-audio-capture").apply { start() }
     }
 
     private fun stopProjectionAndHost() {
+        isRunning = false
+        activePeerName = null
         hasProjectionPermission = false
         NativeBridge.nativeHostSetPermissions(false, RemoventAccessibilityService.isEnabled(this))
         NativeBridge.nativeHostStop()
@@ -274,10 +315,7 @@ class RemoventHostService : Service() {
         audioThread?.join(500)
         audioThread = null
         audioRecord?.run {
-            try {
-                stop()
-            } catch (_: Throwable) {
-            }
+            runCatching { stop() }
             release()
         }
         audioRecord = null
@@ -291,13 +329,13 @@ class RemoventHostService : Service() {
         captureThread?.quitSafely()
         captureThread = null
         captureHandler = null
-        wakeLock?.let { if (it.isHeld) it.release() }
-        wakeLock = null
+        releaseLocks()
         synchronized(latestLock) {
             latestSnapshotBytes = null
             latestSnapshotW = 0
             latestSnapshotH = 0
         }
+        RemoventQuickSettingsService.requestUpdate(this)
         hostListener?.onHostStopped()
     }
 
@@ -321,16 +359,45 @@ class RemoventHostService : Service() {
         return mode.roundToInt().coerceIn(30, 120)
     }
 
-    private fun makeEven(v: Int): Int {
-        val clamped = max(2, v)
-        return clamped and 1.inv()
+    private fun makeEven(v: Int): Int = max(2, v) and 1.inv()
+
+    private fun acquireLocks() {
+        getSystemService(PowerManager::class.java)?.let { pm ->
+            val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Removent:HostSharing")
+            lock.acquire(6 * 60 * 60 * 1000L)
+            wakeLock = lock
+        }
+        applicationContext.getSystemService(WifiManager::class.java)?.let { wifi ->
+            runCatching {
+                val mLock = wifi.createMulticastLock("Removent:HostMdns").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+                multicastLock = mLock
+            }
+            runCatching {
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                val wLock = wifi.createWifiLock(mode, "Removent:HostWifi").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+                wifiLock = wLock
+            }
+        }
     }
 
-    private fun acquireWakeLock() {
-        val pm = getSystemService(PowerManager::class.java) ?: return
-        val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Removent:HostSharing")
-        lock.acquire(6 * 60 * 60 * 1000L)
-        wakeLock = lock
+    private fun releaseLocks() {
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
+        multicastLock?.let { if (it.isHeld) runCatching { it.release() } }
+        multicastLock = null
+        wifiLock?.let { if (it.isHeld) runCatching { it.release() } }
+        wifiLock = null
     }
 
     private fun createNotificationChannel() {
@@ -343,13 +410,61 @@ class RemoventHostService : Service() {
         mgr.createNotificationChannel(ch)
     }
 
-    private fun buildNotification(): Notification {
-        return Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_menu_share)
-            .setContentTitle(getString(R.string.host_notification_title))
+    private fun refreshNotification() {
+        val mgr = getSystemService(NotificationManager::class.java) ?: return
+        mgr.notify(NOTIF_ID, buildNotification(activePeerName))
+    }
+
+    private fun buildNotification(peerName: String?): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            1,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_OPEN_TAB, 1)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, RemoventHostService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val title = if (peerName != null) {
+            getString(R.string.host_notification_connected_title, peerName)
+        } else {
+            getString(R.string.host_notification_title)
+        }
+        val builder = Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle(title)
             .setContentText(getString(R.string.host_notification_text))
+            .setContentIntent(openIntent)
             .setOngoing(true)
-            .build()
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                    getString(R.string.host_stop_sharing),
+                    stopIntent,
+                ).build()
+            )
+        if (peerName != null) {
+            val kickIntent = PendingIntent.getService(
+                this,
+                3,
+                Intent(this, RemoventHostService::class.java).apply { action = ACTION_KICK },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_delete),
+                    getString(R.string.host_disconnect_controller),
+                    kickIntent,
+                ).build()
+            )
+        }
+        return builder.build()
     }
 
     interface Listener {
@@ -364,6 +479,21 @@ class RemoventHostService : Service() {
     private val hostBridge = object {
         @Suppress("unused")
         fun onHostEvent(eventJson: String): String? {
+            runCatching {
+                val obj = JSONObject(eventJson)
+                when (obj.optString("type")) {
+                    "session_started" -> {
+                        activePeerName = obj.optString("peer_name").takeIf { it.isNotBlank() }
+                        refreshNotification()
+                        RemoventQuickSettingsService.requestUpdate(this@RemoventHostService)
+                    }
+                    "session_ended" -> {
+                        activePeerName = null
+                        refreshNotification()
+                        RemoventQuickSettingsService.requestUpdate(this@RemoventHostService)
+                    }
+                }
+            }
             hostListener?.onHostEvent(eventJson)
             return null
         }
@@ -391,18 +521,27 @@ class RemoventHostService : Service() {
 
         @Suppress("unused")
         fun injectKey(payloadJson: String): String? {
-            return RemoventAccessibilityService.injectKeyPayload(this@RemoventHostService, payloadJson)
+            return RemoventAccessibilityService.injectKeyPayload(payloadJson)
         }
     }
 
     companion object {
         const val ACTION_START = "com.alkinum.removent.ACTION_HOST_START"
         const val ACTION_STOP = "com.alkinum.removent.ACTION_HOST_STOP"
+        const val ACTION_KICK = "com.alkinum.removent.ACTION_HOST_KICK"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_HOST_CONFIG = "host_config"
         private const val CHANNEL_ID = "removent_host"
         private const val NOTIF_ID = 41
+
+        @Volatile
+        var isRunning = false
+            private set
+
+        @Volatile
+        var activePeerName: String? = null
+            private set
 
         @Volatile
         var hasProjectionPermission = false

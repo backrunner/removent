@@ -25,6 +25,32 @@ pub fn av1_hardware_support() -> Av1HardwareSupport {
     }
 }
 
+/// Probes Android NDK `AMediaCodec` for hardware HEVC decoder/encoder availability.
+pub fn hevc_hardware_support() -> (bool, bool) {
+    static SUPPORT: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *SUPPORT.get_or_init(|| {
+        let dec = unsafe {
+            let ptr = ndk_sys::AMediaCodec_createDecoderByType(c"video/hevc".as_ptr());
+            if ptr.is_null() {
+                false
+            } else {
+                let _ = ndk_sys::AMediaCodec_delete(ptr);
+                true
+            }
+        };
+        let enc = unsafe {
+            let ptr = ndk_sys::AMediaCodec_createEncoderByType(c"video/hevc".as_ptr());
+            if ptr.is_null() {
+                false
+            } else {
+                let _ = ndk_sys::AMediaCodec_delete(ptr);
+                true
+            }
+        };
+        (dec, enc)
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum VideoError {
     #[error("H264: {0}")]

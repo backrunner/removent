@@ -146,35 +146,63 @@ impl EncoderSession {
         if matrix_status != 0 {
             tracing::warn!(matrix_status, "encoder cannot set explicit BT.709 matrix");
         }
-        // H.264/HEVC hardware defaults favor quality over speed, even with
-        // RealTime enabled. Remote control needs the frame deadline first;
-        // the existing QP ceiling still protects readable screen content.
+        // H.264 High Profile + CABAC and HEVC Main Profile materially improve
+        // screen-text compression efficiency at the same bitrate. Best-effort
+        // so older hardware or constrained decoders never fail session creation.
+        match codec {
+            Codec::H264 => {
+                let _ = s.set_raw_property(
+                    unsafe { videotoolbox::ffi::kVTCompressionPropertyKey_ProfileLevel },
+                    unsafe { videotoolbox::ffi::kVTProfileLevel_H264_High_AutoLevel },
+                );
+                let _ = s.set_raw_property(
+                    unsafe { videotoolbox::ffi::kVTCompressionPropertyKey_H264EntropyMode },
+                    unsafe { videotoolbox::ffi::kVTH264EntropyMode_CABAC },
+                );
+            }
+            Codec::HEVC => {
+                let _ = s.set_raw_property(
+                    unsafe { videotoolbox::ffi::kVTCompressionPropertyKey_ProfileLevel },
+                    unsafe { videotoolbox::ffi::kVTProfileLevel_HEVC_Main_AutoLevel },
+                );
+            }
+            _ => {}
+        }
+        // On macOS 15+, spatial adaptive QP lets the rate controller protect
+        // high-contrast text and fine UI edges within the same bitrate budget.
+        #[cfg(target_os = "macos")]
+        s.enable_spatial_adaptive_qp();
+        // Favor compression efficiency at ordinary/WAN refresh rates (<= 60 Hz)
+        // and switch to speed priority at high refresh (> 60 Hz) or when encode
+        // load approaches the frame deadline.
+        let speed_priority = fps > 60;
         if let Err(error) = s.set_bool_property(
             unsafe {
                 videotoolbox::ffi::kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality
             },
-            true,
+            speed_priority,
         ) {
             tracing::debug!(%error, "encoder has no speed-priority option");
         }
         s.set_i32_property(
             unsafe { videotoolbox::ffi::kVTCompressionPropertyKey_AverageBitRate },
-            (bitrate_kbps * 1000) as i32,
+            (bitrate_kbps.saturating_mul(1000)).min(i32::MAX as u32) as i32,
         )?;
+        s.set_data_rate_limits(bitrate_kbps);
         s.set_f64_property(
             unsafe { videotoolbox::ffi::kVTCompressionPropertyKey_ExpectedFrameRate },
-            f64::from(fps),
+            f64::from(fps.max(1)),
         )?;
         // Over a reliable QUIC stream (with explicit KeyframeRequest on demand),
-        // a 10-second GOP avoids periodic 2s IDR spikes and substantially
-        // improves compression efficiency on cellular and WAN links.
+        // a 60-second GOP eliminates periodic IDR spikes on WAN links while
+        // keeping decoder recovery instant via KeyframeRequest.
         s.set_i32_property(
             unsafe { videotoolbox::ffi::kVTCompressionPropertyKey_MaxKeyFrameInterval },
-            i32::from(fps) * 10,
+            i32::from(fps.max(1)).saturating_mul(60),
         )?;
         let _ = s.set_f64_property(
             unsafe { videotoolbox::ffi::kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration },
-            10.0,
+            60.0,
         );
         // Apple allows the encoder to drop frames to satisfy this quality
         // bound. Older hardware/modes may not implement the optional property.
@@ -201,6 +229,65 @@ impl EncoderSession {
             "VideoToolbox encoder ready"
         );
         Ok(s)
+    }
+
+    pub(super) fn set_raw_property(
+        &self,
+        key: videotoolbox::ffi::CFStringRef,
+        value: videotoolbox::ffi::CFStringRef,
+    ) -> Result<(), VideoError> {
+        let status =
+            unsafe { videotoolbox::ffi::VTSessionSetProperty(self.session, key, value.cast()) };
+        if status != 0 {
+            return Err(VideoError::CoreMedia(status));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn enable_spatial_adaptive_qp(&self) {
+        // Resolve dynamically so binaries targeting macOS 13/14 load cleanly
+        // while macOS 15+ benefits from per-macroblock spatial QP modulation.
+        // kVTQPModulationLevel_Default = -1 per VTCompressionProperties.h.
+        const RTLD_DEFAULT: *mut c_void = -2_isize as *mut c_void;
+        unsafe extern "C" {
+            fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+        }
+        let ptr = unsafe {
+            dlsym(
+                RTLD_DEFAULT,
+                c"kVTCompressionPropertyKey_SpatialAdaptiveQPLevel".as_ptr(),
+            )
+        };
+        if ptr.is_null() {
+            return;
+        }
+        let key = unsafe { *ptr.cast::<videotoolbox::ffi::CFStringRef>() };
+        if !key.is_null()
+            && let Err(error) = self.set_i32_property(key, -1)
+        {
+            tracing::debug!(%error, "encoder rejected spatial adaptive QP");
+        }
+    }
+
+    /// Cap short-window bursts at 1.5x target bitrate (floored at 128 KiB/s so
+    /// low-bitrate keyframes are never starved). Prevents scene cuts from
+    /// overflowing narrow WAN/relay queues without causing VBR undershoot.
+    pub(super) fn set_data_rate_limits(&self, bitrate_kbps: u32) {
+        let bytes_per_sec = (i64::from(bitrate_kbps) * 125 * 3 / 2).max(128 * 1024);
+        let bytes = apple_cf::cf::CFNumber::from_i64(bytes_per_sec);
+        let window = apple_cf::cf::CFNumber::from_f64(1.0);
+        let limits = apple_cf::cf::CFArray::from_values(&[&bytes, &window]);
+        let status = unsafe {
+            videotoolbox::ffi::VTSessionSetProperty(
+                self.session,
+                videotoolbox::ffi::kVTCompressionPropertyKey_DataRateLimits,
+                limits.as_ptr().cast_const().cast(),
+            )
+        };
+        if status != 0 {
+            tracing::debug!(status, bitrate_kbps, "encoder rejected DataRateLimits");
+        }
     }
 
     pub(super) fn set_bool_property(
@@ -384,6 +471,10 @@ pub struct VideoEncoder {
     pub(super) codec: removent_proto::CodecId,
     pub(super) width: usize,
     pub(super) height: usize,
+    pub(super) bitrate_kbps: u32,
+    pub(super) expected_fps: f64,
+    pub(super) max_frame_qp: i32,
+    pub(super) speed_priority: bool,
     pub(super) param_sets: Option<Vec<Vec<u8>>>,
     pub(super) force_keyframe_pending: bool,
     pub(super) surface: Option<IOSurface>,
@@ -421,6 +512,10 @@ impl VideoEncoder {
             codec,
             width,
             height,
+            bitrate_kbps,
+            expected_fps: f64::from(fps.max(1)),
+            max_frame_qp: SCREEN_MAX_FRAME_QP,
+            speed_priority: fps > 60,
             param_sets: None,
             force_keyframe_pending: false,
             surface: None,
@@ -467,13 +562,92 @@ impl VideoEncoder {
 
     /// Adjusts the target bitrate at runtime (used by adaptive rate control).
     pub fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<(), VideoError> {
-        if let Some(av1) = self.av1.as_mut() {
-            return av1.set_bitrate_kbps(kbps);
+        let kbps = kbps.max(1);
+        if kbps == self.bitrate_kbps {
+            return Ok(());
         }
-        self.session.as_ref().expect("VT session").set_i32_property(
+        if let Some(av1) = self.av1.as_mut() {
+            av1.set_bitrate_kbps(kbps)?;
+            self.bitrate_kbps = kbps;
+            return Ok(());
+        }
+        let session = self.session.as_ref().expect("VT session");
+        session.set_i32_property(
             unsafe { videotoolbox::ffi::kVTCompressionPropertyKey_AverageBitRate },
-            (kbps * 1000) as i32,
-        )
+            (kbps.saturating_mul(1000)).min(i32::MAX as u32) as i32,
+        )?;
+        session.set_data_rate_limits(kbps);
+        self.bitrate_kbps = kbps;
+        Ok(())
+    }
+
+    /// Updates the expected frame rate without rebuilding the encoder session
+    /// or breaking inter-frame references (used by VRR and adaptive pacing).
+    pub fn set_expected_frame_rate(&mut self, fps: f64) -> Result<(), VideoError> {
+        let fps = fps.clamp(1.0, f64::from(removent_proto::MAX_VIDEO_FPS));
+        if (fps - self.expected_fps).abs() < 0.25 {
+            return Ok(());
+        }
+        self.expected_fps = fps;
+        let Some(session) = self.session.as_ref() else {
+            return Ok(());
+        };
+        let _ = session.set_f64_property(
+            unsafe { videotoolbox::ffi::kVTCompressionPropertyKey_ExpectedFrameRate },
+            fps,
+        );
+        let _ = session.set_i32_property(
+            unsafe { videotoolbox::ffi::kVTCompressionPropertyKey_MaxKeyFrameInterval },
+            ((fps.round() as i32).max(1)).saturating_mul(60),
+        );
+        Ok(())
+    }
+
+    /// Dynamically updates the maximum allowed frame QP (e.g. tighter QP for
+    /// post-motion settle refinement, looser QP during fast WAN scrolling).
+    pub fn set_max_frame_qp(&mut self, max_qp: i32) -> Result<(), VideoError> {
+        let max_qp = max_qp.clamp(16, 40);
+        if max_qp == self.max_frame_qp {
+            return Ok(());
+        }
+        let Some(session) = self.session.as_ref() else {
+            return Ok(());
+        };
+        if !session.quality_ceiling_supported {
+            return Ok(());
+        }
+        if session
+            .set_i32_property(
+                unsafe { cm::kVTCompressionPropertyKey_MaxAllowedFrameQP.cast() },
+                max_qp,
+            )
+            .is_ok()
+        {
+            self.max_frame_qp = max_qp;
+        }
+        Ok(())
+    }
+
+    /// Switches between quality-priority (WAN / <=60 Hz) and speed-priority
+    /// (high refresh or heavy encode load) without rebuilding the session.
+    pub fn set_speed_priority(&mut self, prefer_speed: bool) {
+        if prefer_speed == self.speed_priority {
+            return;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        if session
+            .set_bool_property(
+                unsafe {
+                    videotoolbox::ffi::kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality
+                },
+                prefer_speed,
+            )
+            .is_ok()
+        {
+            self.speed_priority = prefer_speed;
+        }
     }
 
     /// Flushes delayed software AV1 packets at end of stream. VideoToolbox

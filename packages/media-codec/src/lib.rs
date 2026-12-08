@@ -16,6 +16,17 @@ pub mod video;
 #[path = "portable.rs"]
 pub mod video;
 
+/// Limit quantization damage to screen text. A codec guardrail, not a
+/// perceptual guarantee for every font, display scale or chroma pattern.
+pub const SCREEN_MAX_FRAME_QP: i32 = 28;
+/// Tighter quantizer ceiling used for post-motion refinement frames once
+/// screen activity settles.
+pub const SCREEN_REFINEMENT_FRAME_QP: i32 = 20;
+/// Temporarily relaxed quantizer ceiling during high-motion WAN bursts so
+/// resolution and motion stay smooth until a settle refinement frame sharpens
+/// text back to full crispness.
+pub const SCREEN_MOTION_FRAME_QP: i32 = 34;
+
 pub use audio::{Application, AudioDecoder, AudioEncoder, AudioError, FRAME_SAMPLES_PER_CHANNEL};
 pub use video::{
     AV1_CODEC_TYPE, Av1HardwareSupport, DecodedBgra, EncodedVideoFrame, VideoDecoder, VideoEncoder,

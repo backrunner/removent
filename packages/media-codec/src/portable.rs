@@ -114,8 +114,15 @@ impl VideoEncoder {
     fn new_h264(bitrate: u32, fps: u8) -> Result<openh264::encoder::Encoder, VideoError> {
         use openh264::encoder::*;
         let config = EncoderConfig::new()
+            .usage_type(UsageType::ScreenContentRealTime)
             .bitrate(BitRate::from_bps(bitrate.saturating_mul(1000)))
-            .max_frame_rate(FrameRate::from_hz(fps as f32));
+            .max_frame_rate(FrameRate::from_hz(f32::from(fps.max(1))))
+            .profile(Profile::High)
+            .qp(QpRange::new(10, 34))
+            .intra_frame_period(IntraFramePeriod::from_num_frames(
+                u32::from(fps.max(1)).saturating_mul(60),
+            ))
+            .vui(VuiConfig::bt709());
         Ok(Encoder::with_api_config(
             openh264::OpenH264API::from_source(),
             config,
@@ -146,7 +153,9 @@ impl VideoEncoder {
     }
     pub fn set_bitrate_kbps(&mut self, bitrate: u32) -> Result<(), VideoError> {
         if let Some(e) = &mut self.av1 {
-            return e.set_bitrate_kbps(bitrate);
+            e.set_bitrate_kbps(bitrate)?;
+            self.bitrate = bitrate;
+            return Ok(());
         }
         if bitrate != self.bitrate {
             self.h264.as_mut().unwrap().encoder = Self::new_h264(bitrate, self.fps)?;
@@ -154,6 +163,17 @@ impl VideoEncoder {
         }
         Ok(())
     }
+
+    pub fn set_expected_frame_rate(&mut self, fps: f64) -> Result<(), VideoError> {
+        self.fps = (fps.round() as u8).clamp(1, removent_proto::MAX_VIDEO_FPS);
+        Ok(())
+    }
+
+    pub fn set_max_frame_qp(&mut self, _max_qp: i32) -> Result<(), VideoError> {
+        Ok(())
+    }
+
+    pub fn set_speed_priority(&mut self, _prefer_speed: bool) {}
     pub fn flush(&mut self) -> Result<Vec<EncodedVideoFrame>, VideoError> {
         self.av1.as_mut().map_or(Ok(vec![]), |e| e.flush())
     }

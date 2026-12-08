@@ -20,9 +20,7 @@ pub const BGRA_FOURCC: u32 = u32::from_be_bytes(*b"BGRA");
 /// used for media today; this constant remains useful for hardware probes.
 pub const AV1_CODEC_TYPE: u32 = u32::from_be_bytes(*b"av01");
 const TIMESCALE_US: i32 = 1_000_000;
-/// Limit quantization damage to screen text. A codec guardrail, not a
-/// perceptual guarantee for every font, display scale or chroma pattern.
-pub const SCREEN_MAX_FRAME_QP: i32 = 28;
+pub use crate::{SCREEN_MAX_FRAME_QP, SCREEN_MOTION_FRAME_QP, SCREEN_REFINEMENT_FRAME_QP};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Av1HardwareSupport {

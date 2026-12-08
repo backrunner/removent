@@ -193,3 +193,81 @@ fn p010_video_range_maps_neutral_black_and_white_with_padding() {
         ]
     );
 }
+
+#[test]
+fn hot_vrr_rate_fps_qp_and_speed_updates_preserve_inter_frame_decoding() {
+    for codec in [removent_proto::CodecId::H264, removent_proto::CodecId::Hevc] {
+        let (width, height) = (320, 240);
+        let mut encoder = VideoEncoder::new(codec, width, height, 4000, 60).unwrap();
+        let make = |shift: u8| -> Vec<u8> {
+            (0..width * height)
+                .flat_map(|i| {
+                    [
+                        ((i % width) as u8).wrapping_add(shift),
+                        ((i / width) as u8).wrapping_add(shift),
+                        160,
+                        255,
+                    ]
+                })
+                .collect()
+        };
+        let first = encoder.encode_bgra(&make(0), 0).unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].keyframe);
+        let (tx, rx) = mpsc::channel();
+        let decoder = VideoDecoder::with_output(
+            codec,
+            width,
+            height,
+            encoder.parameter_sets().unwrap(),
+            move |frame| {
+                let _ = tx.send(frame);
+            },
+        )
+        .unwrap();
+        decoder.decode_annexb(&first[0].data, first[0].pts_us).unwrap();
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap()
+                .pts_us,
+            0
+        );
+
+        // Hot-adjust expected FPS, bitrate, QP, and speed priority without rebuilding.
+        encoder.set_expected_frame_rate(15.0).unwrap();
+        encoder.set_bitrate_kbps(1500).unwrap();
+        encoder.set_max_frame_qp(SCREEN_REFINEMENT_FRAME_QP).unwrap();
+        encoder.set_speed_priority(false);
+        let refined = encoder.encode_bgra(&make(4), 66_667).unwrap();
+        assert_eq!(refined.len(), 1);
+        assert!(
+            !refined[0].keyframe,
+            "hot VRR tuning must not force a redundant IDR"
+        );
+        decoder
+            .decode_annexb(&refined[0].data, refined[0].pts_us)
+            .unwrap();
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap()
+                .pts_us,
+            66_667
+        );
+
+        // Raise FPS and relax QP for motion burst, then decode seamlessly.
+        encoder.set_expected_frame_rate(60.0).unwrap();
+        encoder.set_bitrate_kbps(6000).unwrap();
+        encoder.set_max_frame_qp(SCREEN_MOTION_FRAME_QP).unwrap();
+        encoder.set_speed_priority(true);
+        let burst = encoder.encode_bgra(&make(12), 83_333).unwrap();
+        assert_eq!(burst.len(), 1);
+        assert!(!burst[0].keyframe);
+        decoder.decode_annexb(&burst[0].data, burst[0].pts_us).unwrap();
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap()
+                .pts_us,
+            83_333
+        );
+    }
+}

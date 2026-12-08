@@ -50,7 +50,7 @@ impl Av1Encoder {
         // base quantizer. Its 0..255 scale is different from H.264/HEVC QP.
         enc.quantizer = 100;
         enc.min_key_frame_interval = u64::from(fps.max(1));
-        enc.max_key_frame_interval = u64::from(fps.max(1)).saturating_mul(2);
+        enc.max_key_frame_interval = u64::from(fps.max(1)).saturating_mul(10);
         let threads = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(8);

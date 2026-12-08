@@ -641,4 +641,159 @@ final class ControllerTests: XCTestCase {
         XCTAssertTrue(model.ready)
         XCTAssertFalse(model.recovering)
     }
+
+    func testTwoFingerScrollLocksAndNeverHijacksIntoZoom() {
+        final class Token {}
+        let tokens = [Token(), Token()]
+        let f1 = ObjectIdentifier(tokens[0]), f2 = ObjectIdentifier(tokens[1])
+        defer { _ = tokens }
+        var arbiter = RemoteTouchArbiter()
+
+        // Start two fingers 50pt apart while already zoomed in at 2.0x (both zoom-in & zoom-out allowed).
+        XCTAssertTrue(arbiter.touchesBegan(
+            active: [TouchPointSample(id: f1, location: CGPoint(x: 100, y: 200)),
+                     TouchPointSample(id: f2, location: CGPoint(x: 150, y: 200))],
+            at: 0
+        ).isEmpty)
+
+        // Slide both fingers downward together while naturally widening by 6pt.
+        let lockActions = arbiter.touchesMoved(
+            active: [TouchPointSample(id: f1, location: CGPoint(x: 97, y: 184)),
+                     TouchPointSample(id: f2, location: CGPoint(x: 153, y: 184))],
+            at: 0.03, zoomScale: 2.0
+        )
+        XCTAssertEqual(arbiter.phase, .twoScroll)
+        XCTAssertTrue(lockActions.contains { if case .scrollBegan = $0 { return true }; return false })
+        XCTAssertFalse(lockActions.contains { if case .zoomBegan = $0 { return true }; return false })
+
+        // Even if finger spacing drifts significantly mid-scroll, zoom must NOT hijack.
+        let midActions = arbiter.touchesMoved(
+            active: [TouchPointSample(id: f1, location: CGPoint(x: 75, y: 150)),
+                     TouchPointSample(id: f2, location: CGPoint(x: 175, y: 150))],
+            at: 0.08, zoomScale: 2.0
+        )
+        XCTAssertEqual(arbiter.phase, .twoScroll)
+        XCTAssertTrue(midActions.contains { if case .scrollChanged = $0 { return true }; return false })
+        XCTAssertFalse(midActions.contains { if case .zoomBegan = $0 { return true }; return false })
+
+        // Lifting one finger slightly early ends scroll and absorbs remaining lift without cursor movement.
+        let liftOne = arbiter.touchesEnded(
+            remaining: [TouchPointSample(id: f1, location: CGPoint(x: 75, y: 150))],
+            at: 0.12
+        )
+        XCTAssertEqual(liftOne, [.scrollEnded])
+        XCTAssertEqual(arbiter.phase, .absorbingLift)
+        XCTAssertTrue(arbiter.touchesMoved(
+            active: [TouchPointSample(id: f1, location: CGPoint(x: 95, y: 165))],
+            at: 0.14, zoomScale: 2.0
+        ).isEmpty)
+        XCTAssertTrue(arbiter.touchesEnded(remaining: [], at: 0.16).isEmpty)
+        XCTAssertEqual(arbiter.phase, .idle)
+    }
+
+    func testPinchToZoomNeverLeaksScrollEvents() {
+        final class Token {}
+        let tokens = [Token(), Token()]
+        let f1 = ObjectIdentifier(tokens[0]), f2 = ObjectIdentifier(tokens[1])
+        defer { _ = tokens }
+        var arbiter = RemoteTouchArbiter()
+
+        // Symmetric spread at 1.0x
+        _ = arbiter.touchesBegan(
+            active: [TouchPointSample(id: f1, location: CGPoint(x: 170, y: 300)),
+                     TouchPointSample(id: f2, location: CGPoint(x: 230, y: 300))],
+            at: 0
+        )
+        let spread = arbiter.touchesMoved(
+            active: [TouchPointSample(id: f1, location: CGPoint(x: 155, y: 300)),
+                     TouchPointSample(id: f2, location: CGPoint(x: 245, y: 300))],
+            at: 0.04, zoomScale: 1.0
+        )
+        XCTAssertEqual(arbiter.phase, .twoZoom)
+        XCTAssertTrue(spread.contains { if case .zoomBegan = $0 { return true }; return false })
+        XCTAssertTrue(spread.contains { if case let .zoomChanged(scale, _) = $0 { return scale > 1.0 }; return false })
+        XCTAssertFalse(spread.contains { if case .scrollBegan = $0 { return true }; return false })
+        XCTAssertEqual(arbiter.touchesEnded(remaining: [], at: 0.10), [.zoomEnded])
+
+        // Thumb-anchored pinch-out from 2.0x (one finger stationary, other pulls inward)
+        _ = arbiter.touchesBegan(
+            active: [TouchPointSample(id: f1, location: CGPoint(x: 100, y: 300)),
+                     TouchPointSample(id: f2, location: CGPoint(x: 200, y: 300))],
+            at: 1.0
+        )
+        let pinchOut = arbiter.touchesMoved(
+            active: [TouchPointSample(id: f1, location: CGPoint(x: 100, y: 300)),
+                     TouchPointSample(id: f2, location: CGPoint(x: 170, y: 300))],
+            at: 1.05, zoomScale: 2.0
+        )
+        XCTAssertEqual(arbiter.phase, .twoZoom)
+        XCTAssertTrue(pinchOut.contains { if case let .zoomChanged(scale, _) = $0 { return scale < 1.0 }; return false })
+        XCTAssertFalse(pinchOut.contains { if case .scrollBegan = $0 { return true }; return false })
+        XCTAssertEqual(arbiter.touchesEnded(remaining: [], at: 1.10), [.zoomEnded])
+    }
+
+    func testStaggeredTwoFingerAndThreeFingerHandoffsAvoidCursorConflicts() {
+        final class Token {}
+        let tokens = [Token(), Token(), Token()]
+        let f1 = ObjectIdentifier(tokens[0]), f2 = ObjectIdentifier(tokens[1]), f3 = ObjectIdentifier(tokens[2])
+        defer { _ = tokens }
+        var arbiter = RemoteTouchArbiter()
+
+        // Staggered 2-finger landing: finger 1 nudges 10pt in 40ms before finger 2 lands -> revert nudge!
+        _ = arbiter.touchesBegan(active: [TouchPointSample(id: f1, location: CGPoint(x: 100, y: 200))], at: 0)
+        let nudge = arbiter.touchesMoved(
+            active: [TouchPointSample(id: f1, location: CGPoint(x: 110, y: 200))],
+            at: 0.03, zoomScale: 1.0
+        )
+        XCTAssertTrue(nudge.contains(.cursorPanBegan))
+        let handoff = arbiter.touchesBegan(
+            active: [TouchPointSample(id: f1, location: CGPoint(x: 110, y: 200)),
+                     TouchPointSample(id: f2, location: CGPoint(x: 160, y: 200))],
+            at: 0.05
+        )
+        XCTAssertEqual(handoff, [.cursorPanReverted])
+        XCTAssertEqual(arbiter.phase, .twoUndecided)
+
+        // Finger 3 lands -> clean transition to 3-finger viewport pan with zero scroll/zoom leak.
+        XCTAssertTrue(arbiter.touchesBegan(
+            active: [TouchPointSample(id: f1, location: CGPoint(x: 110, y: 200)),
+                     TouchPointSample(id: f2, location: CGPoint(x: 160, y: 200)),
+                     TouchPointSample(id: f3, location: CGPoint(x: 210, y: 200))],
+            at: 0.07
+        ).isEmpty)
+        XCTAssertEqual(arbiter.phase, .threePan)
+        let pan = arbiter.touchesMoved(
+            active: [TouchPointSample(id: f1, location: CGPoint(x: 130, y: 210)),
+                     TouchPointSample(id: f2, location: CGPoint(x: 180, y: 210)),
+                     TouchPointSample(id: f3, location: CGPoint(x: 230, y: 210))],
+            at: 0.10, zoomScale: 2.0
+        )
+        XCTAssertEqual(pan, [.viewportPanChanged(delta: CGPoint(x: 20, y: 10))])
+        XCTAssertEqual(
+            arbiter.touchesEnded(remaining: [TouchPointSample(id: f1, location: CGPoint(x: 130, y: 210))], at: 0.12),
+            [.viewportPanEnded]
+        )
+        XCTAssertEqual(arbiter.phase, .absorbingLift)
+        XCTAssertTrue(arbiter.touchesEnded(remaining: [], at: 0.14).isEmpty)
+
+        // Deliberate 1-finger cursor glide followed by dropping 2nd finger preserves cursor and scrolls.
+        _ = arbiter.touchesBegan(active: [TouchPointSample(id: f1, location: CGPoint(x: 100, y: 100))], at: 2.0)
+        _ = arbiter.touchesMoved(active: [TouchPointSample(id: f1, location: CGPoint(x: 140, y: 100))], at: 2.2, zoomScale: 1.0)
+        let keepCursor = arbiter.touchesBegan(
+            active: [TouchPointSample(id: f1, location: CGPoint(x: 140, y: 100)),
+                     TouchPointSample(id: f2, location: CGPoint(x: 190, y: 100))],
+            at: 2.25
+        )
+        XCTAssertEqual(keepCursor, [.cursorPanEnded])
+        XCTAssertEqual(arbiter.phase, .twoUndecided)
+
+        // Slight inward squeeze at zoomScale 1.0 while sliding still scrolls cleanly.
+        let scrollAtMinZoom = arbiter.touchesMoved(
+            active: [TouchPointSample(id: f1, location: CGPoint(x: 144, y: 118)),
+                     TouchPointSample(id: f2, location: CGPoint(x: 186, y: 118))],
+            at: 2.30, zoomScale: 1.0
+        )
+        XCTAssertEqual(arbiter.phase, .twoScroll)
+        XCTAssertTrue(scrollAtMinZoom.contains { if case .scrollBegan = $0 { return true }; return false })
+    }
 }

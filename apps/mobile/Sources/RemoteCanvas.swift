@@ -1,8 +1,6 @@
 import SwiftUI
 import UIKit
-import Metal
 import CoreVideo
-import CoreImage
 
 struct RemoteCanvas: UIViewRepresentable {
     let model: ControllerModel
@@ -64,6 +62,7 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
     var touchMode: TouchMode = .direct {
         didSet {
             guard oldValue != touchMode else { return }
+            touchGesture.cancelActiveGesture()
             releaseDrag()
             updateCursor()
             syncTouchOverlay()
@@ -93,12 +92,12 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
     private var remoteCursorHidden = false
     // Store a fraction of the desktop so an adaptive stream resize keeps the target.
     private var cursorPosition = CGPoint(x: 0.5, y: 0.5)
-    private var previousDragLocation = CGPoint.zero
-    private let pinch = UIPinchGestureRecognizer()
+    private var savedCursorBeforePan: CGPoint?
+    private var savedOffsetBeforePan: CGPoint?
+    private lazy var touchGesture = RemoteTouchGestureRecognizer(coordinateSpaceView: self)
     private var pinchAnchor = CGPoint.zero
     private var initialZoom: CGFloat = 1
     private let mousePress = UILongPressGestureRecognizer()
-    private let wheelPan = UIPanGestureRecognizer()
     private var wheelActive = false
     let keyboard = RemoteKeyboard()
     private let scroll = UIScrollView()
@@ -113,7 +112,9 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         guard value != connected else { return }
         connected = value
         if !value {
+            touchGesture.cancelActiveGesture()
             dragging = false; lastDragPoint = nil; wheelActive = false
+            savedCursorBeforePan = nil; savedOffsetBeforePan = nil
             lastClick = nil; centerBeforeTyping = nil; fitsTypingArea = false
             cursorPosition = CGPoint(x: 0.5, y: 0.5); cursor.isHidden = true
             usingDynamicCursor = false; remoteCursorHidden = false
@@ -125,11 +126,14 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
     }
     private func syncTouchOverlay() {
         let active = connected && touchMode == .nativeTouch
-        if !active {
+        if active {
+            touchGesture.cancelActiveGesture()
+        } else {
             nativeOverlay.cancelActiveTouches()
         }
         nativeOverlay.isHidden = !active
-        scroll.panGestureRecognizer.isEnabled = !active
+        scroll.panGestureRecognizer.isEnabled = false
+        touchGesture.isEnabled = !active
     }
 
     override init(frame: CGRect) {
@@ -138,7 +142,9 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         scroll.accessibilityIdentifier = "remoteViewport"
         scroll.delegate = self; scroll.minimumZoomScale = 1; scroll.maximumZoomScale = 4
         scroll.contentInsetAdjustmentBehavior = .never
-        scroll.bounces = false; scroll.bouncesZoom = false; scroll.panGestureRecognizer.minimumNumberOfTouches = 3
+        scroll.bounces = false; scroll.bouncesZoom = false
+        scroll.panGestureRecognizer.isEnabled = false
+        scroll.pinchGestureRecognizer?.isEnabled = false
         scroll.showsHorizontalScrollIndicator = false; scroll.showsVerticalScrollIndicator = false
         addSubview(scroll); scroll.addSubview(image)
         nativeOverlay.imageView = image
@@ -172,40 +178,18 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         keyboard.backspace = { [weak self] in
             self?.model?.key(51, modifiers:self?.modifiers ?? 0)
         }
-        let finger = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        // Local zoom has its own recognizer because the scroll view reserves
-        // its native pan for three fingers. Anchor the desktop under the pinch.
-        scroll.pinchGestureRecognizer?.isEnabled = false
-        pinch.allowedTouchTypes = finger
-        pinch.addTarget(self, action: #selector(zoom(_:)))
-        scroll.addGestureRecognizer(pinch)
+        // Unified direct-touch arbiter eliminates conflicts between cursor movement,
+        // two-finger remote scrolling, pinch zoom, right-click tap, and three-finger pan.
+        touchGesture.zoomMetricsProvider = { [weak self] in
+            guard let self else { return (1, 1, 4) }
+            return (self.scroll.zoomScale, self.scroll.minimumZoomScale, self.scroll.maximumZoomScale)
+        }
+        touchGesture.onActions = { [weak self] actions in
+            self?.handleTouchActions(actions)
+        }
+        scroll.addGestureRecognizer(touchGesture)
+
         let pointer = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
-        let tap = UITapGestureRecognizer(target: self, action: #selector(tap(_:)))
-        tap.allowedTouchTypes = finger
-        scroll.addGestureRecognizer(tap)
-        let right = UITapGestureRecognizer(target: self, action: #selector(rightTap(_:)))
-        right.allowedTouchTypes = finger
-        right.numberOfTouchesRequired = 2
-        scroll.addGestureRecognizer(right)
-        tap.require(toFail: right)
-
-        let hold = UILongPressGestureRecognizer(target: self, action: #selector(drag(_:)))
-        hold.allowedTouchTypes = finger
-        hold.minimumPressDuration = 0.35
-        scroll.addGestureRecognizer(hold)
-        tap.require(toFail: hold)
-        let motion = UIPanGestureRecognizer(target: self, action: #selector(moveFinger(_:)))
-        motion.allowedTouchTypes = finger
-        motion.maximumNumberOfTouches = 1
-        motion.require(toFail: hold)
-        scroll.addGestureRecognizer(motion)
-
-        wheelPan.addTarget(self, action: #selector(wheel(_:)))
-        wheelPan.allowedTouchTypes = finger
-        wheelPan.minimumNumberOfTouches = 2
-        wheelPan.maximumNumberOfTouches = 2
-        wheelPan.delegate = self
-        scroll.addGestureRecognizer(wheelPan)
         image.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hover(_:))))
         mousePress.addTarget(self, action: #selector(mouseDrag(_:)))
         mousePress.allowedTouchTypes = pointer
@@ -344,6 +328,11 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         guard clamp || image.bounds.contains(location) else { return nil }
         return Self.remotePoint(location, imageSize: image.bounds.size, remoteSize: remoteSize)
     }
+    private func point(at locationInSelf: CGPoint, clamp: Bool = false) -> CGPoint? {
+        let location = convert(locationInSelf, to: image)
+        guard clamp || image.bounds.contains(location) else { return nil }
+        return Self.remotePoint(location, imageSize: image.bounds.size, remoteSize: remoteSize)
+    }
     private var cursorPoint: CGPoint? {
         Self.remotePoint(cursorPosition, imageSize: CGSize(width: 1, height: 1), remoteSize: remoteSize)
     }
@@ -418,24 +407,118 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         send(p, buttons: secondary ? 2 : 1, action: secondary ? "RightDown" : "LeftDown")
         send(p, buttons: 0, action: secondary ? "RightUp" : "LeftUp")
     }
-    @objc private func tap(_ gesture: UITapGestureRecognizer) {
-        click(at: touchMode == .trackpad ? cursorPoint : point(gesture), secondary: false)
-    }
-    @objc private func rightTap(_ gesture: UITapGestureRecognizer) {
-        click(at: touchMode == .trackpad ? cursorPoint : point(gesture), secondary: true)
-    }
     @objc private func secondaryClick(_ gesture: UITapGestureRecognizer) {
         click(at: point(gesture), secondary: true)
     }
-    @objc private func moveFinger(_ gesture: UIPanGestureRecognizer) {
-        let delta = gesture.translation(in: self)
-        gesture.setTranslation(.zero, in: self)
-        if touchMode == .trackpad {
-            moveCursor(by: delta)
-            if let p = cursorPoint { send(p, buttons: 0, action: "Moved") }
-        } else if scroll.zoomScale > 1 || typingViewport != nil {
-            panPicture(by: delta)
+    private func handleTouchActions(_ actions: [TouchArbiterAction]) {
+        for action in actions {
+            switch action {
+            case let .tap(location):
+                click(at: touchMode == .trackpad ? cursorPoint : point(at: location), secondary: false)
+            case let .rightTap(location):
+                click(at: touchMode == .trackpad ? cursorPoint : point(at: location), secondary: true)
+            case .cursorPanBegan:
+                savedCursorBeforePan = cursorPosition
+                savedOffsetBeforePan = scroll.contentOffset
+            case let .cursorPanChanged(delta, _):
+                if touchMode == .trackpad {
+                    moveCursor(by: delta)
+                    if let p = cursorPoint { send(p, buttons: 0, action: "Moved") }
+                } else if scroll.zoomScale > 1 || typingViewport != nil {
+                    panPicture(by: delta)
+                }
+            case .cursorPanReverted:
+                if touchMode == .trackpad, let saved = savedCursorBeforePan {
+                    cursorPosition = saved
+                    updateCursor()
+                    if let p = cursorPoint { send(p, buttons: 0, action: "Moved") }
+                } else if let saved = savedOffsetBeforePan {
+                    scroll.contentOffset = saved
+                }
+                savedCursorBeforePan = nil
+                savedOffsetBeforePan = nil
+            case .cursorPanEnded:
+                savedCursorBeforePan = nil
+                savedOffsetBeforePan = nil
+            case let .dragBegan(location):
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                let p = touchMode == .trackpad ? cursorPoint : point(at: location, clamp: false)
+                handleDrag(.began, point: p)
+            case let .dragChanged(delta, location):
+                if touchMode == .trackpad && dragging {
+                    moveCursor(by: delta)
+                }
+                let p = touchMode == .trackpad ? cursorPoint : point(at: location, clamp: dragging)
+                handleDrag(.changed, point: p)
+            case let .dragEnded(location):
+                let p = touchMode == .trackpad ? cursorPoint : point(at: location, clamp: dragging)
+                handleDrag(.ended, point: p)
+            case let .scrollBegan(anchor, delta):
+                if touchMode == .direct, let p = point(at: anchor) {
+                    send(p, buttons: 0, action: "Moved")
+                }
+                model?.input(["kind": "scroll", "dx": -delta.x / 4, "dy": -delta.y / 4, "phase": "Began"])
+                wheelActive = true
+            case let .scrollChanged(delta):
+                model?.input(["kind": "scroll", "dx": -delta.x / 4, "dy": -delta.y / 4,
+                              "phase": wheelActive ? "Changed" : "Began"])
+                wheelActive = true
+            case .scrollEnded:
+                if wheelActive {
+                    model?.input(["kind": "scroll", "dx": 0, "dy": 0, "phase": "Ended"])
+                }
+                wheelActive = false
+            case let .zoomBegan(anchor):
+                guard remoteSize != .zero else { continue }
+                initialZoom = scroll.zoomScale
+                pinchAnchor = convert(anchor, to: image)
+            case let .zoomChanged(scale, centroid):
+                guard remoteSize != .zero else { continue }
+                let targetScale = min(scroll.maximumZoomScale, max(scroll.minimumZoomScale, initialZoom * scale))
+                scroll.setZoomScale(targetScale, animated: false)
+                let anchor = image.convert(pinchAnchor, to: self)
+                panPicture(by: CGPoint(x: centroid.x - anchor.x, y: centroid.y - anchor.y))
+            case .zoomEnded:
+                if scroll.zoomScale < 1.03 {
+                    scroll.setZoomScale(1, animated: false)
+                    centerImage()
+                }
+                keepTrackpadCursorInViewportIfNeeded()
+            case let .viewportPanChanged(delta):
+                if scroll.zoomScale > 1 || typingViewport != nil {
+                    panPicture(by: delta)
+                }
+            case .viewportPanEnded:
+                keepTrackpadCursorInViewportIfNeeded()
+            }
         }
+    }
+    private func keepTrackpadCursorInViewportIfNeeded() {
+        guard connected, touchMode == .trackpad, remoteSize != .zero,
+              scroll.zoomScale > 1.01, !scroll.isHidden,
+              image.bounds.width > 0, image.bounds.height > 0 else { return }
+        let imageFrameInSelf = image.convert(image.bounds, to: self)
+        let visible = scroll.frame.intersection(imageFrameInSelf)
+        guard visible.width > 2, visible.height > 2 else { return }
+        let tip = image.convert(CGPoint(x: cursorPosition.x * image.bounds.width,
+                                        y: cursorPosition.y * image.bounds.height), to: self)
+        let checkMarginX = min(16, visible.width / 4)
+        let checkMarginY = min(16, visible.height / 4)
+        guard !visible.insetBy(dx: checkMarginX, dy: checkMarginY).contains(tip) else { return }
+        let targetInsetX = min(24, visible.width / 4)
+        let targetInsetY = min(24, visible.height / 4)
+        let targetRect = visible.insetBy(dx: targetInsetX, dy: targetInsetY)
+        let clampedSelf = CGPoint(
+            x: min(max(tip.x, targetRect.minX), targetRect.maxX),
+            y: min(max(tip.y, targetRect.minY), targetRect.maxY)
+        )
+        let clampedInImage = convert(clampedSelf, to: image)
+        cursorPosition = CGPoint(
+            x: min(1, max(0, clampedInImage.x / image.bounds.width)),
+            y: min(1, max(0, clampedInImage.y / image.bounds.height))
+        )
+        updateCursor()
+        if let p = cursorPoint { send(p, buttons: 0, action: "Moved") }
     }
     private func panPicture(by delta: CGPoint) {
         let inset = scroll.contentInset
@@ -443,34 +526,10 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         let y = min(scroll.contentSize.height - scroll.bounds.height + inset.bottom, scroll.contentOffset.y - delta.y)
         scroll.contentOffset = CGPoint(x: max(-inset.left, x), y: max(-inset.top, y))
     }
-    @objc private func zoom(_ gesture: UIPinchGestureRecognizer) {
-        guard remoteSize != .zero else { return }
-        switch gesture.state {
-        case .began:
-            initialZoom = scroll.zoomScale
-            pinchAnchor = gesture.location(in: image)
-        case .changed:
-            let scale = min(scroll.maximumZoomScale, max(scroll.minimumZoomScale, initialZoom * gesture.scale))
-            scroll.setZoomScale(scale, animated: false)
-            let anchor = image.convert(pinchAnchor, to: self)
-            let fingers = gesture.location(in: self)
-            panPicture(by: CGPoint(x: fingers.x - anchor.x, y: fingers.y - anchor.y))
-        default: break
-        }
-    }
     private func releaseDrag() {
         if dragging, let p = lastDragPoint { send(p, buttons: 0, action: "LeftUp") }
         dragging = false
         lastDragPoint = nil
-    }
-    @objc private func drag(_ gesture: UILongPressGestureRecognizer) {
-        let location = gesture.location(in: self)
-        if touchMode == .trackpad && dragging && gesture.state == .changed {
-            moveCursor(by: CGPoint(x: location.x - previousDragLocation.x, y: location.y - previousDragLocation.y))
-        }
-        previousDragLocation = location
-        let p = touchMode == .trackpad ? cursorPoint : point(gesture, clamp: dragging)
-        handleDrag(gesture.state, point: p)
     }
     @objc private func mouseDrag(_ gesture: UILongPressGestureRecognizer) {
         handleDrag(gesture.state, point: point(gesture, clamp: dragging))
@@ -492,134 +551,10 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive event: UIEvent) -> Bool {
         gestureRecognizer != mousePress || event.buttonMask == .primary
     }
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        gestureRecognizer == wheelPan && other == pinch
-    }
-    @objc private func wheel(_ gesture: UIPanGestureRecognizer) {
-        let delta = gesture.translation(in: self)
-        gesture.setTranslation(.zero, in: self)
-        let pinching = pinch.state == .began || pinch.state == .changed
-        if gesture.state == .ended || gesture.state == .cancelled || pinching {
-            if wheelActive { model?.input(["kind": "scroll", "dx": 0, "dy": 0, "phase": "Ended"]) }
-            wheelActive = false
-        } else if gesture.state == .began || gesture.state == .changed {
-            model?.input(["kind": "scroll", "dx": -delta.x / 4, "dy": -delta.y / 4,
-                          "phase": wheelActive ? "Changed" : "Began"])
-            wheelActive = true
-        }
-    }
     @objc private func hover(_ gesture: UIHoverGestureRecognizer) {
         guard !dragging, let p = point(gesture), remoteSize != .zero else { return }
         cursorPosition = CGPoint(x: p.x / remoteSize.width, y: p.y / remoteSize.height)
         updateCursor()
         send(p, buttons: 0, action: "Moved")
-    }
-}
-
-/// Direct BGRA video presentation, keeping decoder surfaces on the GPU path.
-// Immutable CoreVideo references may be retained/released on Metal's completion
-// queue; their contents are never mutated by the presentation layer.
-private final class VideoResources: @unchecked Sendable {
-    let buffer: CVPixelBuffer
-    let texture: CVMetalTexture
-    init(_ buffer: CVPixelBuffer, _ texture: CVMetalTexture) {
-        self.buffer = buffer; self.texture = texture
-    }
-}
-
-/// The UIImage child remains available for CPU codecs and VNC/RDP.
-@MainActor
-private final class RemoteVideoView: UIView {
-    private let fallback = UIImageView()
-    private let video = CAMetalLayer()
-    private let device = MTLCreateSystemDefaultDevice()
-    private var queue: MTLCommandQueue?
-    private var cache: CVMetalTextureCache?
-    private var pipeline: MTLRenderPipelineState?
-    private let inFlight = DispatchSemaphore(value:2)
-    private let fallbackContext = CIContext()
-    var image: UIImage? {
-        get { fallback.image }
-        set { fallback.image = newValue; fallback.isHidden = false; video.isHidden = true }
-    }
-    override init(frame: CGRect) {
-        super.init(frame:frame)
-        addSubview(fallback); layer.addSublayer(video)
-        fallback.contentMode = .scaleToFill
-        video.isHidden = true; video.pixelFormat = .bgra8Unorm
-        video.framebufferOnly = true; video.maximumDrawableCount = 3
-        guard let device else { return }
-        video.device = device; queue = device.makeCommandQueue()
-        guard CVMetalTextureCacheCreate(nil, nil, device, nil, &cache) == kCVReturnSuccess else { return }
-        let shader = """
-        #include <metal_stdlib>
-        using namespace metal;
-        struct V { float4 position [[position]]; float2 uv; };
-        vertex V video_vertex(uint id [[vertex_id]]) {
-            float2 p[4] = {float2(-1,1),float2(-1,-1),float2(1,1),float2(1,-1)};
-            float2 t[4] = {float2(0,0),float2(0,1),float2(1,0),float2(1,1)};
-            return {float4(p[id],0,1),t[id]};
-        }
-        fragment float4 video_fragment(V v [[stage_in]], texture2d<float> image [[texture(0)]]) {
-            constexpr sampler s(filter::linear); return float4(image.sample(s,v.uv).rgb,1);
-        }
-        """
-        do {
-            let library = try device.makeLibrary(source:shader, options:nil)
-            let descriptor = MTLRenderPipelineDescriptor()
-            descriptor.vertexFunction = library.makeFunction(name:"video_vertex")
-            descriptor.fragmentFunction = library.makeFunction(name:"video_fragment")
-            descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
-            pipeline = try device.makeRenderPipelineState(descriptor:descriptor)
-        } catch { NSLog("Removent native video unavailable: %@", error.localizedDescription) }
-    }
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        fallback.frame = bounds
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        video.frame = bounds
-        let scale = traitCollection.displayScale
-        video.drawableSize = CGSize(width:max(1,bounds.width * scale), height:max(1,bounds.height * scale))
-        CATransaction.commit()
-    }
-    func show(_ pixelBuffer: CVPixelBuffer, presented: @escaping @MainActor @Sendable (CFTimeInterval) -> Void) {
-        layoutIfNeeded()
-        guard let queue, let cache, let pipeline else { showFallback(pixelBuffer); return }
-        guard inFlight.wait(timeout:.now()) == .success else { return }
-        let permit = inFlight
-        var texture: CVMetalTexture?
-        let status = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pixelBuffer, nil,
-            .bgra8Unorm, CVPixelBufferGetWidth(pixelBuffer), CVPixelBufferGetHeight(pixelBuffer), 0, &texture)
-        guard status == kCVReturnSuccess, let texture, let input = CVMetalTextureGetTexture(texture),
-            let drawable = video.nextDrawable(), let commands = queue.makeCommandBuffer() else {
-            permit.signal(); showFallback(pixelBuffer); return
-        }
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = drawable.texture
-        pass.colorAttachments[0].loadAction = .dontCare
-        pass.colorAttachments[0].storeAction = .store
-        guard let encoder = commands.makeRenderCommandEncoder(descriptor:pass) else { permit.signal(); return }
-        encoder.setRenderPipelineState(pipeline); encoder.setFragmentTexture(input, index:0)
-        encoder.drawPrimitives(type:.triangleStrip, vertexStart:0, vertexCount:4)
-        encoder.endEncoding()
-        let resources = VideoResources(pixelBuffer, texture)
-        commands.addCompletedHandler { [resources] _ in
-            withExtendedLifetime(resources) { _ = permit.signal() }
-        }
-        // The simulator SDK omits presentation timing. Never substitute GPU
-        // command completion and report it as physical display completion.
-        #if !targetEnvironment(simulator)
-        drawable.addPresentedHandler { drawable in
-            let at = drawable.presentedTime
-            DispatchQueue.main.async { presented(at) }
-        }
-        #endif
-        fallback.isHidden = true; video.isHidden = false
-        commands.present(drawable); commands.commit()
-    }
-    private func showFallback(_ buffer: CVPixelBuffer) {
-        let input = CIImage(cvPixelBuffer:buffer)
-        if let cg = fallbackContext.createCGImage(input, from:input.extent) { image = UIImage(cgImage:cg) }
     }
 }

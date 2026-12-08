@@ -301,7 +301,7 @@ final class ControllerTests: XCTestCase {
         XCTAssertNotNil(model.onFrame, "The canvas must stay subscribed for reconnect")
     }
 
-    func testDirectEnglishInputWithoutComposition() {
+    func testNativeSystemKeyboardInputAndUnicodeForwarding() {
         let keyboard = RemoteKeyboard()
         var deletions = 0
         var text: [String] = []
@@ -309,17 +309,37 @@ final class ControllerTests: XCTestCase {
         keyboard.backspace = { deletions += 1 }
         keyboard.sendText = { text.append($0) }
         keyboard.sendKey = { code, _, down in if down { keys.append(code) } }
+        XCTAssertNil(keyboard.inputView, "Session keyboard must use the native iOS system keyboard")
+        XCTAssertEqual(keyboard.autocorrectionType, .no)
+        XCTAssertEqual(keyboard.autocapitalizationType, .none)
+        XCTAssertEqual(keyboard.smartQuotesType, .no)
+        XCTAssertEqual(keyboard.smartDashesType, .no)
+        XCTAssertEqual(keyboard.keyboardAppearance, .dark)
+
         keyboard.insertText("ni")
-        XCTAssertEqual(text, ["n", "i"], "Each letter must be sent immediately")
+        XCTAssertEqual(text, ["n", "i"], "Each ASCII letter must be sent immediately")
         keyboard.insertText("中文é🙂")
-        XCTAssertEqual(text, ["n", "i"], "Non-ASCII input is rejected")
+        XCTAssertEqual(text, ["n", "i", "中文é🙂"], "Committed Unicode/IME text must be forwarded")
         keyboard.insertText(" A1!\n\t")
-        XCTAssertEqual(text, ["n", "i", " ", "A", "1", "!"])
+        XCTAssertEqual(text, ["n", "i", "中文é🙂", " ", "A", "1", "!"])
         keyboard.deleteBackward()
         XCTAssertEqual(deletions, 1)
         XCTAssertEqual(keys, [36, 48])
-        XCTAssertTrue(keyboard.inputView is EnglishKeyboardView)
-        XCTAssertFalse(keyboard is UITextInput)
+    }
+
+    func testFunctionKeysF1ThroughF12MapToMacVirtualKeycodes() {
+        let expected: [(String, Int, UIKeyboardHIDUsage)] = [
+            ("F1", 122, .keyboardF1), ("F2", 120, .keyboardF2), ("F3", 99, .keyboardF3),
+            ("F4", 118, .keyboardF4), ("F5", 96, .keyboardF5), ("F6", 97, .keyboardF6),
+            ("F7", 98, .keyboardF7), ("F8", 100, .keyboardF8), ("F9", 101, .keyboardF9),
+            ("F10", 109, .keyboardF10), ("F11", 103, .keyboardF11), ("F12", 111, .keyboardF12),
+        ]
+        XCTAssertEqual(SessionView.functionKeys.count, 12)
+        for (index, item) in expected.enumerated() {
+            XCTAssertEqual(SessionView.functionKeys[index].title, item.0)
+            XCTAssertEqual(SessionView.functionKeys[index].code, item.1)
+            XCTAssertEqual(RemoteKeyboard.special(item.2), item.1)
+        }
     }
 
     func testHardwareKeyboardUsesEnglishPhysicalKeys() {
@@ -405,25 +425,18 @@ final class ControllerTests: XCTestCase {
         }
     }
 
-    func testEnglishKeyboardTitlesAndDirectInputSurvivePageChanges() throws {
+    func testNativeKeyboardReturnAndEditingChangedForwardCommittedText() {
         let receiver = RemoteKeyboard()
         var text: [String] = []
+        var keys: [Int] = []
         receiver.sendText = { text.append($0) }
-        let input = try XCTUnwrap(receiver.inputView)
-        func buttons(in view: UIView) -> [UIButton] {
-            (view as? UIButton).map { [$0] } ?? view.subviews.flatMap { buttons(in: $0) }
-        }
-        func press(_ id: String) throws {
-            let button = try XCTUnwrap(buttons(in: input).first { $0.accessibilityIdentifier == id })
-            XCTAssertFalse(button.configuration?.title?.isEmpty ?? true)
-            button.sendActions(for: .primaryActionTriggered)
-        }
-        try press("remoteShift"); try press("remoteKey-A")
-        try press("remoteKeyboardPage"); try press("remoteKey-1")
-        try press("remoteShift"); try press("remoteKey-~")
-        try press("remoteKeyboardPage"); try press("remoteShift"); try press("remoteKey-z")
-        XCTAssertEqual(text, ["A", "1", "~", "z"])
-        XCTAssertTrue(buttons(in: input).allSatisfy { !($0.configuration?.title?.isEmpty ?? true) })
+        receiver.sendKey = { code, _, down in if down { keys.append(code) } }
+        receiver.text = "hello"
+        receiver.sendActions(for: .editingChanged)
+        XCTAssertEqual(text, ["h", "e", "l", "l", "o"])
+        XCTAssertEqual(receiver.text, "")
+        XCTAssertFalse(receiver.textFieldShouldReturn(receiver))
+        XCTAssertEqual(keys, [36])
     }
 
     func testDesktopFitsBothOrientationsAndTabletWindows() {
@@ -436,5 +449,196 @@ final class ControllerTests: XCTestCase {
             XCTAssertTrue(fit.width == viewport.width || fit.height == viewport.height)
             XCTAssertEqual(fit.width / fit.height, remote.width / remote.height, accuracy: 0.001)
         }
+    }
+
+    func testBackgroundKeepAliveKeepsSessionReadyAndForegroundResumesSeamlessly() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = ControllerModel(storageDirectory: directory, startServices: false)
+        defer { model.disconnect(); try? FileManager.default.removeItem(at: directory) }
+
+        model.presentingSession = true
+        model.accept(["type": "ready", "generation": 0, "codec": "Hevc", "refresh": true, "host_os": "macos"])
+        model.frameSize = CGSize(width: 1920, height: 1080)
+        XCTAssertTrue(model.ready)
+        XCTAssertEqual(model.hostOS, .macOS)
+
+        model.background()
+        XCTAssertTrue(model.isBackgrounded)
+        XCTAssertTrue(model.ready, "Short backgrounding must keep the active session alive")
+        XCTAssertEqual(model.frameSize, CGSize(width: 1920, height: 1080))
+
+        model.foreground()
+        XCTAssertFalse(model.isBackgrounded)
+        XCTAssertTrue(model.ready)
+        XCTAssertFalse(model.recovering)
+    }
+
+    func testBackgroundExpirationSuspendsAndForegroundAutoResumesPreservingCanvas() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = ControllerModel(storageDirectory: directory, startServices: false)
+        defer { model.disconnect(); try? FileManager.default.removeItem(at: directory) }
+
+        var draft = ConnectionDraft()
+        draft.protocol = .vnc
+        draft.host = "127.0.0.1"
+        draft.port = "5999"
+        try model.connect(draft)
+        model.ready = true
+        model.isConnecting = false
+        model.frameSize = CGSize(width: 2560, height: 1440)
+
+        model.background()
+        XCTAssertTrue(model.isBackgrounded)
+        model.handleBackgroundExpiration()
+        XCTAssertTrue(model.ready, "Canvas state stays intact while suspended in background")
+        XCTAssertEqual(model.frameSize, CGSize(width: 2560, height: 1440))
+
+        model.foreground()
+        XCTAssertFalse(model.isBackgrounded)
+        XCTAssertTrue(model.recovering, "Returning to foreground must automatically start seamless recovery")
+        XCTAssertTrue(model.ready, "Last desktop frame stays visible during seamless recovery")
+        XCTAssertEqual(model.frameSize, CGSize(width: 2560, height: 1440))
+    }
+
+    func testBackgroundDropAutomaticallyReconnectsOnForeground() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = ControllerModel(storageDirectory: directory, startServices: false)
+        defer { model.disconnect(); try? FileManager.default.removeItem(at: directory) }
+
+        var draft = ConnectionDraft()
+        draft.protocol = .vnc
+        draft.host = "127.0.0.1"
+        draft.port = "5999"
+        try model.connect(draft)
+        model.ready = true
+        model.isConnecting = false
+
+        model.background()
+        // Simulate session terminating while in the background.
+        model.ready = false
+        model.isConnecting = false
+        model.recovering = false
+        model.error = "Connection interrupted"
+
+        model.foreground()
+        XCTAssertTrue(model.isConnecting, "A session dropped in background must reconnect automatically on foreground")
+        XCTAssertNil(model.error)
+    }
+
+    func testPerOSNativeCursorsAndDynamicRemoteCursorBitmaps() throws {
+        XCTAssertEqual(RemoteHostOS.resolve("macos", codec: "Hevc", isMobileHost: false), .macOS)
+        XCTAssertEqual(RemoteHostOS.resolve("windows", codec: "Hevc", isMobileHost: false), .windows)
+        XCTAssertEqual(RemoteHostOS.resolve("linux", codec: "VNC", isMobileHost: false), .linux)
+        XCTAssertEqual(RemoteHostOS.resolve("android", codec: "Hevc", isMobileHost: true), .android)
+        XCTAssertEqual(RemoteHostOS.resolve(nil, codec: "RDP", isMobileHost: false), .windows)
+        XCTAssertEqual(RemoteHostOS.resolve(nil, codec: "Hevc", isMobileHost: true), .android)
+        XCTAssertEqual(RemoteHostOS.resolve(nil, codec: "Hevc", isMobileHost: false), .macOS)
+
+        // Render each OS default cursor and confirm valid geometry and OS-distinct fill color.
+        func sampleLuminance(_ appearance: RemoteCursorAppearance, atPoint pt: CGPoint) -> CGFloat {
+            guard let cg = appearance.image.cgImage else { return -1 }
+            let scale = appearance.image.scale
+            let px = min(max(0, Int(round(pt.x * scale))), cg.width - 1)
+            let py = min(max(0, Int(round(pt.y * scale))), cg.height - 1)
+            var rgba = [UInt8](repeating: 0, count: 4)
+            let ctx = CGContext(data: &rgba, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.draw(cg, in: CGRect(x: -px, y: -(cg.height - 1 - py), width: cg.width, height: cg.height))
+            return (0.299 * CGFloat(rgba[0]) + 0.587 * CGFloat(rgba[1]) + 0.114 * CGFloat(rgba[2])) / 255.0
+        }
+
+        let macCursor = RemoteCursorRenderer.defaultCursor(for: .macOS)
+        let winCursor = RemoteCursorRenderer.defaultCursor(for: .windows)
+        let linuxCursor = RemoteCursorRenderer.defaultCursor(for: .linux)
+        let androidCursor = RemoteCursorRenderer.defaultCursor(for: .android)
+        for cursor in [macCursor, winCursor, linuxCursor, androidCursor] {
+            XCTAssertGreaterThan(cursor.size.width, 16)
+            XCTAssertGreaterThan(cursor.size.height, 16)
+            XCTAssertGreaterThan(cursor.hotspot.x, 0)
+            XCTAssertGreaterThan(cursor.hotspot.y, 0)
+            XCTAssertLessThan(cursor.hotspot.x, cursor.size.width / 2)
+            XCTAssertLessThan(cursor.hotspot.y, cursor.size.height / 2)
+        }
+        // Sample inside the arrow body (offset from top-left tip hotspot):
+        // macOS arrow interior is black; Windows Aero arrow interior is white.
+        let bodySample = CGPoint(x: macCursor.hotspot.x + 2.5, y: macCursor.hotspot.y + 8.0)
+        XCTAssertLessThan(sampleLuminance(macCursor, atPoint: bodySample), 0.15, "macOS pointer interior must be black")
+        XCTAssertGreaterThan(sampleLuminance(winCursor, atPoint: bodySample), 0.85, "Windows pointer interior must be white")
+
+        // Verify dynamic RGBA cursor bitmap scaling (1x 32px and 2x 64px HiDPI).
+        let small = try XCTUnwrap(RemoteCursorRenderer.bitmapCursor(
+            width: 32, height: 32, hotspotX: 4, hotspotY: 6, rgba: Data(repeating: 255, count: 32 * 32 * 4)
+        ))
+        XCTAssertEqual(small.size, CGSize(width: 32, height: 32))
+        XCTAssertEqual(small.hotspot, CGPoint(x: 4, y: 6))
+
+        let hidpi = try XCTUnwrap(RemoteCursorRenderer.bitmapCursor(
+            width: 64, height: 64, hotspotX: 8, hotspotY: 12, rgba: Data(repeating: 255, count: 64 * 64 * 4)
+        ))
+        XCTAssertEqual(hidpi.size, CGSize(width: 32, height: 32))
+        XCTAssertEqual(hidpi.hotspot, CGPoint(x: 4, y: 6))
+
+        // Verify CanvasView switches OS cursor and applies dynamic bitmap/default updates.
+        let canvas = CanvasView()
+        canvas.hostOS = .windows
+        XCTAssertGreaterThan(sampleLuminance(canvas.cursorAppearance, atPoint: bodySample), 0.85)
+        canvas.applyCursor(.bitmap(width: 24, height: 24, hotspotX: 12, hotspotY: 12, rgba: Data(repeating: 255, count: 24 * 24 * 4)))
+        XCTAssertEqual(canvas.cursorAppearance.hotspot, CGPoint(x: 12, y: 12))
+        canvas.applyCursor(.default)
+        XCTAssertEqual(canvas.cursorAppearance.hotspot, winCursor.hotspot)
+    }
+
+    func testCellularBackgroundWithoutMediaPauseSuspendsToSaveDataAndResumesOnForeground() throws {
+        XCTAssertEqual(RemoteNetworkProfile.classify(isConstrained: true, isExpensive: false, isCellular: false), .constrained)
+        XCTAssertEqual(RemoteNetworkProfile.classify(isConstrained: false, isExpensive: true, isCellular: false), .cellular)
+        XCTAssertEqual(RemoteNetworkProfile.classify(isConstrained: false, isExpensive: false, isCellular: true), .cellular)
+        XCTAssertEqual(RemoteNetworkProfile.classify(isConstrained: false, isExpensive: false, isCellular: false), .normal)
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = ControllerModel(storageDirectory: directory, startServices: false)
+        defer { model.disconnect(); try? FileManager.default.removeItem(at: directory) }
+
+        var draft = ConnectionDraft()
+        draft.protocol = .rdp
+        draft.host = "127.0.0.1"
+        draft.port = "3389"
+        draft.username = "user"
+        try model.connect(draft)
+        model.ready = true
+        model.isConnecting = false
+        model.supportsMediaPause = false
+        model.frameSize = CGSize(width: 1920, height: 1080)
+        model.updateNetworkProfile(.cellular)
+        XCTAssertEqual(model.networkProfile, .cellular)
+
+        // Legacy/RDP host without media pause on cellular must suspend immediately
+        // instead of burning cellular data in background, while preserving canvas.
+        model.background()
+        XCTAssertTrue(model.ready, "Last frame remains intact while suspended")
+
+        model.foreground()
+        XCTAssertTrue(model.recovering, "Foreground automatically resumes suspended cellular session")
+        XCTAssertTrue(model.ready)
+    }
+
+    func testBackgroundWithMediaPauseKeepsCellularSessionAliveWithoutDataWaste() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = ControllerModel(storageDirectory: directory, startServices: false)
+        defer { model.disconnect(); try? FileManager.default.removeItem(at: directory) }
+
+        model.presentingSession = true
+        model.accept([
+            "type": "ready", "generation": 0, "codec": "Hevc",
+            "refresh": true, "supports_media_pause": true, "host_os": "macos",
+        ])
+        model.updateNetworkProfile(.cellular)
+        XCTAssertTrue(model.supportsMediaPause)
+
+        model.background()
+        XCTAssertTrue(model.ready, "Session with MediaPause stays live (with host stream paused)")
+        model.foreground()
+        XCTAssertTrue(model.ready)
+        XCTAssertFalse(model.recovering)
     }
 }

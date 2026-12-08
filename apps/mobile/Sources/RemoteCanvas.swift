@@ -21,6 +21,7 @@ struct RemoteCanvas: UIViewRepresentable {
     }
     func updateUIView(_ view: CanvasView, context: Context) {
         view.setConnected(model.ready)
+        view.hostOS = model.hostOS
         view.modifiers = modifiers
         view.touchMode = touchMode
         view.fitRequest = fitRequest
@@ -31,12 +32,12 @@ struct RemoteCanvas: UIViewRepresentable {
         view.keyboard.dismiss = { keyboard = false }
         view.keyboard.wantsKeyboard = keyboard && model.ready && keyboardFocusAllowed
         if view.keyboard.wantsKeyboard && !view.keyboard.isFirstResponder && view.window?.isKeyWindow == true {
-            view.keyboard.resize(forWindowHeight: view.bounds.height)
             view.keyboard.becomeFirstResponder()
         }
         if !view.keyboard.wantsKeyboard && view.keyboard.isFirstResponder { _ = view.keyboard.resignFirstResponder() }
         model.onFrame = { [weak view] image in view?.show(image) }
         model.onSurface = { [weak view] surface, pts, generation in view?.show(surface, pts:pts, generation:generation) }
+        model.onCursor = { [weak view] update in view?.applyCursor(update) }
     }
     static func dismantleUIView(_ uiView: CanvasView, coordinator: ()) {
         uiView.onWindowSizeChange = nil
@@ -44,6 +45,7 @@ struct RemoteCanvas: UIViewRepresentable {
         _ = uiView.keyboard.resignFirstResponder()
         uiView.model?.onFrame = nil
         uiView.model?.onSurface = nil
+        uiView.model?.onCursor = nil
     }
 }
 
@@ -73,11 +75,22 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
     var typingViewport: CGRect? {
         didSet { if oldValue != typingViewport { setNeedsLayout() } }
     }
+    var hostOS: RemoteHostOS = .macOS {
+        didSet {
+            guard oldValue != hostOS else { return }
+            if !usingDynamicCursor {
+                applyDefaultCursor()
+            }
+        }
+    }
     private var lastCanvasSize = CGSize.zero
     private var lastClick: CGPoint?
     private var centerBeforeTyping: CGPoint?
     private var fitsTypingArea = false
-    private let cursor = UIImageView(image: UIImage(systemName: "location.north.fill"))
+    private let cursor = UIImageView()
+    private(set) var cursorAppearance = RemoteCursorRenderer.defaultCursor(for: .macOS)
+    private var usingDynamicCursor = false
+    private var remoteCursorHidden = false
     // Store a fraction of the desktop so an adaptive stream resize keeps the target.
     private var cursorPosition = CGPoint(x: 0.5, y: 0.5)
     private var previousDragLocation = CGPoint.zero
@@ -103,6 +116,8 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
             dragging = false; lastDragPoint = nil; wheelActive = false
             lastClick = nil; centerBeforeTyping = nil; fitsTypingArea = false
             cursorPosition = CGPoint(x: 0.5, y: 0.5); cursor.isHidden = true
+            usingDynamicCursor = false; remoteCursorHidden = false
+            applyDefaultCursor()
             image.image = nil; remoteSize = .zero
             scroll.zoomScale = 1
         }
@@ -129,14 +144,10 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         nativeOverlay.imageView = image
         nativeOverlay.model = model
         addSubview(nativeOverlay)
-        cursor.tintColor = .white
-        cursor.contentMode = .scaleAspectFit
-        cursor.layer.shadowColor = UIColor.black.cgColor
-        cursor.layer.shadowOpacity = 1
-        cursor.layer.shadowRadius = 1.5
-        cursor.layer.shadowOffset = .zero
+        cursor.contentMode = .scaleToFill
         cursor.isUserInteractionEnabled = false
         cursor.isAccessibilityElement = false
+        applyDefaultCursor()
         addSubview(cursor)
         image.isUserInteractionEnabled = true
         image.isAccessibilityElement = true
@@ -223,7 +234,6 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         super.layoutSubviews()
         nativeOverlay.frame = bounds
         reportWindowSize()
-        if connected && bounds.height > 0 { keyboard.resize(forWindowHeight: bounds.height) }
         layoutViewport()
         let intersection = bounds.intersection(keyboardLayoutGuide.layoutFrame)
         let frame = intersection.isEmpty ? .zero : intersection
@@ -337,13 +347,48 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
     private var cursorPoint: CGPoint? {
         Self.remotePoint(cursorPosition, imageSize: CGSize(width: 1, height: 1), remoteSize: remoteSize)
     }
+    func applyCursor(_ update: RemoteCursorUpdate) {
+        switch update {
+        case .default:
+            usingDynamicCursor = false
+            remoteCursorHidden = false
+            applyDefaultCursor()
+        case .hidden:
+            remoteCursorHidden = true
+            updateCursor()
+        case let .bitmap(width, height, hotspotX, hotspotY, rgba):
+            if let rendered = RemoteCursorRenderer.bitmapCursor(
+                width: width, height: height, hotspotX: hotspotX, hotspotY: hotspotY, rgba: rgba
+            ) {
+                usingDynamicCursor = true
+                remoteCursorHidden = false
+                cursorAppearance = rendered
+                cursor.image = rendered.image
+                updateCursor()
+            } else {
+                usingDynamicCursor = false
+                remoteCursorHidden = false
+                applyDefaultCursor()
+            }
+        }
+    }
+    private func applyDefaultCursor() {
+        cursorAppearance = RemoteCursorRenderer.defaultCursor(for: hostOS)
+        cursor.image = cursorAppearance.image
+        updateCursor()
+    }
     private func updateCursor() {
-        cursor.isHidden = !connected || touchMode != .trackpad || remoteSize == .zero
+        cursor.isHidden = !connected || touchMode != .trackpad || remoteSize == .zero || remoteCursorHidden
         guard !cursor.isHidden else { return }
         let tip = image.convert(CGPoint(x: cursorPosition.x * image.bounds.width,
                                         y: cursorPosition.y * image.bounds.height), to: self)
         cursor.isHidden = !scroll.frame.contains(tip) || scroll.isHidden
-        cursor.frame = CGRect(x: tip.x - 9, y: tip.y - 1, width: 18, height: 22)
+        cursor.frame = CGRect(
+            x: tip.x - cursorAppearance.hotspot.x,
+            y: tip.y - cursorAppearance.hotspot.y,
+            width: cursorAppearance.size.width,
+            height: cursorAppearance.size.height
+        )
     }
     private func moveCursor(by delta: CGPoint) {
         let size = image.frame.size

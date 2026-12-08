@@ -60,8 +60,8 @@ final class StoreCaptureTests: XCTestCase {
         try await Task.sleep(for: .seconds(1))
         if app.buttons["showSessionControls"].exists { app.buttons["showSessionControls"].tap() }
         app.buttons["remoteKeyboard"].tap()
-        XCTAssertTrue(app.buttons["remoteKey-q"].waitForExistence(timeout: 5))
-        app.buttons["remoteKey-h"].tap(); app.buttons["remoteKey-i"].tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        app.keys["h"].tap(); app.keys["i"].tap()
         capture("landscape-keyboard", locale: locale)
         app.buttons["remoteKeyboard"].tap()
         app.buttons["disconnectButton"].tap()

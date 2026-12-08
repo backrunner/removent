@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import Network
 
 struct CertificatePrompt: Identifiable, Equatable {
     let id = UUID()
@@ -13,9 +14,14 @@ final class ControllerModel: ObservableObject {
     @Published var bookmarks: [Bookmark] = []
     @Published var presentingSession = false
     @Published var recovering = false
+    @Published var reconnectingBanner = false
     @Published var networkOverlay = false
     @Published var networkOffline = false
     @Published var ready = false
+    @Published var hostOS: RemoteHostOS = .macOS
+    @Published var networkProfile: RemoteNetworkProfile = .normal
+    @Published var supportsMediaPause = false
+    @Published var isBackgrounded = false
     @Published var authenticationMode = "pairing_code"
     @Published var certificatePrompt: CertificatePrompt?
     var certificateDestination: String? { certificatePrompt?.destination }
@@ -53,19 +59,27 @@ final class ControllerModel: ObservableObject {
     let discovery = BonjourDiscovery()
     var onFrame: ((CGImage) -> Void)?
     var onSurface: ((CVPixelBuffer, Int64, UInt64) -> Void)?
+    var onCursor: ((RemoteCursorUpdate) -> Void)?
     private var lastPresentedPTS: Int64?
     private var lastPresentedTime: CFTimeInterval?
     private var presentationGaps: [Double] = []
-    private var servicesStarted = false
+    var servicesStarted = false
     private var handle: OpaquePointer?
     var credentialStoragePath: String?
-    private var generation: UInt64 = 0
-    private var displayLink: CADisplayLink?
-    private var retryCommand: [String: Any]?
+    var generation: UInt64 = 0
+    var displayLink: CADisplayLink?
+    var retryCommand: [String: Any]?
     private var pendingInvitation: ConnectionDraft?
     private var sampleTime = CACurrentMediaTime()
     private var sampleFrames = 0
-    private let audio = RemoteAudio()
+    var audioSampleRate: Double = 48000
+    var audioChannels: Int = 2
+    var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    var suspendedInBackground = false
+    var wasActiveBeforeBackground = false
+    var reconnectBannerTask: Task<Void, Never>?
+    var pathMonitor: NWPathMonitor?
+    let audio = RemoteAudio()
 
     init(storageDirectory: URL? = nil, startServices: Bool = true) {
         do {
@@ -110,6 +124,7 @@ final class ControllerModel: ObservableObject {
             guard startServices else { return }
             servicesStarted = true
             cloudSync?.start()
+            startNetworkMonitor()
             let target = DisplayTickTarget { [weak self] in self?.poll() }
             let link = CADisplayLink(target: target, selector: #selector(DisplayTickTarget.tick))
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 240, preferred: 240)
@@ -123,7 +138,7 @@ final class ControllerModel: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
-    deinit { displayLink?.invalidate(); if let handle { rm_destroy(handle) } }
+    deinit { pathMonitor?.cancel(); displayLink?.invalidate(); if let handle { rm_destroy(handle) } }
 
     @discardableResult
     func call(_ command: [String: Any]) throws -> Any {
@@ -183,11 +198,12 @@ final class ControllerModel: ObservableObject {
         }
         generation = value.uint64Value
         retryCommand = command; sessionTitle = title; error = nil
-        recovering = false; networkOverlay = false; networkOffline = false
+        recovering = false; cancelReconnectBanner(); networkOverlay = false; networkOffline = false
+        suspendedInBackground = false; wasActiveBeforeBackground = false
         ready = false; needsPIN = false; certificatePrompt = nil; isConnecting = true; frameSize = .zero; receivedFrames = 0; fps = 0
         lastPresentedPTS = nil; lastPresentedTime = nil; presentationGaps.removeAll(keepingCapacity:true)
         sampleFrames = 0; sampleTime = CACurrentMediaTime()
-        codec = ""; remoteClipboard = false; remoteAudio = false; canRefresh = false; isMobileHost = false; audio.stop()
+        codec = ""; remoteClipboard = false; remoteAudio = false; canRefresh = false; isMobileHost = false; hostOS = .macOS; supportsMediaPause = false; audio.stop()
         status = L("Connecting…", "正在连接…"); presentingSession = true
         UIApplication.shared.isIdleTimerDisabled = true
     }
@@ -198,8 +214,10 @@ final class ControllerModel: ObservableObject {
     func disconnect(dismiss: Bool = true) {
         let result = try? call(["op":"disconnect"]) as? [String:Any]
         generation = (result?["generation"] as? NSNumber)?.uint64Value ?? generation + 1
-        recovering = false; networkOverlay = false; networkOffline = false
-        ready = false; needsPIN = false; certificatePrompt = nil; isConnecting = false; isMobileHost = false; audio.stop()
+        recovering = false; cancelReconnectBanner(); networkOverlay = false; networkOffline = false
+        suspendedInBackground = false; wasActiveBeforeBackground = false
+        endBackgroundKeepAlive()
+        ready = false; needsPIN = false; certificatePrompt = nil; isConnecting = false; isMobileHost = false; supportsMediaPause = false; audio.stop()
         status = L("Disconnected", "连接已断开")
         UIApplication.shared.isIdleTimerDisabled = false
         if dismiss { presentingSession = false; error = nil; retryCommand = nil; pendingInvitation = nil }
@@ -271,31 +289,56 @@ final class ControllerModel: ObservableObject {
     func startDiscovery() {
         discovery.start(removent:discoverRemovent, vnc:discoverVNC, rdp:discoverRDP)
     }
-    func background() {
-        servicesStarted = false
-        discovery.stop()
-        if presentingSession {
-            disconnect(dismiss:false)
-            status = L("Session paused while in the background.", "进入后台后会话已暂停。")
+
+    func startAudioIfNeeded(rate: Double, channels: Int) {
+        guard let handle else { return }
+        let current = generation
+        Task { @MainActor [weak self] in
+            guard let self, self.ready, !self.isBackgrounded, self.generation == current, let handle = self.handle else { return }
+            do {
+                try await self.audio.start(rate: rate, channels: channels, handle: handle, generation: current)
+            } catch {
+                guard self.ready, !self.isBackgrounded, self.generation == current else { return }
+                self.error = L("Audio unavailable: ", "音频不可用：") + error.localizedDescription
+            }
         }
-        displayLink?.isPaused = true
-    }
-    func foreground() {
-        cloudSync?.wake()
-        servicesStarted = true
-        displayLink?.isPaused = false
-        #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--ui-testing") { return }
-        #endif
-        startDiscovery()
     }
 
-    private func poll() {
+    func pollEventsOnly() {
         guard let handle else { return }
         for _ in 0..<32 {
             guard let raw = rm_poll_event(handle) else { break }
             let data = Data(String(cString:raw).utf8); rm_string_free(raw)
             if let event = try? JSONSerialization.jsonObject(with:data) as? [String:Any] { accept(event) }
+        }
+    }
+
+    private func poll() {
+        guard let handle, !isBackgrounded else { return }
+        pollEventsOnly()
+        if let cursor = rm_take_cursor(handle) {
+            let value = cursor.pointee
+            if value.generation == generation {
+                switch value.kind {
+                case 0:
+                    onCursor?(.default)
+                case 2:
+                    onCursor?(.hidden)
+                case 1:
+                    if let pixels = value.data, value.len > 0, value.width > 0, value.height > 0 {
+                        let data = Data(bytes: pixels, count: value.len)
+                        onCursor?(.bitmap(
+                            width: Int(value.width),
+                            height: Int(value.height),
+                            hotspotX: Int(value.hotspot_x),
+                            hotspotY: Int(value.hotspot_y),
+                            rgba: data
+                        ))
+                    }
+                default: break
+                }
+            }
+            rm_cursor_free(cursor)
         }
         if let frame = rm_take_frame(handle) {
             let value = frame.pointee
@@ -367,10 +410,12 @@ final class ControllerModel: ObservableObject {
             }
         case "certificate":
             guard let destination = event["destination"] as? String else { return }
+            ready = false; recovering = false; cancelReconnectBanner(); networkOverlay = false; networkOffline = false
             certificatePrompt = CertificatePrompt(destination:destination, relay:event["relay"] as? Bool ?? false)
             needsPIN = false; isConnecting = false
             status = L("Confirm the first connection", "请确认首次连接")
         case "pin":
+            ready = false; recovering = false; cancelReconnectBanner(); networkOverlay = false; networkOffline = false
             authenticationMode = event["mode"] as? String ?? "pairing_code"
             needsPIN = true; isConnecting = false
             switch authenticationMode {
@@ -384,6 +429,8 @@ final class ControllerModel: ObservableObject {
             networkOffline = event["offline"] as? Bool ?? false
             networkOverlay = event["visible"] as? Bool ?? false
             status = networkOffline ? L("Network disconnected", "网络已断开") : L("Reconnecting…", "正在重新连接…")
+            if ready && !networkOverlay { scheduleReconnectBanner() }
+            else { cancelReconnectBanner() }
         case "progress":
             let stage = event["stage"] as? String ?? "Connecting"
             let stages = ["Resolving":L("Finding computer…", "正在查找电脑…"),
@@ -391,45 +438,42 @@ final class ControllerModel: ObservableObject {
                 "Authenticating":L("Authenticating…", "正在验证身份…"), "PreparingDesktop":L("Preparing desktop…", "正在准备桌面…"),
                 "Reconnecting":L("Reconnecting…", "正在重新连接…"), "Pairing":L("Pairing…", "正在配对…")]
             status = stages[stage] ?? stage
-            isConnecting = true
+            if !ready { isConnecting = true }
         case "ready":
-            recovering = false; networkOverlay = false; networkOffline = false
+            recovering = false; cancelReconnectBanner(); networkOverlay = false; networkOffline = false
             if let resolved = event["resolved"] as? [String:Any], var command = retryCommand, var request = command["request"] as? [String:Any] {
                 request["host"] = resolved["host"]; request["port"] = resolved["port"]; request["relay"] = resolved["relay"]
                 command["request"] = request; command.removeValue(forKey: "credential_id"); retryCommand = command
             }
             ready = true; needsPIN = false; certificatePrompt = nil; isConnecting = false; error = nil; codec = event["codec"] as? String ?? ""
-            UIApplication.shared.isIdleTimerDisabled = true
+            if !isBackgrounded { UIApplication.shared.isIdleTimerDisabled = true }
             remoteClipboard = event["clipboard"] as? Bool ?? false
             remoteAudio = event["audio"] as? Bool ?? false
             canRefresh = event["refresh"] as? Bool ?? false
             isMobileHost = event["mobile_host"] as? Bool ?? false
+            hostOS = RemoteHostOS.resolve(event["host_os"] as? String, codec: codec, isMobileHost: isMobileHost)
+            supportsMediaPause = event["supports_media_pause"] as? Bool ?? false
+            audioSampleRate = event["sample_rate"] as? Double ?? 48000
+            audioChannels = event["channels"] as? Int ?? 2
             status = L("Connected", "已连接")
+            if networkProfile != .normal {
+                updateNetworkProfile(networkProfile, force: true)
+            }
             if var draft = pendingInvitation, let resolved = event["resolved"] as? [String:Any], let host = resolved["host"] as? String, let port = resolved["port"] as? Int {
                 pendingInvitation = nil
                 draft.host = host; draft.port = String(port); draft.hostFingerprint = event["fingerprint"] as? String ?? ""
                 do { try save(draft) } catch { self.error = error.localizedDescription }
             }
-            if event["audio"] as? Bool == true {
-                let current = generation
-                Task { @MainActor [weak self] in
-                    guard let self, self.ready, self.generation == current, let handle = self.handle else { return }
-                    do {
-                        try await self.audio.start(rate:event["sample_rate"] as? Double ?? 48000,
-                            channels:event["channels"] as? Int ?? 2, handle:handle, generation:current)
-                    } catch {
-                        guard self.ready, self.generation == current else { return }
-                        self.error = L("Audio unavailable: ", "音频不可用：") + error.localizedDescription
-                    }
-                }
+            if event["audio"] as? Bool == true && !isBackgrounded {
+                startAudioIfNeeded(rate: audioSampleRate, channels: audioChannels)
             }
         case "notice":
             error = event["code"] as? String == "keychain_read_failed"
                 ? L("Could not read Keychain. Enter the credentials again.", "无法读取钥匙串，请重新输入凭据。")
                 : L("Could not save credentials. Check Keychain access.", "无法保存凭据，请检查钥匙串权限。")
         case "closed":
-            recovering = false; networkOverlay = false; networkOffline = false
-            ready = false; needsPIN = false; certificatePrompt = nil; isConnecting = false; isMobileHost = false; audio.stop(); UIApplication.shared.isIdleTimerDisabled = false
+            recovering = false; cancelReconnectBanner(); networkOverlay = false; networkOffline = false
+            ready = false; needsPIN = false; certificatePrompt = nil; isConnecting = false; isMobileHost = false; supportsMediaPause = false; audio.stop(); UIApplication.shared.isIdleTimerDisabled = false
             status = L("Disconnected", "连接已断开"); error = event["error"] as? String
             if error?.contains("saved_native_credentials_failed") == true {
                 error = L("Saved credentials were rejected. Close this session and edit the connection to update them.", "已保存的凭据未通过验证，请关闭会话并编辑连接以更新凭据。")

@@ -6,6 +6,7 @@ struct SessionView: View {
     @State private var sessionTouchMode: TouchMode?
     @State private var fitRequest = 0
     @State private var keyboard = false
+    @State private var fnKeys = false
     @State private var stats = false
     @State private var pin = ""
     @State private var systemUsername = ""
@@ -92,6 +93,9 @@ struct SessionView: View {
                                     if model.isMobileHost && !keyboard {
                                         MobileHostControls(model: model, onAction: revealControls)
                                     }
+                                    if fnKeys {
+                                        functionKeyControls
+                                    }
                                     controls
                                 }
                                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { shortcutsHeight = $0 }
@@ -114,6 +118,18 @@ struct SessionView: View {
                                     .accessibilityLabel(L("Show controls", "显示操作栏"))
                                     .accessibilityIdentifier("showSessionControls")
                             }
+                        }
+                        if model.ready && model.reconnectingBanner && !model.networkOverlay {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small).tint(.white)
+                                Text(L("Reconnecting…", "正在重新连接…"))
+                                    .font(.subheadline.weight(.medium))
+                            }
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .modifier(SessionGlass())
+                            .padding(.top, safeGeometry.safeAreaInsets.top + 12)
+                            .frame(maxWidth: .infinity, alignment: .top)
+                            .accessibilityIdentifier("reconnectingBanner")
                         }
                         if model.networkOverlay {
                             ZStack {
@@ -158,7 +174,7 @@ struct SessionView: View {
         .onChange(of: model.ready) { _, ready in
             if !ready {
                 sessionTouchMode = nil
-                keyboard = false; modifiers = 0; keyboardFrame = .zero
+                keyboard = false; fnKeys = false; modifiers = 0; keyboardFrame = .zero
                 clipboard = false; gestures = false; actions = false; actionsPresented = false
                 pendingSheet = nil
             }
@@ -166,11 +182,12 @@ struct SessionView: View {
         }
         .onChange(of: model.recovering) { _, recovering in
             if recovering {
-                keyboard = false; modifiers = 0; keyboardFrame = .zero
+                keyboard = false; fnKeys = false; modifiers = 0; keyboardFrame = .zero
                 clipboard = false; gestures = false; actions = false; actionsPresented = false; pendingSheet = nil
             }
         }
         .onChange(of: keyboard) { _, _ in revealControls() }
+        .onChange(of: fnKeys) { _, _ in revealControls() }
         .onChange(of: actions) { _, value in
             if value { actionsPresented = true }
             revealControls()
@@ -387,18 +404,40 @@ struct SessionView: View {
         }
     }
 
+    static let functionKeys: [(title: String, code: Int)] = [
+        ("F1", 122), ("F2", 120), ("F3", 99), ("F4", 118),
+        ("F5", 96), ("F6", 97), ("F7", 98), ("F8", 100),
+        ("F9", 101), ("F10", 109), ("F11", 103), ("F12", 111),
+    ]
+
+    private var functionKeyControls: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(Self.functionKeys, id: \.code) { item in
+                    key(item.title, name: item.title, code: item.code)
+                }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .font(.callout.weight(.medium)).buttonStyle(.plain).foregroundStyle(.primary)
+        .padding(6).modifier(SessionGlass())
+        .frame(maxWidth: 780)
+        .accessibilityIdentifier("remoteFunctionKeys")
+        .accessibilityElement(children: .contain)
+    }
+
     private var controls: some View {
         HStack(spacing: 4) {
-            Button { keyboard.toggle() } label: {
-                Image(systemName: keyboard ? "keyboard.chevron.compact.down" : "keyboard")
-                    .frame(width: 48, height: 44).contentShape(Rectangle())
+            if keyboard {
+                actionsButton
+                Divider().frame(height: 24)
             }
-                .accessibilityLabel(L("Keyboard", "键盘"))
-                .accessibilityValue(keyboard ? L("Shown", "已显示") : L("Hidden", "已隐藏"))
-                .accessibilityIdentifier("remoteKeyboard")
-            Divider().frame(height: 24)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
+                    toggleButton("Fn", name: L("Function keys", "功能键 F1–F12"), selected: fnKeys, id: "remoteFnKeys") {
+                        fnKeys.toggle()
+                        revealControls()
+                    }
                     modifier("⌘", name: L("Command", "Command 键"), bit: 16)
                     modifier("Ctrl", name: L("Control", "Control 键"), bit: 4)
                     modifier("⌥", name: L("Option", "Option 键"), bit: 8)
@@ -414,16 +453,22 @@ struct SessionView: View {
             }
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier("remoteKeys")
-            if keyboard { actionsButton }
+            Divider().frame(height: 24)
+            Button { keyboard.toggle() } label: {
+                Image(systemName: keyboard ? "keyboard.chevron.compact.down" : "keyboard")
+                    .frame(width: 48, height: 44).contentShape(Rectangle())
+            }
+                .accessibilityLabel(L("Keyboard", "键盘"))
+                .accessibilityValue(keyboard ? L("Shown", "已显示") : L("Hidden", "已隐藏"))
+                .accessibilityIdentifier("remoteKeyboard")
         }
         .font(.callout.weight(.medium)).buttonStyle(.plain).foregroundStyle(.primary)
         .padding(6).modifier(SessionGlass())
         .frame(maxWidth: 780)
         .accessibilityElement(children: .contain)
     }
-    private func modifier(_ title: String, name: String, bit: Int) -> some View {
-        let selected = modifiers & bit != 0
-        return Button(title) { modifiers ^= bit; revealControls() }
+    private func toggleButton(_ title: String, name: String, selected: Bool, id: String? = nil, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
             .padding(.horizontal, 8).frame(minWidth: 44, minHeight: 44)
             .background(selected ? Color.accentColor.opacity(0.22) : .clear, in: RoundedRectangle(cornerRadius: 12))
             .overlay(alignment: .bottom) {
@@ -431,6 +476,12 @@ struct SessionView: View {
             }
             .accessibilityLabel(name).accessibilityValue(selected ? L("On", "已开启") : L("Off", "已关闭"))
             .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityIdentifier(id ?? title)
+    }
+    private func modifier(_ title: String, name: String, bit: Int) -> some View {
+        toggleButton(title, name: name, selected: modifiers & bit != 0) {
+            modifiers ^= bit; revealControls()
+        }
     }
     private func key(_ title: String, name: String, code: Int) -> some View {
         Button(title) { model.key(code, modifiers: modifiers); revealControls() }

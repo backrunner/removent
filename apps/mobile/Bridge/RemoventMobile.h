@@ -16,6 +16,17 @@ typedef struct {
     void *surface;
     int64_t pts_us;
 } RMFrame;
+typedef struct {
+    // 0 = default OS cursor, 1 = RGBA8888 bitmap, 2 = hidden
+    uint8_t kind;
+    uint16_t width;
+    uint16_t height;
+    uint16_t hotspot_x;
+    uint16_t hotspot_y;
+    uint8_t *data;
+    size_t len;
+    uint64_t generation;
+} RMCursor;
 // Renderer is retained independently of RMEngine and exclusively used by the
 // audio callback. Free only after releasing its AVAudioSourceNode callback.
 typedef struct AudioRenderer RMAudioRenderer;
@@ -32,7 +43,9 @@ char *rm_native_credentials(const char *path, const char *command);
 char *rm_discovery_host(const char *addresses);
 char *rm_poll_event(RMEngine *);
 RMFrame *rm_take_frame(RMEngine *);
+RMCursor *rm_take_cursor(RMEngine *);
 void rm_string_free(char *);
 void rm_frame_free(RMFrame *);
+void rm_cursor_free(RMCursor *);
 void rm_destroy(RMEngine *);
 #endif

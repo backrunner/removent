@@ -11,7 +11,7 @@ struct RemoventApp: App {
                 .onAppear { delegate.sync = model.cloudSync }
                 .onChange(of:phase) { _, phase in
                     if phase == .background { model.background() }
-                    else if phase == .active { model.foreground() }
+                    else if phase == .active || (phase == .inactive && model.isBackgrounded) { model.foreground() }
                 }
         }
     }

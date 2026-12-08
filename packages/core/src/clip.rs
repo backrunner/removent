@@ -14,6 +14,19 @@ pub trait TextClipboard: Send + Sync {
     fn change_count(&self) -> Result<u64, String>;
     fn read(&self) -> Result<String, String>;
     fn write(&self, text: &str) -> Result<(), String>;
+    /// Optional wake handle signaled when local clipboard content changes out-of-band,
+    /// allowing the poller to dispatch updates immediately without waiting for the next tick.
+    fn change_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
+    /// Whether a forced pre-paste snapshot should be taken before forwarding a paste
+    /// shortcut (`Cmd+V` / `Ctrl+V`). Direct OS bridges default to `true`; push-based
+    /// mirror bridges return `true` only when a local update has not yet been acknowledged
+    /// by the peer (`acked_cc`), avoiding overwriting remote non-text or pre-existing
+    /// clipboard contents with an empty or stale mirror.
+    fn should_force_paste_snapshot(&self, _acked_cc: u64) -> bool {
+        true
+    }
 }
 
 /// In-memory clipboard for tests / headless environments.
@@ -57,6 +70,10 @@ pub struct ClipSyncState {
     pub suppress_cc: AtomicU64,
     /// Last seen local change count.
     pub last_seen_cc: AtomicU64,
+    /// Highest local change count whose `ClipboardSync` has been acknowledged by the peer.
+    acked_cc: AtomicU64,
+    /// Bounded in-flight `(seq, cc)` pairs awaiting `ClipboardAck`.
+    in_flight: Mutex<std::collections::VecDeque<(u32, u64)>>,
 }
 
 impl ClipSyncState {
@@ -67,7 +84,22 @@ impl ClipSyncState {
             access: Mutex::new(()),
             suppress_cc: AtomicU64::new(0),
             last_seen_cc: AtomicU64::new(cc),
+            acked_cc: AtomicU64::new(0),
+            in_flight: Mutex::new(std::collections::VecDeque::new()),
         }
+    }
+    /// Record peer acknowledgement of a previously emitted clipboard sequence.
+    pub fn note_ack(&self, seq: u32) {
+        let mut in_flight = self.in_flight.lock().unwrap();
+        if let Some(pos) = in_flight.iter().position(|(s, _)| *s == seq) {
+            let (_, cc) = in_flight.remove(pos).unwrap();
+            let acked = self.acked_cc.fetch_max(cc, Ordering::SeqCst).max(cc);
+            in_flight.retain(|(_, c)| *c > acked);
+        }
+    }
+    /// Highest local change count acknowledged by the peer.
+    pub fn acked_change_count(&self) -> u64 {
+        self.acked_cc.load(Ordering::SeqCst)
     }
     /// Capture a stable text snapshot. A paste forces a snapshot even if the
     /// content predates this connection or was already received from the peer.
@@ -98,8 +130,16 @@ impl ClipSyncState {
             if text.len() > MAX_CLIPBOARD_BYTES {
                 return Err("clipboard content exceeds cap".into());
             }
+            let seq = self.seq.fetch_add(1, Ordering::SeqCst);
+            {
+                let mut in_flight = self.in_flight.lock().unwrap();
+                if in_flight.len() >= 32 {
+                    in_flight.pop_front();
+                }
+                in_flight.push_back((seq, cc));
+            }
             return Ok(Some(ControlMsg::ClipboardSync {
-                seq: self.seq.fetch_add(1, Ordering::SeqCst),
+                seq,
                 format: ClipFormat::TextUtf8,
                 data: text.into_bytes(),
             }));
@@ -115,11 +155,22 @@ pub fn spawn_clipboard_poller(
     cmd_tx: Sender<ControlMsg>,
     interval_ms: u64,
 ) -> tokio::task::JoinHandle<()> {
+    let notify = local.change_notify();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tick.tick().await;
+            match &notify {
+                Some(notify) => {
+                    tokio::select! {
+                        _ = tick.tick() => {}
+                        _ = notify.notified() => {}
+                    }
+                }
+                None => {
+                    tick.tick().await;
+                }
+            }
             let Ok(Some(msg)) = state.snapshot(local.as_ref(), false) else {
                 continue;
             };
@@ -281,5 +332,78 @@ mod tests {
         assert_eq!(local.read().unwrap(), "keep");
         local.write(&"x".repeat(MAX_CLIPBOARD_BYTES + 1)).unwrap();
         assert!(state.snapshot(local.as_ref(), true).is_err());
+    }
+
+    struct NotifyingClipboard {
+        inner: Arc<MemoryClipboard>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl TextClipboard for NotifyingClipboard {
+        fn change_count(&self) -> Result<u64, String> {
+            self.inner.change_count()
+        }
+        fn read(&self) -> Result<String, String> {
+            self.inner.read()
+        }
+        fn write(&self, text: &str) -> Result<(), String> {
+            self.inner.write(text)?;
+            self.notify.notify_one();
+            Ok(())
+        }
+        fn change_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+            Some(self.notify.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn poller_wakes_immediately_on_change_notify() {
+        let clip = Arc::new(NotifyingClipboard {
+            inner: MemoryClipboard::new(),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        });
+        let state = Arc::new(ClipSyncState::new(clip.as_ref()));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        // Use a very long interval so only the Notify wake can deliver in time.
+        let handle = spawn_clipboard_poller(clip.clone(), state.clone(), tx, 60_000);
+        tokio::task::yield_now().await;
+        clip.write("instant push").unwrap();
+        let msg = tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv())
+            .await
+            .expect("notify wake timed out")
+            .expect("channel open");
+        let ControlMsg::ClipboardSync { seq, data, .. } = msg else {
+            panic!("wrong msg");
+        };
+        assert_eq!(data, b"instant push");
+        assert_eq!(state.acked_change_count(), 0);
+        state.note_ack(seq);
+        assert_eq!(state.acked_change_count(), 1);
+        handle.abort();
+    }
+
+    #[test]
+    fn clip_sync_state_tracks_acked_change_counts_across_superseded_snapshots() {
+        let local = MemoryClipboard::new();
+        let state = ClipSyncState::new(local.as_ref());
+        local.write("first").unwrap();
+        let Some(ControlMsg::ClipboardSync { seq: seq1, .. }) =
+            state.snapshot(local.as_ref(), false).unwrap()
+        else {
+            panic!()
+        };
+        local.write("second").unwrap();
+        let Some(ControlMsg::ClipboardSync { seq: seq2, .. }) =
+            state.snapshot(local.as_ref(), false).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(state.acked_change_count(), 0);
+        // Acking the newer snapshot advances acked_change_count past superseded ones.
+        state.note_ack(seq2);
+        assert_eq!(state.acked_change_count(), 2);
+        // Late/duplicate ack for seq1 does not regress acked_change_count.
+        state.note_ack(seq1);
+        assert_eq!(state.acked_change_count(), 2);
     }
 }

@@ -7,6 +7,7 @@ fn cancelled_attempt_cannot_publish_frames_pins_or_ready() {
         recovery: Default::default(),
         shared: engine.shared.clone(),
         generation: 0,
+        allow_auth_on_resume: false,
     };
     engine.stop();
     old.frame(DecodedFrame {
@@ -168,6 +169,7 @@ fn certificate_confirmation_cannot_be_consumed_by_a_stale_attempt_or_survive_can
         recovery: Default::default(),
         shared: engine.shared.clone(),
         generation: 0,
+        allow_auth_on_resume: false,
     };
     let (tx, mut rx) = oneshot::channel();
     (old.certificate_confirmation("office".into(), false))([1; 32], tx);
@@ -245,4 +247,56 @@ fn wake_configure_validates_direct_target_and_roundtrips() {
         })
         .unwrap();
     assert!(cleared.get("wake_on_lan").is_none());
+}
+
+#[test]
+fn suspend_preserves_session_for_resume_and_disconnect_clears_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::new(dir.path().to_str().unwrap(), "SuspendMobile").unwrap();
+
+    // Nothing active yet: suspend is not resumable and resume fails cleanly.
+    let idle = engine.command(Command::Suspend).unwrap();
+    assert_eq!(idle["resumable"], false);
+    assert!(engine.command(Command::Resume).is_err());
+
+    // Simulate an active session with a NativeResume token.
+    let req: Request = serde_json::from_value(json!({
+        "protocol": "removent",
+        "host": "127.0.0.1",
+        "port": 48688
+    }))
+    .unwrap();
+    engine.active_session = Some((req.connection().unwrap(), true, true));
+    *engine
+        .shared
+        .state
+        .lock()
+        .unwrap()
+        .recovery
+        .native
+        .lock()
+        .unwrap() = Some(removent_client::recovery::NativeResume {
+        token: Arc::new(Mutex::new(Some([9u8; 16]))),
+        negotiated: removent_proto::NegotiateAck {
+            video: removent_proto::VideoParams {
+                codec: removent_proto::CodecId::H264,
+                max_fps: 60,
+                max_bitrate_kbps: 8000,
+                initial_scale: 1.0,
+            },
+            audio: removent_proto::AudioParams::default(),
+            resume_token: Some([9u8; 16]),
+        },
+        fingerprint: [7u8; 32],
+    });
+
+    let suspended = engine.command(Command::Suspend).unwrap();
+    assert_eq!(suspended["resumable"], true);
+    assert!(engine.suspended.is_some());
+    assert!(engine.suspended.as_ref().unwrap().native.is_some());
+
+    // Explicit disconnect clears the suspended snapshot.
+    engine.command(Command::Disconnect).unwrap();
+    assert!(engine.suspended.is_none());
+    assert!(engine.command(Command::Resume).is_err());
 }

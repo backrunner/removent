@@ -1,4 +1,4 @@
-use crate::request::{Input, Request};
+use crate::request::Request;
 use anyhow::{Context, Result, ensure};
 use removent_client::{
     DecodedFrame,
@@ -7,7 +7,6 @@ use removent_client::{
 };
 use removent_core::{DataPaths, DeviceIdentity, MemoryClipboard, TextClipboard};
 use removent_proto::{Caps, ControlMsg};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -17,86 +16,22 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Command {
-    Validate {
-        request: Request,
-        credential_id: Option<String>,
-    },
-    Connect {
-        request: Request,
-        credential_id: Option<String>,
-    },
-    ConnectSaved {
-        id: String,
-        audio: bool,
-        clipboard: bool,
-    },
-    Disconnect,
-    PairingAddress {
-        generation: u64,
-        host: String,
-        port: u16,
-        error: Option<String>,
-    },
-    ConfirmCertificate {
-        generation: u64,
-        accept: bool,
-    },
-    Pin {
-        generation: u64,
-        pin: String,
-        #[serde(default)]
-        remember: bool,
-    },
-    Input {
-        generation: u64,
-        event: Input,
-    },
-    Clipboard {
-        generation: u64,
-        text: String,
-    },
-    ReadClipboard {
-        generation: u64,
-    },
-    Keyframe {
-        generation: u64,
-    },
-    Sync {
-        command: removent_client::cloud_sync::Command,
-    },
-    List,
-    Save {
-        request: Request,
-        name: String,
-        id: Option<String>,
-        credential_id: Option<String>,
-    },
-    Delete {
-        id: String,
-    },
-    WakeSend {
-        id: Option<String>,
-        mac_address: Option<String>,
-        destination: Option<String>,
-        port: Option<String>,
-    },
-    WakeConfigure {
-        id: Option<String>,
-        request: Option<Request>,
-        name: Option<String>,
-        mac_address: Option<String>,
-        destination: Option<String>,
-        port: Option<String>,
-    },
+mod command;
+pub use command::Command;
+
+struct SuspendedSession {
+    request: ConnectionRequest,
+    audio: bool,
+    clipboard: bool,
+    native: Option<removent_client::recovery::NativeResume>,
 }
 
 pub struct Engine {
     runtime: Option<tokio::runtime::Runtime>,
     pub shared: Arc<Shared>,
     task: Option<tokio::task::JoinHandle<()>>,
+    active_session: Option<(ConnectionRequest, bool, bool)>,
+    suspended: Option<SuspendedSession>,
 }
 
 pub struct Shared {
@@ -110,12 +45,17 @@ pub struct State {
     pub generation: u64,
     pub events: VecDeque<Value>,
     pub frame: Option<DecodedFrame>,
+    pub cursor: Option<removent_client::CursorUpdate>,
     pub audio: Arc<removent_client::audio::AudioQueue>,
     pub audio_rate: u32,
     pub audio_channels: u8,
     recovery: removent_client::recovery::Recovery,
     input: Option<InputChannel>,
     control: Option<mpsc::Sender<ControlMsg>>,
+    probe: Option<mpsc::Sender<()>>,
+    media_pause: Option<mpsc::Sender<bool>>,
+    network_profile_tx: Option<mpsc::Sender<(removent_proto::NetworkProfile, u32)>>,
+    network_profile: (removent_proto::NetworkProfile, u32),
     pin: Option<oneshot::Sender<credentials::Answer>>,
     certificate: Option<oneshot::Sender<bool>>,
     auth_mode: removent_core::AuthenticationMode,
@@ -131,9 +71,13 @@ pub struct State {
 impl State {
     fn clear_session(&mut self) {
         self.frame = None;
+        self.cursor = None;
         self.audio.clear();
         self.input = None;
         self.control = None;
+        self.probe = None;
+        self.media_pause = None;
+        self.network_profile_tx = None;
         self.pin = None;
         self.certificate = None;
         #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -173,6 +117,7 @@ struct Attempt {
     shared: Arc<Shared>,
     generation: u64,
     recovery: removent_client::recovery::Recovery,
+    allow_auth_on_resume: bool,
 }
 impl Attempt {
     fn update(&self, f: impl FnOnce(&mut State)) {
@@ -209,6 +154,9 @@ impl Attempt {
     }
     fn frame(&self, frame: DecodedFrame) {
         self.update(|s| s.frame = Some(frame));
+    }
+    fn cursor(&self, cursor: removent_client::CursorUpdate) {
+        self.update(|s| s.cursor = Some(cursor));
     }
     fn finish(&self, result: Result<()>) {
         self.update(|s| {
@@ -270,6 +218,8 @@ impl Engine {
                 state: Mutex::new(State::default()),
             }),
             task: None,
+            active_session: None,
+            suspended: None,
         })
     }
 
@@ -291,13 +241,30 @@ impl Engine {
         audio: bool,
         clipboard: bool,
     ) -> Result<Value> {
+        self.connect_with_resume(request, audio, clipboard, None, false)
+    }
+
+    fn connect_with_resume(
+        &mut self,
+        request: ConnectionRequest,
+        audio: bool,
+        clipboard: bool,
+        native_resume: Option<removent_client::recovery::NativeResume>,
+        allow_auth_on_resume: bool,
+    ) -> Result<Value> {
+        self.suspended = None;
         let generation = self.stop();
+        self.active_session = Some((request.clone(), audio, clipboard));
         let recovery = removent_client::recovery::Recovery::default();
+        if let Some(resume) = native_resume {
+            *recovery.native.lock().unwrap() = Some(resume);
+        }
         self.shared.state.lock().unwrap().recovery = recovery.clone();
         let attempt = Attempt {
             shared: self.shared.clone(),
             generation,
             recovery,
+            allow_auth_on_resume,
         };
         self.task = Some(self.runtime.as_ref().unwrap().spawn(async move {
             let mut changes = attempt.recovery.subscribe();
@@ -306,7 +273,7 @@ impl Engine {
                     let state = changes.borrow_and_update().clone();
                     if matches!(state, removent_client::recovery::State::Offline | removent_client::recovery::State::Reconnecting { .. }) {
                         attempt.update(|s| {
-                            s.input = None; s.control = None; s.audio.clear(); s.pin = None; s.certificate = None;
+                            s.input = None; s.control = None; s.probe = None; s.media_pause = None; s.network_profile_tx = None; s.audio.clear(); s.pin = None; s.certificate = None;
                             s.event(json!({"generation":attempt.generation, "type":"recovery",
                                 "offline":state == removent_client::recovery::State::Offline,
                                 "visible":matches!(state, removent_client::recovery::State::Offline | removent_client::recovery::State::Reconnecting { after_offline: true })}));
@@ -326,6 +293,33 @@ impl Engine {
             attempt.finish(result);
         }));
         Ok(json!({"generation":generation}))
+    }
+
+    fn suspend(&mut self) -> Value {
+        let suspended = self
+            .active_session
+            .clone()
+            .map(|(request, audio, clipboard)| {
+                let state = self.shared.state.lock().unwrap();
+                let resolved = state
+                    .recovery
+                    .destination
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or(request);
+                let native = state.recovery.native.lock().unwrap().clone();
+                SuspendedSession {
+                    request: resolved,
+                    audio,
+                    clipboard,
+                    native,
+                }
+            });
+        let resumable = suspended.is_some();
+        self.suspended = suspended;
+        let generation = self.stop();
+        json!({"generation": generation, "resumable": resumable})
     }
 
     pub fn command(&mut self, command: Command) -> Result<Value> {
@@ -372,7 +366,54 @@ impl Engine {
                 saved.touch(&id)?;
                 self.connect(request, audio, clipboard)
             }
-            Command::Disconnect => Ok(json!({"generation":self.stop()})),
+            Command::Disconnect => {
+                self.active_session = None;
+                self.suspended = None;
+                Ok(json!({"generation": self.stop()}))
+            }
+            Command::Suspend => Ok(self.suspend()),
+            Command::Resume => {
+                let suspended = self
+                    .suspended
+                    .take()
+                    .context("No suspended session to resume")?;
+                self.connect_with_resume(
+                    suspended.request,
+                    suspended.audio,
+                    suspended.clipboard,
+                    suspended.native,
+                    true,
+                )
+            }
+            Command::ForegroundProbe { generation } => {
+                let s = self.shared.state.lock().unwrap();
+                if s.generation == generation
+                    && let Some(probe) = s.probe.as_ref()
+                {
+                    let _ = probe.try_send(());
+                }
+                Ok(Value::Null)
+            }
+            Command::SetMediaPaused { generation, paused } => {
+                let s = self.shared.state.lock().unwrap();
+                if s.generation == generation
+                    && let Some(tx) = s.media_pause.as_ref()
+                {
+                    let _ = tx.try_send(paused);
+                }
+                Ok(Value::Null)
+            }
+            Command::SetNetworkProfile {
+                profile,
+                max_bitrate_kbps,
+            } => {
+                let mut s = self.shared.state.lock().unwrap();
+                s.network_profile = (profile, max_bitrate_kbps);
+                if let Some(tx) = s.network_profile_tx.as_ref() {
+                    let _ = tx.try_send((profile, max_bitrate_kbps));
+                }
+                Ok(Value::Null)
+            }
             Command::Sync { command } => Ok(removent_client::cloud_sync::dispatch(
                 &self.shared.paths,
                 command,

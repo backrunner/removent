@@ -168,7 +168,20 @@ pub(super) async fn run_native(
         .then(|| attempt.certificate_confirmation(destination, false));
     let resume = attempt.recovery.native.lock().unwrap().clone();
     let mut session = if let Some(resume) = resume {
-        resume.reconnect(address, identity, config()).await?
+        let pin_request = attempt.allow_auth_on_resume.then(|| {
+            credentials::prompt(attempt.clone(), Some(resume.fingerprint), pending.clone())
+        });
+        resume
+            .reconnect_with_pin(address, identity, config(), pin_request)
+            .await
+            .map_err(|error| {
+                error
+                    .downcast::<removent_client::ConnectError>()
+                    .map(|ce| {
+                        anyhow::Error::from(credentials::authentication_failure(ce, &pending))
+                    })
+                    .unwrap_or_else(|other| other)
+            })?
     } else {
         removent_client::connect_session_with_confirmation(
             endpoint(address, identity, expected)?,
@@ -245,27 +258,60 @@ pub(super) async fn run_native(
     }
     {
         let params = session.negotiated.audio;
+        let (probe_tx, mut probe_rx) = mpsc::channel::<()>(2);
+        let (pause_tx, mut pause_rx) = mpsc::channel::<bool>(4);
+        let (profile_tx, mut profile_rx) =
+            mpsc::channel::<(removent_proto::NetworkProfile, u32)>(4);
+        let mut initial_profile = (removent_proto::NetworkProfile::Normal, 0);
         attempt.update(|s| {
             s.input = Some(InputChannel::Ordered(session.input_tx.clone()));
             s.control = Some(session.cmd_tx.clone());
+            s.probe = Some(probe_tx);
+            s.media_pause = Some(pause_tx);
+            s.network_profile_tx = Some(profile_tx);
+            initial_profile = s.network_profile;
             s.pin = None;
             s.clipboard = clipboard.then(|| clip.clone());
             s.audio = Arc::new(removent_client::audio::AudioQueue::default());
             s.audio_rate = params.sample_rate;
             s.audio_channels = params.channels;
         });
+        if initial_profile.0 != removent_proto::NetworkProfile::Normal || initial_profile.1 > 0 {
+            session.set_network_profile(initial_profile.0, initial_profile.1);
+        }
         attempt.recovery.connected();
         attempt.event(
             json!({"type":"ready", "codec":format!("{:?}", session.negotiated.video.codec),
             "audio":params.enabled, "sample_rate":params.sample_rate, "channels":params.channels,
             "clipboard":clipboard, "refresh":true, "mobile_host":session.is_mobile_host(),
+            "host_os":session.host_os(),
+            "supports_media_pause":session.supports_media_pause(),
+            "supports_network_hint":session.supports_network_hint(),
             "fingerprint":hex::encode(peer_pin), "resolved":resolved}),
         );
         let mut pcm_open = params.enabled;
+        let mut cursor_open = true;
+        let mut probe_nonce: u64 = 1;
+        let mut probe_deadline: Option<tokio::time::Instant> = None;
+        let mut probe_expected_pong: u64 = 0;
+        let mut probe_check = tokio::time::interval(Duration::from_millis(150));
+        probe_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 frame = session.decoded_bgra_rx.recv() => {
-                    match frame { Some(f) => attempt.frame(f), None => break }
+                    match frame {
+                        Some(f) => {
+                            probe_deadline = None;
+                            attempt.frame(f);
+                        }
+                        None => break,
+                    }
+                }
+                cursor = session.cursor_rx.recv(), if cursor_open => {
+                    match cursor {
+                        Some(c) => attempt.cursor(c),
+                        None => cursor_open = false,
+                    }
                 }
                 pcm = session.decoded_pcm_rx.recv(), if pcm_open => {
                     match pcm {
@@ -275,11 +321,42 @@ pub(super) async fn run_native(
                         None => pcm_open = false,
                     }
                 }
+                paused = pause_rx.recv() => {
+                    if let Some(paused) = paused {
+                        session.set_media_paused(paused);
+                    }
+                }
+                profile = profile_rx.recv() => {
+                    if let Some((profile, max_bitrate_kbps)) = profile {
+                        session.set_network_profile(profile, max_bitrate_kbps);
+                    }
+                }
+                probe = probe_rx.recv() => {
+                    if probe.is_some() {
+                        session.set_media_paused(false);
+                        probe_nonce = probe_nonce.wrapping_add(1).max(1);
+                        probe_expected_pong = probe_nonce;
+                        let _ = session.cmd_tx.try_send(ControlMsg::KeyframeRequest);
+                        let _ = session.cmd_tx.try_send(ControlMsg::Ping { ts_us: probe_nonce });
+                        probe_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1500));
+                    }
+                }
+                _ = probe_check.tick(), if probe_deadline.is_some() => {
+                    if session.last_pong_us() == probe_expected_pong {
+                        probe_deadline = None;
+                    } else if probe_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                        session.interrupt_for_recovery();
+                        break;
+                    }
+                }
             }
         }
         attempt.update(|s| {
             s.input = None;
             s.control = None;
+            s.probe = None;
+            s.media_pause = None;
+            s.network_profile_tx = None;
             s.audio.clear();
         });
         if !session.was_interrupted() {

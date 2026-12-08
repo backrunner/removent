@@ -296,6 +296,100 @@ pub unsafe extern "C" fn rm_audio_renderer_free(
     }
 }
 
+#[repr(C)]
+pub struct Cursor {
+    /// 0 = default OS cursor, 1 = RGBA8888 bitmap, 2 = hidden
+    pub kind: u8,
+    pub width: u16,
+    pub height: u16,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+    pub data: *mut u8,
+    pub len: usize,
+    pub generation: u64,
+}
+
+/// # Safety
+/// `engine` is a live handle. Free a non-null result with `rm_cursor_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_take_cursor(engine: *mut Engine) -> *mut Cursor {
+    let Some(engine) = (unsafe { engine.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    let mut state = engine
+        .shared
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(cursor) = state.cursor.take() else {
+        return std::ptr::null_mut();
+    };
+    let generation = state.generation;
+    let out = match cursor {
+        removent_client::CursorUpdate::Default => Cursor {
+            kind: 0,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            data: std::ptr::null_mut(),
+            len: 0,
+            generation,
+        },
+        removent_client::CursorUpdate::Hidden => Cursor {
+            kind: 2,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            data: std::ptr::null_mut(),
+            len: 0,
+            generation,
+        },
+        removent_client::CursorUpdate::Bitmap {
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+            rgba,
+        } => {
+            if width == 0
+                || height == 0
+                || rgba.len() != usize::from(width) * usize::from(height) * 4
+            {
+                return std::ptr::null_mut();
+            }
+            let len = rgba.len();
+            let data = Box::into_raw(rgba.into_boxed_slice()) as *mut u8;
+            Cursor {
+                kind: 1,
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                data,
+                len,
+                generation,
+            }
+        }
+    };
+    Box::into_raw(Box::new(out))
+}
+
+/// # Safety
+/// Pass only an unmodified `rm_take_cursor` result, at most once. Null is allowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_cursor_free(cursor: *mut Cursor) {
+    if !cursor.is_null() {
+        let cursor = unsafe { Box::from_raw(cursor) };
+        if !cursor.data.is_null() {
+            drop(unsafe {
+                Box::from_raw(std::ptr::slice_from_raw_parts_mut(cursor.data, cursor.len))
+            });
+        }
+    }
+}
+
 /// # Safety
 /// Pass only an unmodified rm_take_frame result, at most once. Null is allowed.
 #[unsafe(no_mangle)]
@@ -396,6 +490,51 @@ mod tests {
                 &[1, 2, 3, 255]
             );
             rm_frame_free(frame);
+        }
+    }
+
+    #[test]
+    fn cursor_abi_transfers_bitmap_default_and_hidden_safely() {
+        unsafe {
+            let dir = tempfile::tempdir().unwrap();
+            let path = CString::new(dir.path().to_str().unwrap()).unwrap();
+            let mut error = std::ptr::null_mut();
+            let engine = rm_create(path.as_ptr(), c"cursor-test".as_ptr(), &mut error);
+            assert!(!engine.is_null());
+            assert!(rm_take_cursor(engine).is_null());
+
+            let shared = &(*engine).shared;
+            shared.state.lock().unwrap().cursor = Some(removent_client::CursorUpdate::Default);
+            let default_cur = rm_take_cursor(engine);
+            assert!(!default_cur.is_null());
+            assert_eq!((*default_cur).kind, 0);
+            rm_cursor_free(default_cur);
+
+            shared.state.lock().unwrap().cursor = Some(removent_client::CursorUpdate::Hidden);
+            let hidden_cur = rm_take_cursor(engine);
+            assert!(!hidden_cur.is_null());
+            assert_eq!((*hidden_cur).kind, 2);
+            rm_cursor_free(hidden_cur);
+
+            shared.state.lock().unwrap().cursor = Some(removent_client::CursorUpdate::Bitmap {
+                width: 2,
+                height: 1,
+                hotspot_x: 1,
+                hotspot_y: 0,
+                rgba: vec![10, 20, 30, 255, 0, 0, 0, 0],
+            });
+            let bitmap_cur = rm_take_cursor(engine);
+            rm_destroy(engine);
+            assert!(!bitmap_cur.is_null());
+            assert_eq!((*bitmap_cur).kind, 1);
+            assert_eq!((*bitmap_cur).width, 2);
+            assert_eq!((*bitmap_cur).height, 1);
+            assert_eq!((*bitmap_cur).hotspot_x, 1);
+            assert_eq!(
+                std::slice::from_raw_parts((*bitmap_cur).data, (*bitmap_cur).len),
+                &[10, 20, 30, 255, 0, 0, 0, 0]
+            );
+            rm_cursor_free(bitmap_cur);
         }
     }
 }

@@ -7,6 +7,7 @@ fn fixture() -> (tempfile::TempDir, Engine, Attempt) {
         shared: engine.shared.clone(),
         generation: 0,
         recovery: Default::default(),
+        allow_auth_on_resume: false,
     };
     (dir, engine, attempt)
 }

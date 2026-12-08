@@ -48,11 +48,28 @@ pub(super) async fn run(
             })
             .await
             .context("VNC connection timed out")??;
-            attempt.update(|s| s.input = Some(InputChannel::Ordered(session.cmd_tx.clone())));
+            let (pause_tx, mut pause_rx) = mpsc::channel::<bool>(4);
+            attempt.update(|s| {
+                s.input = Some(InputChannel::Ordered(session.cmd_tx.clone()));
+                s.media_pause = Some(pause_tx);
+            });
             attempt.recovery.connected();
-            attempt.event(json!({"type":"ready", "codec":"VNC", "audio":false, "clipboard":false}));
-            while let Some(frame) = session.decoded_bgra_rx.recv().await {
-                attempt.frame(frame);
+            attempt.event(json!({"type":"ready", "codec":"VNC", "audio":false, "clipboard":false, "host_os":session.host_os, "supports_media_pause":true}));
+            let mut cursor_open = true;
+            loop {
+                tokio::select! {
+                    frame = session.decoded_bgra_rx.recv() => {
+                        match frame { Some(f) => attempt.frame(f), None => break }
+                    }
+                    cursor = session.cursor_rx.recv(), if cursor_open => {
+                        match cursor { Some(c) => attempt.cursor(c), None => cursor_open = false }
+                    }
+                    paused = pause_rx.recv() => {
+                        if let Some(paused) = paused {
+                            let _ = session.cmd_tx.try_send(ControlMsg::MediaPause { paused });
+                        }
+                    }
+                }
             }
             (&mut session.completion)
                 .await
@@ -60,16 +77,25 @@ pub(super) async fn run(
             Ok(())
         }
         ConnectionProtocol::Rdp => {
-            let mut session = removent_client::rdp::connect_rdp_with_progress(
+            let mut session = removent_client::rdp::connect_rdp_with_options(
                 request,
                 Some(attempt.progress_sink()),
+                false,
             )
             .await?;
             attempt.update(|s| s.input = Some(InputChannel::Rdp(session.cmd_tx.clone())));
             attempt.recovery.connected();
-            attempt.event(json!({"type":"ready", "codec":"RDP", "audio":false, "clipboard":false}));
-            while let Some(frame) = session.decoded_bgra_rx.recv().await {
-                attempt.frame(frame);
+            attempt.event(json!({"type":"ready", "codec":"RDP", "audio":false, "clipboard":false, "host_os":"windows", "supports_media_pause":false}));
+            let mut cursor_open = true;
+            loop {
+                tokio::select! {
+                    frame = session.decoded_bgra_rx.recv() => {
+                        match frame { Some(f) => attempt.frame(f), None => break }
+                    }
+                    cursor = session.cursor_rx.recv(), if cursor_open => {
+                        match cursor { Some(c) => attempt.cursor(c), None => cursor_open = false }
+                    }
+                }
             }
             (&mut session.completion)
                 .await

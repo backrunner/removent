@@ -2,10 +2,21 @@ use super::*;
 
 /// Audio send loop: Opus encode → audio packet stream. Exits when `cancel` fires.
 pub fn spawn_audio_loop(
+    stream: removent_net::quinn::SendStream,
+    audio_rx: mpsc::Receiver<removent_media_capture::AudioFrame>,
+    bitrate_kbps: u32,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let (_tx, paused_rx) = tokio::sync::watch::channel(false);
+    spawn_audio_loop_with_pause(stream, audio_rx, bitrate_kbps, cancel, paused_rx)
+}
+
+pub fn spawn_audio_loop_with_pause(
     mut stream: removent_net::quinn::SendStream,
     mut audio_rx: mpsc::Receiver<removent_media_capture::AudioFrame>,
     bitrate_kbps: u32,
     cancel: CancellationToken,
+    paused_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // Input/control is higher priority; audio must not sit behind a video IDR.
@@ -35,6 +46,11 @@ pub fn spawn_audio_loop(
                         frame
                     }
                 };
+                if *paused_rx.borrow() {
+                    // Drop audio frames while client paused media in background
+                    // to avoid wasting Opus CPU and cellular/WAN bandwidth.
+                    continue;
+                }
                 let (seq, packet) = match encoder.encode_frame(&frame.samples) {
                     Ok(x) => x,
                     Err(e) => {

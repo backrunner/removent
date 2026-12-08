@@ -99,10 +99,20 @@ impl Drop for ControlCleanup {
 /// injection/clipboard application) plus outbound command forwarding. The only task
 /// holding the sink for the duration of the session.
 pub fn spawn_control_pump(
+    source: ControlSource,
+    sink: ControlSink,
+    deps: ControlPumpDeps,
+    cmd_rx: mpsc::Receiver<ControlMsg>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_control_pump_with_pause(source, sink, deps, cmd_rx, None)
+}
+
+pub fn spawn_control_pump_with_pause(
     mut source: ControlSource,
     sink: ControlSink,
     deps: ControlPumpDeps,
     mut cmd_rx: mpsc::Receiver<ControlMsg>,
+    media_paused: Option<tokio::sync::watch::Sender<bool>>,
 ) -> tokio::task::JoinHandle<()> {
     let mut cleanup = ControlCleanup {
         tracker: Default::default(),
@@ -401,6 +411,57 @@ pub fn spawn_control_pump(
                                         break;
                                     }
                                 }
+                                ControlMsg::MediaPause { paused } => {
+                                    tracing::info!(paused, "client media pause updated");
+                                    if let Some(tx) = &media_paused {
+                                        tx.send_replace(paused);
+                                    }
+                                    if let Some(controller) = &deps.controller {
+                                        controller.lock().unwrap().pause_recovery();
+                                    }
+                                }
+                                ControlMsg::NetworkHint {
+                                    profile,
+                                    max_bitrate_kbps,
+                                    congested,
+                                } => {
+                                    let decision = deps.controller.as_ref().and_then(|controller| {
+                                        let mut controller = controller.lock().unwrap();
+                                        let updated = controller.set_network_hint(
+                                            profile,
+                                            max_bitrate_kbps,
+                                            congested,
+                                        );
+                                        if let Some(delivery) = &deps.delivery {
+                                            delivery.update_send_budget(controller.state().bitrate_kbps);
+                                        }
+                                        updated
+                                    });
+                                    if let Some(st) = decision {
+                                        tracing::info!(
+                                            ?profile,
+                                            max_bitrate_kbps,
+                                            congested,
+                                            bitrate_kbps = st.bitrate_kbps,
+                                            fps = st.fps,
+                                            scale = st.scale,
+                                            "video quality negotiated from client network hint"
+                                        );
+                                        if let Some(tx) = &deps.quality_tx {
+                                            tx.send_replace(st);
+                                        }
+                                        if writer
+                                            .enqueue(ControlMsg::QualityControl {
+                                                bitrate_kbps: st.bitrate_kbps,
+                                                fps: st.fps,
+                                                scale: st.scale,
+                                            })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
                                 ControlMsg::SessionEnd { .. } => break,
                                 _ => {}
                             },
@@ -422,6 +483,13 @@ pub fn spawn_control_pump(
                         }
                     }
                     _ = sample_tick.tick() => {
+                        if media_paused.as_ref().is_some_and(|tx| *tx.borrow()) {
+                            let _ = sample_elapsed_ms(&mut last_sample_at);
+                            if let Some(controller) = &deps.controller {
+                                controller.lock().unwrap().pause_recovery();
+                            }
+                            continue;
+                        }
                         let elapsed = sample_elapsed_ms(&mut last_sample_at);
                         let (local, write_backpressure) = deps.delivery.as_ref()
                             .map_or((None, false), |health| health.sample_with_write_backpressure());

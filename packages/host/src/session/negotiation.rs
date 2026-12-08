@@ -12,10 +12,21 @@ pub(super) fn server_feature_bits(mobile_host: bool, automation_supported: bool)
             0
         }
         | removent_proto::feature_bits::DYNAMIC_VIDEO
+        | removent_proto::feature_bits::MEDIA_PAUSE
+        | removent_proto::feature_bits::NETWORK_HINT
         | if mobile_host {
             removent_proto::feature_bits::MOBILE_HOST
         } else {
             removent_proto::feature_bits::TRACKPAD_GESTURES
+                | if cfg!(target_os = "macos") {
+                    removent_proto::feature_bits::HOST_OS_MACOS
+                } else if cfg!(windows) {
+                    removent_proto::feature_bits::HOST_OS_WINDOWS
+                } else if cfg!(target_os = "linux") {
+                    removent_proto::feature_bits::HOST_OS_LINUX
+                } else {
+                    0
+                }
         }
         | if automation_supported {
             removent_proto::feature_bits::AUTOMATION_HANDOVER

@@ -194,8 +194,10 @@ mod resume;
 mod tests;
 mod video;
 
-pub use audio::spawn_audio_loop;
-pub use control::{ControlPumpDeps, TokenBucket, spawn_control_pump};
+pub use audio::{spawn_audio_loop, spawn_audio_loop_with_pause};
+pub use control::{
+    ControlPumpDeps, TokenBucket, spawn_control_pump, spawn_control_pump_with_pause,
+};
 pub use handshake::{serve_connection, serve_connection_with_display};
 #[cfg(test)]
 use resume::{PAIRING_BEGIN_MIN_INTERVAL, PairingBeginLimiter, resume_store};
@@ -204,6 +206,8 @@ use resume::{
     invalidate_resume, now_unix, pairing_begin_limiter, remember_resume, remember_resume_policy,
     resume_policy_matches, validate_resume_full,
 };
-pub use video::{MAX_CAPTURE_H, MAX_CAPTURE_W, fit_capture_dims, spawn_video_loop};
+pub use video::{
+    MAX_CAPTURE_H, MAX_CAPTURE_W, fit_capture_dims, spawn_video_loop, spawn_video_loop_with_pause,
+};
 #[cfg(test)]
 use video::{mark_submitted_frame_sent, scaled_dims};

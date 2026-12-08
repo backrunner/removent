@@ -26,6 +26,43 @@ pub(super) fn mark_submitted_frame_sent(
 /// encoding a new size cannot change the interpretation of queued old input.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_video_loop(
+    stream: removent_net::quinn::SendStream,
+    video_rx: removent_core::latest::Receiver<removent_media_capture::CapturedVideoFrame>,
+    keyframe_req_rx: mpsc::Receiver<()>,
+    quality_rx: tokio::sync::watch::Receiver<QualityState>,
+    codec: CodecId,
+    width: usize,
+    height: usize,
+    bitrate_kbps: u32,
+    fps: u8,
+    cancel: CancellationToken,
+    fatal_tx: Option<mpsc::Sender<ControlMsg>>,
+    capture_display_id: u64,
+    delivery: Option<Arc<crate::delivery::DeliveryHealth>>,
+    input: Option<Arc<dyn InputSink>>,
+) -> tokio::task::JoinHandle<()> {
+    let (_tx, paused_rx) = tokio::sync::watch::channel(false);
+    spawn_video_loop_with_pause(
+        stream,
+        video_rx,
+        keyframe_req_rx,
+        quality_rx,
+        codec,
+        width,
+        height,
+        bitrate_kbps,
+        fps,
+        cancel,
+        fatal_tx,
+        capture_display_id,
+        delivery,
+        input,
+        paused_rx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_video_loop_with_pause(
     mut stream: removent_net::quinn::SendStream,
     mut video_rx: removent_core::latest::Receiver<removent_media_capture::CapturedVideoFrame>,
     mut keyframe_req_rx: mpsc::Receiver<()>,
@@ -40,6 +77,7 @@ pub fn spawn_video_loop(
     _capture_display_id: u64,
     delivery: Option<Arc<crate::delivery::DeliveryHealth>>,
     _input: Option<Arc<dyn InputSink>>,
+    mut paused_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     let cancel_on_exit = cancel.clone().drop_guard();
     tokio::spawn(async move {
@@ -62,6 +100,8 @@ pub fn spawn_video_loop(
                 EncoderWorker::new(codec, dims.0, dims.1, quality.bitrate_kbps, quality.fps)
                     .await?;
             let mut quality_open = true;
+            let mut pause_open = true;
+            let mut media_paused = *paused_rx.borrow_and_update();
             let mut capture_open = true;
             let mut next_frame = tokio::time::Instant::now();
             let mut last_raw: Option<Arc<CapturedVideoFrame>> = None;
@@ -102,7 +142,24 @@ pub fn spawn_video_loop(
                         encode_us = 0;
                         write_us = 0;
                     }
-                    _ = tokio::time::sleep_until(last_sent + Duration::from_secs(1)), if quality != ceiling && last_raw.is_some() && !pending => {
+                    changed = paused_rx.changed(), if pause_open => {
+                        if changed.is_err() { pause_open = false; continue; }
+                        let paused = *paused_rx.borrow_and_update();
+                        if paused != media_paused {
+                            media_paused = paused;
+                            if !media_paused {
+                                // Resuming from background keepalive: push a fresh IDR
+                                // frame immediately without waiting for screen changes.
+                                dedup.reset();
+                                submitted.clear();
+                                force = true;
+                                pending = last_raw.is_some();
+                                last_sent = tokio::time::Instant::now();
+                                next_frame = tokio::time::Instant::now();
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep_until(last_sent + Duration::from_secs(1)), if !media_paused && quality != ceiling && last_raw.is_some() && !pending => {
                         // Probe only while degraded. Reuse temporal references:
                         // forcing a large I-frame every second can itself congest
                         // a WAN link. Quality changes and explicit requests still
@@ -165,7 +222,7 @@ pub fn spawn_video_loop(
                         last_raw = Some(Arc::new(frame));
                         pending = true;
                     }
-                    _ = tokio::time::sleep_until(next_frame), if pending => {
+                    _ = tokio::time::sleep_until(next_frame), if pending && !media_paused => {
                         pending = false;
                         let encode_started = std::time::Instant::now();
                         let raw = last_raw.as_ref().expect("pending capture");

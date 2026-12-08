@@ -114,3 +114,80 @@ async fn dynamic_resolution(native: bool) {
     cancel.cancel();
     video.await.unwrap();
 }
+
+#[tokio::test]
+async fn media_pause_halts_video_and_forces_keyframe_on_resume() {
+    let codec = if cfg!(target_os = "macos") {
+        CodecId::Hevc
+    } else {
+        CodecId::H264
+    };
+    let (_endpoints, client, host) = quic_pair().await;
+    let (tx, rx) = removent_core::latest::channel();
+    let (_kf, kf_rx) = mpsc::channel(1);
+    let maximum = QualityState {
+        bitrate_kbps: 4_000,
+        fps: 30,
+        scale: 1.,
+    };
+    let (_quality, quality_rx) = tokio::sync::watch::channel(maximum);
+    let (pause_tx, pause_rx) = tokio::sync::watch::channel(false);
+    let cancel = CancellationToken::new();
+    let _guard = cancel.clone().drop_guard();
+    let video = spawn_video_loop_with_pause(
+        host.open_media_stream().await.unwrap(),
+        rx,
+        kf_rx,
+        quality_rx,
+        codec,
+        640,
+        360,
+        4_000,
+        30,
+        cancel.clone(),
+        None,
+        0,
+        None,
+        None,
+        pause_rx,
+    );
+    let make_frame = |ts_us: i64, tint: u8| {
+        removent_media_capture::CapturedVideoFrame::new(
+            [tint, 90, 160, 255].repeat(640 * 360),
+            640,
+            360,
+            ts_us,
+        )
+    };
+    tx.send(make_frame(1_000, 40)).unwrap();
+    let mut stream = client.accept_media_stream().await.unwrap();
+    let (first, _) = video_packet(&mut stream).await;
+    assert!(first.is_keyframe());
+
+    // Pause media and continue pushing captured frames; none may be transmitted.
+    pause_tx.send_replace(true);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for i in 1..=3 {
+        tx.send(make_frame(100_000 * i, (40 + i * 20) as u8))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let paused_recv =
+        tokio::time::timeout(Duration::from_millis(250), video_packet(&mut stream)).await;
+    assert!(
+        paused_recv.is_err(),
+        "no video frames should be transmitted while media is paused"
+    );
+
+    // Resume media: host should immediately emit a fresh keyframe.
+    pause_tx.send_replace(false);
+    tx.send(make_frame(500_000, 200)).unwrap();
+    let (resumed, _) = video_packet(&mut stream).await;
+    assert!(
+        resumed.is_keyframe(),
+        "resuming from media pause must emit an immediate IDR keyframe"
+    );
+
+    cancel.cancel();
+    video.await.unwrap();
+}

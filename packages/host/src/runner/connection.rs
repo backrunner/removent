@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::session::{
-    ControlPumpDeps, HostConfig, HostInteractions, serve_connection_with_display, spawn_audio_loop,
-    spawn_control_pump, spawn_video_loop,
+    ControlPumpDeps, HostConfig, HostInteractions, serve_connection_with_display,
+    spawn_audio_loop_with_pause, spawn_control_pump_with_pause, spawn_video_loop_with_pause,
 };
 
 /// Resets the mDNS busy bit when the session task exits (any path).
@@ -236,7 +236,14 @@ pub(super) async fn run_connection(
         peer_fp: Some(established.peer_fp_hex.clone()),
         delivery: Some(delivery.clone()),
     };
-    tasks.0.push(spawn_control_pump(source, sink, deps, cmd_rx));
+    let (media_paused_tx, media_paused_rx) = tokio::sync::watch::channel(false);
+    tasks.0.push(spawn_control_pump_with_pause(
+        source,
+        sink,
+        deps,
+        cmd_rx,
+        Some(media_paused_tx),
+    ));
 
     // Capture at the connection ceiling; adaptation scales encoded frames within its range.
     let (video_tx, video_rx) =
@@ -260,7 +267,7 @@ pub(super) async fn run_connection(
             return;
         }
     };
-    tasks.0.push(spawn_video_loop(
+    tasks.0.push(spawn_video_loop_with_pause(
         vstream,
         video_rx,
         kf_rx,
@@ -276,6 +283,7 @@ pub(super) async fn run_connection(
         display.id,
         Some(delivery),
         host_cfg.input_sink.clone(),
+        media_paused_rx.clone(),
     ));
     // Audio follows the negotiation result: a peer that declined audio gets no
     // audio stream, no encode loop, and no audio capture (§5.2).
@@ -289,11 +297,12 @@ pub(super) async fn run_connection(
                 return;
             }
         };
-        tasks.0.push(spawn_audio_loop(
+        tasks.0.push(spawn_audio_loop_with_pause(
             astream,
             audio_rx,
             established.ack.audio.bitrate_kbps,
             established.cancel.clone(),
+            media_paused_rx,
         ));
     }
 

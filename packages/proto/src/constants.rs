@@ -84,4 +84,12 @@ pub mod feature_bits {
     pub const MOBILE_HOST: u64 = 1 << 14;
     /// Peer supports trackpad gesture forwarding (`ControlMsg::TrackpadGesture`).
     pub const TRACKPAD_GESTURES: u64 = 1 << 15;
+    /// Host operating system advertised in `HandshakeServer::feature_bits`.
+    pub const HOST_OS_MACOS: u64 = 1 << 16;
+    pub const HOST_OS_WINDOWS: u64 = 1 << 17;
+    pub const HOST_OS_LINUX: u64 = 1 << 18;
+    /// Peer supports pausing video/audio transmission while keeping the control session alive.
+    pub const MEDIA_PAUSE: u64 = 1 << 19;
+    /// Peer supports client-reported network path/congestion negotiation (`ControlMsg::NetworkHint`).
+    pub const NETWORK_HINT: u64 = 1 << 20;
 }

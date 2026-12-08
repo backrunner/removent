@@ -303,6 +303,15 @@ fn control_variant_ordinals_are_stable() {
             },
             23,
         ),
+        (M::MediaPause { paused: true }, 31),
+        (
+            M::NetworkHint {
+                profile: NetworkProfile::Cellular,
+                max_bitrate_kbps: 4000,
+                congested: true,
+            },
+            32,
+        ),
     ];
     for (msg, expected) in probes {
         let wire = encode_control(&msg).unwrap();

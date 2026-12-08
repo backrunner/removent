@@ -354,6 +354,33 @@ pub enum ControlMsg {
         delta: f32,
         velocity: f32,
     },
+    /// Client → host (`MEDIA_PAUSE`): pause/resume video and audio encoding while
+    /// keeping the control session alive (e.g. mobile background keepalive).
+    MediaPause {
+        paused: bool,
+    },
+    /// Client → host (`NETWORK_HINT`): report client network path constraints or
+    /// locally observed congestion so the host negotiates resolution/bitrate.
+    NetworkHint {
+        profile: NetworkProfile,
+        /// Optional client-requested bitrate ceiling in kbps (0 = use profile default).
+        max_bitrate_kbps: u32,
+        /// Client-detected congestion/bufferbloat pressure.
+        congested: bool,
+    },
+}
+
+/// Client network path profile reported via [`ControlMsg::NetworkHint`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkProfile {
+    /// Unmetered Wi-Fi or wired LAN.
+    #[default]
+    Normal,
+    /// Cellular 4G/5G or metered personal hotspot.
+    Cellular,
+    /// Low Data Mode, weak signal, or severely constrained link.
+    Constrained,
 }
 
 /// Kind of forwarded trackpad gesture carried by [`ControlMsg::TrackpadGesture`].

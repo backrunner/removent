@@ -7,6 +7,7 @@ pub(super) fn build_session(
     mut source: ControlSource,
     ack: NegotiateAck,
     cfg: ClientConfig,
+    host_features: u64,
 ) -> Result<ClientSession, ConnectError> {
     let mut cfg = cfg;
     if !cfg.caps.clipboard {
@@ -15,10 +16,16 @@ pub(super) fn build_session(
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlMsg>(64);
     let (input_tx, mut input_rx) = crate::input_queue::channel();
     let (decoded_bgra_tx, decoded_bgra_rx) = removent_core::latest::channel();
+    let (cursor_tx, cursor_rx) = removent_core::latest::channel();
     let (decoded_pcm_tx, decoded_pcm_rx) = mpsc::channel(6);
 
     let resume_token = Arc::new(Mutex::new(ack.resume_token));
     let last_kf = Arc::new(Mutex::new(None));
+    let last_pong_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let network_state = Arc::new(Mutex::new(crate::video_feedback::ClientNetworkState {
+        supports_network_hint: host_features & removent_proto::feature_bits::NETWORK_HINT != 0,
+        ..Default::default()
+    }));
 
     // Media receive: stream count follows the negotiation result (when audio.enabled is
     // off there is only a video stream).
@@ -30,6 +37,7 @@ pub(super) fn build_session(
         cfg.native_video,
         cmd_tx.clone(),
         last_kf.clone(),
+        network_state.clone(),
     );
 
     // Session-level clipboard state: the pump and poller share the suppress singleton
@@ -112,6 +120,7 @@ pub(super) fn build_session(
     };
     let clean_end = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pump_clean_end = clean_end.clone();
+    let pump_pong = last_pong_us.clone();
     let pump = tokio::spawn(async move {
         let _cleanup = cleanup;
         let mut writer =
@@ -161,6 +170,32 @@ pub(super) fn build_session(
                             ControlMsg::Ping { ts_us } => {
                                 if writer.enqueue(ControlMsg::Pong { ts_us }).is_err() {
                                     break;
+                                }
+                            }
+                            ControlMsg::Pong { ts_us } => {
+                                pump_pong.store(ts_us, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            ControlMsg::CursorShape {
+                                w,
+                                h,
+                                hotspot_x,
+                                hotspot_y,
+                                rgba,
+                                ..
+                            } => {
+                                if w == 0 || h == 0 {
+                                    let _ = cursor_tx.send(crate::CursorUpdate::Hidden);
+                                } else if w <= 256
+                                    && h <= 256
+                                    && rgba.len() == usize::from(w) * usize::from(h) * 4
+                                {
+                                    let _ = cursor_tx.send(crate::CursorUpdate::Bitmap {
+                                        width: w,
+                                        height: h,
+                                        hotspot_x: hotspot_x.min(w - 1),
+                                        hotspot_y: hotspot_y.min(h - 1),
+                                        rgba,
+                                    });
                                 }
                             }
                             ControlMsg::QualityControl {
@@ -213,15 +248,18 @@ pub(super) fn build_session(
     }
 
     Ok(ClientSession {
-        host_features: 0,
+        host_features,
         conn,
         cmd_tx,
         input_tx,
         resume_token,
         negotiated: ack,
         decoded_bgra_rx,
+        cursor_rx,
         decoded_pcm_rx,
         last_quality,
+        last_pong_us,
+        network_state,
         last_kf,
         tasks,
         closed,

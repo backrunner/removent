@@ -15,11 +15,24 @@ pub(super) async fn write_commands(
 ) -> io::Result<()> {
     let mut input = InputState::default();
     let mut burst = 0;
+    let mut paused = false;
     loop {
         tokio::select! {
             biased;
             cmd = cmd_rx.recv(), if burst < 32 => {
                 let Some(cmd) = cmd else { break };
+                if let ControlMsg::MediaPause { paused: next } = cmd.message {
+                    let was_paused = paused;
+                    paused = next;
+                    if was_paused && !paused {
+                        let size = *dimensions.read().await;
+                        let (width, height) = if size.width == 0 || size.height == 0 {
+                            (u16::MAX.into(), u16::MAX.into())
+                        } else { (size.width, size.height) };
+                        write_with_timeout(write_framebuffer_request(&mut stream, false, width, height)).await?;
+                    }
+                    continue;
+                }
                 let is_input = matches!(
                     cmd.message,
                     ControlMsg::MouseEvent { .. }
@@ -34,6 +47,9 @@ pub(super) async fn write_commands(
             signal = signal_rx.recv() => match signal {
                 Some(FrameSignal::Updated { incremental }) => {
                     burst = 0;
+                    if paused {
+                        continue;
+                    }
                     let size = *dimensions.read().await;
                     let (width, height) = if size.width == 0 || size.height == 0 {
                         (u16::MAX.into(), u16::MAX.into())

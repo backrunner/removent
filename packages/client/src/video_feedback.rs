@@ -7,6 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ClientNetworkState {
+    pub profile: removent_proto::NetworkProfile,
+    pub max_bitrate_kbps: u32,
+    pub supports_network_hint: bool,
+    pub paused: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct VideoFeedback(Mutex<Window>);
 
@@ -19,6 +27,12 @@ struct Window {
     jitter_observed: bool,
     decode_ms: f32,
     pending: VecDeque<(i64, Instant)>,
+    min_rtt_ms: Option<f32>,
+    min_rtt_at: Option<Instant>,
+    bad_streak: u8,
+    good_streak: u8,
+    congested: bool,
+    last_hint_at: Option<Instant>,
 }
 
 impl VideoFeedback {
@@ -77,6 +91,20 @@ impl VideoFeedback {
         self.0.lock().unwrap().pending.retain(|(id, _)| *id != pts);
     }
 
+    pub(crate) fn reset_for_pause(&self) {
+        let mut w = self.0.lock().unwrap();
+        w.bytes = 0;
+        w.partial_since = None;
+        w.previous = None;
+        w.jitter_ms = 0.;
+        w.jitter_observed = false;
+        w.decode_ms = 0.;
+        w.pending.clear();
+        w.bad_streak = 0;
+        w.good_streak = 0;
+    }
+
+    #[cfg(test)]
     fn report(
         &self,
         elapsed: Duration,
@@ -84,18 +112,71 @@ impl VideoFeedback {
         loss_pct: f32,
         now: Instant,
     ) -> Option<ControlMsg> {
+        self.report_with_network(
+            elapsed,
+            rtt_ms,
+            loss_pct,
+            now,
+            ClientNetworkState::default(),
+        )
+        .0
+    }
+
+    fn report_with_network(
+        &self,
+        elapsed: Duration,
+        rtt_ms: f32,
+        loss_pct: f32,
+        now: Instant,
+        network: ClientNetworkState,
+    ) -> (Option<ControlMsg>, Option<ControlMsg>) {
+        if network.paused {
+            self.reset_for_pause();
+            return (None, None);
+        }
         let mut w = self.0.lock().unwrap();
         let active =
             w.bytes > 0 || w.partial_since.is_some() || !w.pending.is_empty() || w.decode_ms > 0.;
         let recv_kbps = (w.bytes as f64 * 8. / elapsed.as_secs_f64().max(0.001) / 1000.)
             .min(f64::from(u32::MAX)) as u32;
+        if rtt_ms.is_finite() && rtt_ms > 0. {
+            match (w.min_rtt_ms, w.min_rtt_at) {
+                (Some(base), Some(_)) if rtt_ms < base => {
+                    w.min_rtt_ms = Some(rtt_ms);
+                    w.min_rtt_at = Some(now);
+                }
+                (Some(base), Some(at)) if now.duration_since(at) >= Duration::from_secs(60) => {
+                    // Gently relax baseline over 60s so a permanent Wi-Fi → cellular
+                    // route shift recalibrates without triggering permanent bloat.
+                    w.min_rtt_ms = Some(base * 0.85 + rtt_ms * 0.15);
+                    w.min_rtt_at = Some(now);
+                }
+                (None, _) => {
+                    w.min_rtt_ms = Some(rtt_ms);
+                    w.min_rtt_at = Some(now);
+                }
+                _ => {}
+            }
+        }
+        let baseline_rtt = w.min_rtt_ms.unwrap_or(rtt_ms);
+        let rtt_bloat_ms = if rtt_ms.is_finite() && baseline_rtt.is_finite() {
+            (rtt_ms - baseline_rtt).max(0.)
+        } else {
+            0.
+        };
         let mut jitter_ms = if w.jitter_observed { w.jitter_ms } else { 0. };
+        let mut stall_excess_ms = 0.0f32;
         if let Some(at) = w.partial_since {
-            // Includes ordered-stream head-of-line delay on QUIC or WSS. Only
-            // excess over a generous transport allowance counts as pressure.
-            let allowance = (rtt_ms * 2.).max(200.);
-            jitter_ms =
-                jitter_ms.max((now.duration_since(at).as_secs_f32() * 1000. - allowance).max(0.));
+            // Anchor stall allowance to baseline RTT so cellular bufferbloat cannot
+            // stretch the allowance and mask congestion.
+            let allowance = (baseline_rtt * 2.).max(200.);
+            stall_excess_ms = (now.duration_since(at).as_secs_f32() * 1000. - allowance).max(0.);
+            jitter_ms = jitter_ms.max(stall_excess_ms);
+        }
+        // Surface severe cellular/WAN bufferbloat (>80ms above baseline RTT) to
+        // legacy hosts via StatsReport jitter as well as explicit NetworkHint.
+        if active && rtt_bloat_ms > 80. {
+            jitter_ms = jitter_ms.max(rtt_bloat_ms - 55.);
         }
         let decode_ms = w.pending.front().map_or(w.decode_ms, |(_, at)| {
             w.decode_ms
@@ -104,7 +185,47 @@ impl VideoFeedback {
         w.bytes = 0;
         w.jitter_observed = false;
         w.decode_ms = 0.;
-        active.then_some(ControlMsg::StatsReport {
+
+        let mut hint = None;
+        if active && network.supports_network_hint {
+            let degraded =
+                loss_pct > 2.0 || jitter_ms > 25.0 || rtt_bloat_ms > 80.0 || stall_excess_ms > 50.0;
+            let clean =
+                loss_pct < 0.5 && jitter_ms < 10.0 && rtt_bloat_ms < 25.0 && stall_excess_ms == 0.0;
+            if degraded {
+                w.bad_streak = w.bad_streak.saturating_add(1);
+                w.good_streak = 0;
+                if w.bad_streak >= 2
+                    && w.last_hint_at
+                        .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(1500))
+                {
+                    w.congested = true;
+                    w.last_hint_at = Some(now);
+                    hint = Some(ControlMsg::NetworkHint {
+                        profile: network.profile,
+                        max_bitrate_kbps: network.max_bitrate_kbps,
+                        congested: true,
+                    });
+                }
+            } else if clean {
+                w.bad_streak = 0;
+                w.good_streak = w.good_streak.saturating_add(1);
+                if w.congested && w.good_streak >= 6 {
+                    w.congested = false;
+                    w.last_hint_at = Some(now);
+                    hint = Some(ControlMsg::NetworkHint {
+                        profile: network.profile,
+                        max_bitrate_kbps: network.max_bitrate_kbps,
+                        congested: false,
+                    });
+                }
+            } else {
+                w.bad_streak = 0;
+                w.good_streak = 0;
+            }
+        }
+
+        let stats = active.then_some(ControlMsg::StatsReport {
             rtt_ms,
             loss_pct,
             recv_kbps,
@@ -112,7 +233,8 @@ impl VideoFeedback {
             decode_ms,
             // Decoded output is not presentation; do not invent renderer FPS.
             render_fps: 0.,
-        })
+        });
+        (stats, hint)
     }
 }
 
@@ -120,6 +242,7 @@ pub(crate) async fn report_loop(
     conn: RvpConnection,
     feedback: Arc<VideoFeedback>,
     commands: mpsc::Sender<ControlMsg>,
+    network_state: Arc<Mutex<ClientNetworkState>>,
 ) {
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -137,9 +260,19 @@ pub(crate) async fn report_loop(
                 // Locally observable upstream loss. Host delivery health also
                 // measures its own downstream losses and blocked writes.
                 let loss = if sent == 0 { 0. } else { (lost as f32 * 100. / sent as f32).min(100.) };
-                let report = feedback.report(now.duration_since(last), conn.inner().rtt().as_secs_f32() * 1000., loss, now);
+                let network = *network_state.lock().unwrap();
+                let (report, hint) = feedback.report_with_network(
+                    now.duration_since(last),
+                    conn.inner().rtt().as_secs_f32() * 1000.,
+                    loss,
+                    now,
+                    network,
+                );
                 previous = path;
                 last = now;
+                if let Some(hint) = hint {
+                    let _ = commands.try_send(hint);
+                }
                 if let Some(report) = report {
                     // Telemetry must never wait ahead of input/control messages.
                     let _ = commands.try_send(report);
@@ -310,6 +443,66 @@ mod tests {
             .unwrap();
         assert!(
             matches!(report, ControlMsg::StatsReport { decode_ms, recv_kbps: 0, .. } if decode_ms >= 100.)
+        );
+    }
+
+    #[test]
+    fn rtt_bufferbloat_triggers_network_hint_and_clears_on_recovery() {
+        let f = VideoFeedback::default();
+        let net = ClientNetworkState {
+            profile: removent_proto::NetworkProfile::Cellular,
+            max_bitrate_kbps: 0,
+            supports_network_hint: true,
+            paused: false,
+        };
+        let t = Instant::now();
+        // Establish a steady 35ms baseline RTT: no hint emitted.
+        for i in 0..4u64 {
+            let now = t + Duration::from_millis(i * 500);
+            f.received_at((i as i64) * 500_000, 10_000, now);
+            let (_, hint) = f.report_with_network(Duration::from_millis(500), 35., 0., now, net);
+            assert!(hint.is_none());
+        }
+        // Cellular bufferbloat spikes RTT to 160ms (+125ms bloat) for two windows.
+        let mut saw_congested = false;
+        for i in 4..7u64 {
+            let now = t + Duration::from_millis(i * 500);
+            f.received_at((i as i64) * 500_000, 10_000, now);
+            let (stats, hint) =
+                f.report_with_network(Duration::from_millis(500), 160., 0., now, net);
+            assert!(
+                matches!(stats, Some(ControlMsg::StatsReport { jitter_ms, .. }) if jitter_ms > 50.)
+            );
+            if let Some(ControlMsg::NetworkHint {
+                profile: removent_proto::NetworkProfile::Cellular,
+                congested: true,
+                ..
+            }) = hint
+            {
+                saw_congested = true;
+            }
+        }
+        assert!(
+            saw_congested,
+            "sustained RTT bloat must trigger client NetworkHint"
+        );
+
+        // Clean RTT returns for 3s -> congestion hint clears so host recovers clarity.
+        let mut saw_clear = false;
+        for i in 7..16u64 {
+            let now = t + Duration::from_millis(i * 500);
+            f.received_at((i as i64) * 500_000, 10_000, now);
+            let (_, hint) = f.report_with_network(Duration::from_millis(500), 40., 0., now, net);
+            if let Some(ControlMsg::NetworkHint {
+                congested: false, ..
+            }) = hint
+            {
+                saw_clear = true;
+            }
+        }
+        assert!(
+            saw_clear,
+            "clean network recovery must clear client congestion hint"
         );
     }
 }

@@ -44,7 +44,21 @@ impl NativeResume {
         &self,
         address: std::net::SocketAddr,
         identity: &removent_core::DeviceIdentity,
+        config: crate::ClientConfig,
+    ) -> anyhow::Result<crate::ClientSession> {
+        self.reconnect_with_pin(address, identity, config, None)
+            .await
+    }
+
+    /// Reconnect using the pinned host certificate and quick-resume token.
+    /// When `pin_request` is supplied, an expired resume token seamlessly falls
+    /// back to full authentication (reusing Keychain credentials when saved).
+    pub async fn reconnect_with_pin(
+        &self,
+        address: std::net::SocketAddr,
+        identity: &removent_core::DeviceIdentity,
         mut config: crate::ClientConfig,
+        pin_request: Option<crate::PinRequest>,
     ) -> anyhow::Result<crate::ClientSession> {
         let bind = if address.is_ipv6() {
             "[::]:0"
@@ -60,20 +74,27 @@ impl NativeResume {
         config.pairing_code = None;
         let token = *self.token.lock().unwrap();
         Ok(if let Some(token) = token {
-            // quick_resume already falls back to full negotiation for an expired
-            // token. No credential UI is allowed during background recovery.
-            crate::quick_resume(
+            crate::connect_session_with_confirmation(
                 endpoint,
                 address,
                 identity,
                 config,
-                token,
-                self.negotiated.clone(),
+                Some(token),
+                Some(self.negotiated.clone()),
+                pin_request,
+                None,
             )
             .await?
         } else {
             crate::connect_session_with_confirmation(
-                endpoint, address, identity, config, None, None, None, None,
+                endpoint,
+                address,
+                identity,
+                config,
+                None,
+                None,
+                pin_request,
+                None,
             )
             .await?
         })

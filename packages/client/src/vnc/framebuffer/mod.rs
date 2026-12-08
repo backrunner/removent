@@ -23,8 +23,9 @@ pub(super) async fn write_pixel_format(stream: &mut OwnedWriteHalf) -> io::Resul
 
 pub(super) async fn write_set_encodings(stream: &mut OwnedWriteHalf) -> io::Result<()> {
     // Prefer bandwidth-saving encodings with mandatory Raw fallback. Declare
-    // resize support so conforming servers can report display changes.
-    let encodings: &[i32] = &[1, 5, 0, -223, -308, -224];
+    // resize and RichCursor (-239) support so conforming servers can report
+    // display changes and live native cursor bitmaps.
+    let encodings: &[i32] = &[1, 5, 0, -223, -308, -224, -239];
     let count = u16::try_from(encodings.len()).expect("static encoding list fits u16");
     let mut msg = Vec::with_capacity(4 + encodings.len() * 4);
     msg.extend_from_slice(&[2, 0]);
@@ -66,6 +67,7 @@ pub(super) async fn write_framebuffer_request(
 pub(super) async fn read_frames(
     stream: OwnedReadHalf,
     frame_tx: removent_core::latest::Sender<DecodedFrame>,
+    cursor_tx: Option<removent_core::latest::Sender<crate::CursorUpdate>>,
     signal_tx: mpsc::Sender<FrameSignal>,
     dimensions: Arc<RwLock<FrameSize>>,
     format: PixelFormat,
@@ -101,6 +103,7 @@ pub(super) async fn read_frames(
                     &mut framebuffer,
                     &dimensions,
                     format,
+                    cursor_tx.as_ref(),
                     &mut decode_time,
                 )
                 .await
@@ -227,6 +230,7 @@ async fn read_update(
     framebuffer: &mut Vec<u8>,
     dimensions: &Arc<RwLock<FrameSize>>,
     format: PixelFormat,
+    cursor_tx: Option<&removent_core::latest::Sender<crate::CursorUpdate>>,
     decode_time: &mut Duration,
 ) -> io::Result<bool> {
     let mut head = [0u8; 3];
@@ -312,6 +316,56 @@ async fn read_update(
         if encoding == -224 {
             // LastRect carries no payload and simply terminates this update.
             break;
+        }
+        if encoding == -239 {
+            // RFC 6143 §7.8.1 Cursor pseudo-encoding: x/y are the hotspot,
+            // followed by w*h pixels in the requested format and a 1bpp bitmask.
+            if w > 256 || h > 256 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "VNC cursor is too large",
+                ));
+            }
+            let bpp = usize::from(format.bits_per_pixel / 8);
+            let pixel_bytes = w as usize * h as usize * bpp;
+            let mask_row = (w as usize).div_ceil(8);
+            let mask_bytes = mask_row * h as usize;
+            let mut pixels = vec![0u8; pixel_bytes];
+            let mut mask = vec![0u8; mask_bytes];
+            if pixel_bytes > 0 {
+                stream.read_exact(&mut pixels).await?;
+            }
+            if mask_bytes > 0 {
+                stream.read_exact(&mut mask).await?;
+            }
+            if let Some(tx) = cursor_tx {
+                if w == 0 || h == 0 {
+                    let _ = tx.send(crate::CursorUpdate::Hidden);
+                } else if bpp == 4 {
+                    let mut rgba = vec![0u8; w as usize * h as usize * 4];
+                    for row in 0..h as usize {
+                        for col in 0..w as usize {
+                            let idx = (row * w as usize + col) * 4;
+                            let mask_bit = (mask[row * mask_row + col / 8] >> (7 - (col % 8))) & 1;
+                            if mask_bit == 1 {
+                                // Requested format is 32bpp little-endian BGRA.
+                                rgba[idx] = pixels[idx + 2];
+                                rgba[idx + 1] = pixels[idx + 1];
+                                rgba[idx + 2] = pixels[idx];
+                                rgba[idx + 3] = 255;
+                            }
+                        }
+                    }
+                    let _ = tx.send(crate::CursorUpdate::Bitmap {
+                        width: w as u16,
+                        height: h as u16,
+                        hotspot_x: (x as u16).min(w as u16 - 1),
+                        hotspot_y: (y as u16).min(h as u16 - 1),
+                        rgba,
+                    });
+                }
+            }
+            continue;
         }
         if encoding == 1101 {
             // Apple DisplayInfo: aggregate width/height, display count, flags,

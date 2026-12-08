@@ -25,4 +25,21 @@ pub use session::{
 };
 pub use vnc::{VncError, VncSession, connect_vnc, connect_vnc_with_credentials};
 
+/// Remote cursor shape update delivered by RVP, RDP, or VNC sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CursorUpdate {
+    /// Explicit RGBA8888 bitmap (non-premultiplied alpha) with hotspot in bitmap pixels.
+    Bitmap {
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        rgba: Vec<u8>,
+    },
+    /// Revert to the remote OS's default pointer arrow.
+    Default,
+    /// Hide the remote cursor.
+    Hidden,
+}
+
 pub mod automation;

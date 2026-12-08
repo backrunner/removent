@@ -14,6 +14,7 @@ pub(super) fn spawn_media_loops(
     native_video: bool,
     cmd_tx: mpsc::Sender<ControlMsg>,
     last_kf: Arc<Mutex<Option<Instant>>>,
+    network_state: Arc<Mutex<crate::video_feedback::ClientNetworkState>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(media_dispatch_loop(
         conn,
@@ -23,6 +24,7 @@ pub(super) fn spawn_media_loops(
         native_video,
         cmd_tx,
         last_kf,
+        network_state,
     ))
 }
 
@@ -35,6 +37,7 @@ pub(super) async fn media_dispatch_loop(
     native_video: bool,
     cmd_tx: mpsc::Sender<ControlMsg>,
     last_kf: Arc<Mutex<Option<Instant>>>,
+    network_state: Arc<Mutex<crate::video_feedback::ClientNetworkState>>,
 ) {
     use removent_proto::{STREAM_TYPE_AUDIO, STREAM_TYPE_VIDEO};
     let mut media = tokio::task::JoinSet::new();
@@ -43,6 +46,7 @@ pub(super) async fn media_dispatch_loop(
         conn.clone(),
         feedback.clone(),
         cmd_tx.clone(),
+        network_state,
     )));
     let mut headers = tokio::task::JoinSet::new();
     let mut video_tx = Some(bgra_tx);
@@ -343,6 +347,27 @@ pub(super) async fn video_recv_loop(
         };
         if let Err(e) = result {
             feedback.decode_failed(hdr.pts_us);
+            // Invalidate the current hardware decoder (e.g. iOS VideoToolbox
+            // invalidates sessions across background transitions) so the next
+            // keyframe cleanly recreates it.
+            decoder = None;
+            if hdr.is_keyframe()
+                && let Some(fresh) = rebuild_decoder(
+                    &hdr,
+                    &payload,
+                    bgra_tx.clone(),
+                    feedback.clone(),
+                    native_video,
+                )
+            {
+                feedback.decoding(hdr.pts_us);
+                if fresh.decode_annexb(&payload, hdr.pts_us).is_ok() {
+                    decoder = Some(fresh);
+                    cur_cfg = Some((hdr.codec, hdr.width, hdr.height));
+                    continue;
+                }
+                feedback.decode_failed(hdr.pts_us);
+            }
             // Mid-stream decode failure: nudge the host for a keyframe (rate-limited)
             // so recovery does not wait for the 2s periodic IDR (or forever on a
             // static screen).

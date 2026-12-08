@@ -120,6 +120,8 @@ pub async fn connect_session_with_confirmation(
                 | removent_proto::feature_bits::AUTOMATION
                 | removent_proto::feature_bits::MOBILE_HOST
                 | removent_proto::feature_bits::TRACKPAD_GESTURES
+                | removent_proto::feature_bits::MEDIA_PAUSE
+                | removent_proto::feature_bits::NETWORK_HINT
                 | if cfg.pairing_code.is_some() {
                     removent_proto::feature_bits::PAIRING_INVITATION
                 } else {
@@ -250,10 +252,14 @@ pub async fn connect_session_with_confirmation(
         // negotiation and we reuse the previous parameters. A rejected token
         // falls through to full negotiation so both ends stay in sync.
         ControlMsg::SessionAccept if resume_accepted && prev_ack.is_some() => {
-            return build_session(conn, sink, source, prev_ack.unwrap(), cfg).map(|mut session| {
-                session.host_features = server_ack.feature_bits;
-                session
-            });
+            return build_session(
+                conn,
+                sink,
+                source,
+                prev_ack.unwrap(),
+                cfg,
+                server_ack.feature_bits,
+            );
         }
         ControlMsg::SessionAccept => {}
         _ => unreachable!(),
@@ -306,8 +312,5 @@ pub async fn connect_session_with_confirmation(
     };
     let ack = *ack;
 
-    build_session(conn, sink, source, ack, cfg).map(|mut session| {
-        session.host_features = server_ack.feature_bits;
-        session
-    })
+    build_session(conn, sink, source, ack, cfg, server_ack.feature_bits)
 }

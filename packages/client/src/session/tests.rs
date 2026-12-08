@@ -83,6 +83,7 @@ async fn fixture(
             caps,
             local_clip: clip,
         },
+        0,
     )
     .unwrap();
     (

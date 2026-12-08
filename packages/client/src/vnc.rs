@@ -47,9 +47,25 @@ pub enum VncError {
 pub struct VncSession {
     pub cmd_tx: InputSender,
     pub decoded_bgra_rx: removent_core::latest::Receiver<DecodedFrame>,
+    pub cursor_rx: removent_core::latest::Receiver<crate::CursorUpdate>,
+    pub host_os: &'static str,
     pub stats: Arc<VncStats>,
     pub completion: tokio::sync::oneshot::Receiver<io::Result<()>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+fn infer_vnc_host_os(apple_ard: bool, server_name: &str) -> &'static str {
+    if apple_ard {
+        return "macos";
+    }
+    let lower = server_name.to_ascii_lowercase();
+    if lower.contains("windows") || lower.contains("win10") || lower.contains("win11") {
+        "windows"
+    } else if lower.contains("mac") || lower.contains("darwin") {
+        "macos"
+    } else {
+        "linux"
+    }
 }
 
 #[derive(Default)]
@@ -159,8 +175,9 @@ pub async fn connect_vnc_with_progress(
     })
     .await?;
     stream.set_nodelay(true)?;
-    let (width, height, _server_format, apple_ard) =
+    let (width, height, _server_format, apple_ard, server_name) =
         auth::handshake(&mut stream, username, password.as_bytes(), progress).await?;
+    let host_os = infer_vnc_host_os(apple_ard, &server_name);
     let (read_half, mut write_half) = stream.into_split();
     let dimensions = Arc::new(RwLock::new(FrameSize {
         width,
@@ -185,6 +202,7 @@ pub async fn connect_vnc_with_progress(
 
     let (cmd_tx, cmd_rx) = queue::channel();
     let (frame_tx, frame_rx) = removent_core::latest::channel();
+    let (cursor_tx, cursor_rx) = removent_core::latest::channel();
     let (signal_tx, signal_rx) = mpsc::channel(4);
     let stats = Arc::new(VncStats::default());
     let reader_stats = stats.clone();
@@ -199,6 +217,7 @@ pub async fn connect_vnc_with_progress(
                 framebuffer::read_frames(
                     read_half,
                     frame_tx,
+                    Some(cursor_tx),
                     signal_tx,
                     dimensions.clone(),
                     format,
@@ -231,6 +250,8 @@ pub async fn connect_vnc_with_progress(
     Ok(VncSession {
         cmd_tx,
         decoded_bgra_rx: frame_rx,
+        cursor_rx,
+        host_os,
         stats,
         completion,
         tasks: vec![task],

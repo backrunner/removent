@@ -86,10 +86,16 @@ pub struct ClientSession {
     pub resume_token: Arc<Mutex<Option<[u8; 16]>>>,
     /// Decoded BGRA frames (consumed by the renderer).
     pub decoded_bgra_rx: removent_core::latest::Receiver<DecodedFrame>,
+    /// Latest remote cursor shape update (optional; hosts may omit cursor shapes).
+    pub cursor_rx: removent_core::latest::Receiver<crate::CursorUpdate>,
     /// Decoded PCM (consumed by playback).
     pub decoded_pcm_rx: mpsc::Receiver<crate::audio::DecodedAudio>,
     /// Most recent host quality directive (bitrate_kbps, fps, scale).
     pub last_quality: Arc<Mutex<Option<(u32, u8, f32)>>>,
+    /// Most recent Pong timestamp echoed by the host (used for foreground liveness probes).
+    pub(super) last_pong_us: Arc<std::sync::atomic::AtomicU64>,
+    /// Shared client network/pause state used by `video_feedback::report_loop`.
+    pub(super) network_state: Arc<Mutex<crate::video_feedback::ClientNetworkState>>,
     /// Time of the last outbound KeyframeRequest (rate limiting).
     last_kf: Arc<Mutex<Option<Instant>>>,
     /// Background task handles (aborted on close/drop of the session).
@@ -211,8 +217,70 @@ impl ClientSession {
         self.host_features & removent_proto::feature_bits::MOBILE_HOST != 0
     }
 
+    pub fn host_os(&self) -> &'static str {
+        if self.is_mobile_host() {
+            "android"
+        } else if self.host_features & removent_proto::feature_bits::HOST_OS_WINDOWS != 0 {
+            "windows"
+        } else if self.host_features & removent_proto::feature_bits::HOST_OS_LINUX != 0 {
+            "linux"
+        } else {
+            "macos"
+        }
+    }
+
+    pub fn last_pong_us(&self) -> u64 {
+        self.last_pong_us.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Force-close a stale transport without marking a clean end so the
+    /// recovery supervisor immediately performs quick-resume.
+    pub fn interrupt_for_recovery(&self) {
+        self.conn.inner().close(
+            removent_net::quinn::VarInt::from_u32(0),
+            b"liveness timeout",
+        );
+    }
+
     pub fn supports_trackpad_gestures(&self) -> bool {
         self.host_features & removent_proto::feature_bits::TRACKPAD_GESTURES != 0
+    }
+
+    pub fn supports_media_pause(&self) -> bool {
+        self.host_features & removent_proto::feature_bits::MEDIA_PAUSE != 0
+    }
+
+    pub fn supports_network_hint(&self) -> bool {
+        self.host_features & removent_proto::feature_bits::NETWORK_HINT != 0
+    }
+
+    /// Ask the host to pause/resume video & audio encoding during background keepalive.
+    pub fn set_media_paused(&self, paused: bool) {
+        self.network_state.lock().unwrap().paused = paused;
+        if self.supports_media_pause() {
+            let _ = self.cmd_tx.try_send(ControlMsg::MediaPause { paused });
+        }
+    }
+
+    /// Report the client's network profile (Wi-Fi / Cellular / Constrained) and optional
+    /// bitrate ceiling so the host negotiates an appropriate resolution & bitrate.
+    pub fn set_network_profile(
+        &self,
+        profile: removent_proto::NetworkProfile,
+        max_bitrate_kbps: u32,
+    ) {
+        {
+            let mut state = self.network_state.lock().unwrap();
+            state.profile = profile;
+            state.max_bitrate_kbps = max_bitrate_kbps;
+        }
+        if self.supports_network_hint() {
+            let _ = self.cmd_tx.try_send(ControlMsg::NetworkHint {
+                profile,
+                max_bitrate_kbps,
+                congested: false,
+            });
+        }
     }
 
     pub async fn send_input_gesture(

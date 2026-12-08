@@ -14,6 +14,7 @@ async fn server_fin_is_an_interruption_not_a_successful_session_end() {
     let error = read_frames(
         reader,
         frames,
+        None,
         signals,
         Arc::new(RwLock::new(FrameSize {
             width: 1,
@@ -60,6 +61,7 @@ async fn direct_bgra_reads_preserve_other_rows_and_normalize_padding() {
             &mut pixels,
             &dimensions,
             requested_pixel_format(),
+            None,
             &mut decode_time
         )
         .await
@@ -75,6 +77,7 @@ async fn direct_bgra_reads_preserve_other_rows_and_normalize_padding() {
             &mut pixels,
             &dimensions,
             requested_pixel_format(),
+            None,
             &mut decode_time
         )
         .await
@@ -106,6 +109,7 @@ async fn fully_buffered_large_update_yields_for_input() {
         &mut pixels,
         &dimensions,
         requested_pixel_format(),
+        None,
         &mut decode_time,
     )
     .await
@@ -144,6 +148,7 @@ async fn metadata_only_updates_do_not_republish_or_resize_on_failure() {
             &mut pixels,
             &dimensions,
             requested_pixel_format(),
+            None,
             &mut decode_time
         )
         .await
@@ -159,6 +164,7 @@ async fn metadata_only_updates_do_not_republish_or_resize_on_failure() {
             &mut pixels,
             &dimensions,
             requested_pixel_format(),
+            None,
             &mut decode_time
         )
         .await
@@ -166,4 +172,70 @@ async fn metadata_only_updates_do_not_republish_or_resize_on_failure() {
     );
     assert_eq!(pixels, original);
     assert_eq!(dimensions.read().await.width, 2);
+}
+
+#[tokio::test]
+async fn rich_cursor_pseudo_encoding_decodes_rgba_hotspot_and_hidden() {
+    let dimensions = Arc::new(RwLock::new(FrameSize {
+        width: 4,
+        height: 4,
+        authoritative: true,
+    }));
+    let original = vec![42; 64];
+    let mut pixels = original.clone();
+    let mut decode_time = Duration::ZERO;
+    let (cursor_tx, mut cursor_rx) = removent_core::latest::channel();
+
+    // 2x1 RichCursor with hotspot (1, 0): first pixel opaque red (BGRA: 0,0,255,0),
+    // second pixel masked out (transparent).
+    let mut update = vec![0, 0, 1]; // padding + 1 rectangle
+    for value in [1u16, 0u16, 2u16, 1u16] {
+        update.extend_from_slice(&value.to_be_bytes());
+    }
+    update.extend_from_slice(&(-239i32).to_be_bytes());
+    update.extend_from_slice(&[0, 0, 255, 0, 255, 255, 255, 0]); // 2 BGRA pixels
+    update.push(0b1000_0000); // mask: col 0 visible, col 1 transparent
+
+    let changed = read_update(
+        &mut update.as_slice(),
+        &mut pixels,
+        &dimensions,
+        requested_pixel_format(),
+        Some(&cursor_tx),
+        &mut decode_time,
+    )
+    .await
+    .unwrap();
+    assert!(!changed, "cursor update must not dirty framebuffer");
+    assert_eq!(pixels, original);
+    assert_eq!(
+        cursor_rx.recv().await,
+        Some(crate::CursorUpdate::Bitmap {
+            width: 2,
+            height: 1,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            rgba: vec![255, 0, 0, 255, 0, 0, 0, 0],
+        })
+    );
+
+    // 0x0 RichCursor hides the cursor.
+    let mut hide = vec![0, 0, 1];
+    for value in [0u16, 0u16, 0u16, 0u16] {
+        hide.extend_from_slice(&value.to_be_bytes());
+    }
+    hide.extend_from_slice(&(-239i32).to_be_bytes());
+    assert!(
+        !read_update(
+            &mut hide.as_slice(),
+            &mut pixels,
+            &dimensions,
+            requested_pixel_format(),
+            Some(&cursor_tx),
+            &mut decode_time,
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(cursor_rx.recv().await, Some(crate::CursorUpdate::Hidden));
 }

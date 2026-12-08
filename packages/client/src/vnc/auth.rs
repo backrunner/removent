@@ -19,7 +19,7 @@ pub(super) async fn handshake(
     username: &str,
     password: &[u8],
     progress: Option<&ConnectionProgress>,
-) -> Result<(u32, u32, PixelFormat, bool), VncError> {
+) -> Result<(u32, u32, PixelFormat, bool, String), VncError> {
     report_progress(progress, ConnectionStage::Negotiating);
     let mut server_version = [0u8; 12];
     super::with_timeout("server greeting", 10, async {
@@ -143,7 +143,15 @@ pub(super) async fn handshake(
         if server_flags & ARD_SERVER_FLAG_SESSION_SELECT != 0 {
             ard_session_select(stream).await?;
         }
-        Ok((width, height, format, ard_session))
+        let server_name = if ard_session && name.len() >= 22 && name[0] == 0 {
+            name.rsplit(|b| *b == 0)
+                .find(|part| !part.is_empty())
+                .map(|part| String::from_utf8_lossy(part).into_owned())
+                .unwrap_or_default()
+        } else {
+            String::from_utf8_lossy(&name).into_owned()
+        };
+        Ok((width, height, format, ard_session, server_name))
     })
     .await
 }

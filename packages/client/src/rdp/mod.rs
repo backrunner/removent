@@ -29,6 +29,7 @@ use tls::RdpStream;
 pub struct RdpSession {
     pub cmd_tx: mpsc::Sender<ControlMsg>,
     pub decoded_bgra_rx: removent_core::latest::Receiver<DecodedFrame>,
+    pub cursor_rx: removent_core::latest::Receiver<crate::CursorUpdate>,
     pub completion: oneshot::Receiver<Result<()>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -47,9 +48,17 @@ pub async fn connect_rdp_with_progress(
     request: ConnectionRequest,
     progress: Option<ConnectionProgress>,
 ) -> Result<RdpSession> {
+    connect_rdp_with_options(request, progress, true).await
+}
+
+pub async fn connect_rdp_with_options(
+    request: ConnectionRequest,
+    progress: Option<ConnectionProgress>,
+    pointer_software_rendering: bool,
+) -> Result<RdpSession> {
     let (result, stream) = tokio::time::timeout(
         Duration::from_secs(30),
-        handshake(request, progress.as_ref()),
+        handshake(request, progress.as_ref(), pointer_software_rendering),
     )
     .await
     .context("RDP connection timed out after 30 seconds")??;
@@ -57,10 +66,11 @@ pub async fn connect_rdp_with_progress(
     let image = new_image(result.desktop_size)?;
     let (cmd_tx, cmd_rx) = mpsc::channel(128);
     let (frame_tx, decoded_bgra_rx) = removent_core::latest::channel();
+    let (cursor_tx, cursor_rx) = removent_core::latest::channel();
     let (done_tx, completion) = oneshot::channel();
     let task = tokio::spawn(
         async move {
-            let result = run(result, stream, image, cmd_rx, frame_tx).await;
+            let result = run(result, stream, image, cmd_rx, frame_tx, cursor_tx).await;
             let _ = done_tx.send(result);
         }
         .in_current_span(),
@@ -68,6 +78,7 @@ pub async fn connect_rdp_with_progress(
     Ok(RdpSession {
         cmd_tx,
         decoded_bgra_rx,
+        cursor_rx,
         completion,
         task,
     })
@@ -76,6 +87,7 @@ pub async fn connect_rdp_with_progress(
 async fn handshake(
     request: ConnectionRequest,
     progress: Option<&ConnectionProgress>,
+    pointer_software_rendering: bool,
 ) -> Result<(ConnectionResult, RdpStream)> {
     report_progress(progress, ConnectionStage::Connecting);
     let host = request.address.host.clone();
@@ -85,7 +97,10 @@ async fn handshake(
         .context("RDP TCP connection")?;
     tcp.set_nodelay(true)?;
     let local_addr = tcp.local_addr()?;
-    let mut connector = connector::ClientConnector::new(connector_config(request), local_addr);
+    let mut connector = connector::ClientConnector::new(
+        connector_config(request, pointer_software_rendering),
+        local_addr,
+    );
     let mut framed = TokioFramed::new(tcp);
     report_progress(progress, ConnectionStage::Negotiating);
     let upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
@@ -121,7 +136,10 @@ async fn handshake(
     Ok((result, framed))
 }
 
-fn connector_config(request: ConnectionRequest) -> connector::Config {
+fn connector_config(
+    request: ConnectionRequest,
+    pointer_software_rendering: bool,
+) -> connector::Config {
     connector::Config {
         credentials: Credentials::UsernamePassword {
             username: request.username,
@@ -160,7 +178,7 @@ fn connector_config(request: ConnectionRequest) -> connector::Config {
         autologon: true,
         enable_audio_playback: false,
         compression_type: Some(CompressionType::Rdp61),
-        pointer_software_rendering: true,
+        pointer_software_rendering,
         multitransport_flags: None,
         performance_flags: PerformanceFlags::default(),
         desktop_scale_factor: 100,
@@ -208,6 +226,7 @@ async fn run(
     mut image: DecodedImage,
     mut commands: mpsc::Receiver<ControlMsg>,
     frames: removent_core::latest::Sender<DecodedFrame>,
+    cursors: removent_core::latest::Sender<crate::CursorUpdate>,
 ) -> Result<()> {
     let activation_factory = result.activation_factory;
     let compression_type = result.compression_type;
@@ -246,6 +265,30 @@ async fn run(
                     }
                 }
                 ActiveStageOutput::GraphicsUpdate(_) => changed = true,
+                ActiveStageOutput::PointerBitmap(pointer) => {
+                    let w = pointer.width;
+                    let h = pointer.height;
+                    if w > 0
+                        && h > 0
+                        && w <= 256
+                        && h <= 256
+                        && pointer.bitmap_data.len() == usize::from(w) * usize::from(h) * 4
+                    {
+                        let _ = cursors.send(crate::CursorUpdate::Bitmap {
+                            width: w,
+                            height: h,
+                            hotspot_x: pointer.hotspot_x.min(w - 1),
+                            hotspot_y: pointer.hotspot_y.min(h - 1),
+                            rgba: pointer.bitmap_data.clone(),
+                        });
+                    }
+                }
+                ActiveStageOutput::PointerDefault => {
+                    let _ = cursors.send(crate::CursorUpdate::Default);
+                }
+                ActiveStageOutput::PointerHidden => {
+                    let _ = cursors.send(crate::CursorUpdate::Hidden);
+                }
                 ActiveStageOutput::Terminate(reason) => {
                     tracing::info!(reason = %reason.description(), "RDP session ended");
                     if let GracefulDisconnectReason::Other(description) = reason {

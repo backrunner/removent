@@ -92,6 +92,7 @@ pub struct VideoDecoder {
     pub(super) hevc: bool,
     pub(super) width: usize,
     pub(super) height: usize,
+    pub(super) callback_error: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub struct DecodedBgra {
@@ -152,6 +153,7 @@ impl VideoDecoder {
                 hevc: false,
                 width,
                 height,
+                callback_error: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             });
         }
         let hevc = is_hevc(codec);
@@ -195,12 +197,15 @@ impl VideoDecoder {
             });
         }
         let callback = output.clone();
+        let callback_error = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let callback_error_flag = callback_error.clone();
         let session = CompatibleDecompressionSession::new(&format_desc, move |frame| {
-            let Some(pb) = frame.image_buffer else { return };
             if frame.status != 0 {
                 tracing::warn!(status = frame.status, "decode callback error");
+                callback_error_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 return;
             }
+            let Some(pb) = frame.image_buffer else { return };
             // Native surfaces bypass the CPU byte-count check in the viewer.
             // Keep pixels, rendering geometry and remote input coordinates in
             // agreement even if a decoder outputs an unexpected surface.
@@ -242,6 +247,7 @@ impl VideoDecoder {
             hevc,
             width,
             height,
+            callback_error,
         })
     }
 
@@ -271,6 +277,12 @@ impl VideoDecoder {
     /// complete temporal-unit OBU payload. Fetch output with
     /// [`Self::try_recv_decoded`].
     pub fn decode_annexb(&self, annexb: &[u8], pts_us: i64) -> Result<(), VideoError> {
+        if self
+            .callback_error
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(VideoError::CoreMedia(-12903));
+        }
         if let Some(decoder) = self
             .av1
             .lock()

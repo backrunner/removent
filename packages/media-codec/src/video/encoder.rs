@@ -165,10 +165,17 @@ impl EncoderSession {
             unsafe { videotoolbox::ffi::kVTCompressionPropertyKey_ExpectedFrameRate },
             f64::from(fps),
         )?;
+        // Over a reliable QUIC stream (with explicit KeyframeRequest on demand),
+        // a 10-second GOP avoids periodic 2s IDR spikes and substantially
+        // improves compression efficiency on cellular and WAN links.
         s.set_i32_property(
             unsafe { videotoolbox::ffi::kVTCompressionPropertyKey_MaxKeyFrameInterval },
-            i32::from(fps) * 2,
+            i32::from(fps) * 10,
         )?;
+        let _ = s.set_f64_property(
+            unsafe { videotoolbox::ffi::kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration },
+            10.0,
+        );
         // Apple allows the encoder to drop frames to satisfy this quality
         // bound. Older hardware/modes may not implement the optional property.
         match s.set_i32_property(

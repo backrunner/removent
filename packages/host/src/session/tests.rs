@@ -98,11 +98,25 @@ async fn adaptive_recovery_uses_real_static_refreshes_without_reducing_text_size
     let (first, _) = video_packet(&mut stream).await;
     assert_eq!((first.width, first.height), (320, 240));
     let start = tokio::time::Instant::now();
-    let recovered = tokio::time::timeout(Duration::from_secs(9), async {
+    let mut replies = ControlSource::new(recv_client, removent_net::ControlCodec);
+    let mut refreshed_frames = 0u32;
+    let reply = tokio::time::timeout(Duration::from_secs(9), async {
         loop {
-            let (header, _) = video_packet(&mut stream).await;
-            if header.is_keyframe() {
-                break header;
+            tokio::select! {
+                (header, _) = video_packet(&mut stream) => {
+                    assert_eq!((header.width, header.height), (320, 240));
+                    assert!(
+                        !header.config_changed() && !header.is_keyframe(),
+                        "same-resolution static probes and bitrate recovery must keep P-frame references"
+                    );
+                    refreshed_frames += 1;
+                }
+                item = replies.next() => {
+                    let item = item.unwrap().unwrap();
+                    if matches!(item, ControlItem::Msg(ref msg) if matches!(**msg, ControlMsg::QualityControl { .. })) {
+                        break item;
+                    }
+                }
             }
         }
     })
@@ -112,17 +126,17 @@ async fn adaptive_recovery_uses_real_static_refreshes_without_reducing_text_size
         start.elapsed() >= Duration::from_secs(4),
         "must not immediately upgrade from one write"
     );
-    assert_eq!((recovered.width, recovered.height), (320, 240));
-    assert!(recovered.is_keyframe());
-    let mut replies = ControlSource::new(recv_client, removent_net::ControlCodec);
-    let reply = tokio::time::timeout(Duration::from_secs(1), replies.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    assert!(
+        refreshed_frames >= 3,
+        "recovery must be driven by real static refresh frames, saw {refreshed_frames}"
+    );
     assert!(
         matches!(reply, ControlItem::Msg(msg) if matches!(*msg, ControlMsg::QualityControl { scale: 1.0, fps, bitrate_kbps } if fps >= degraded.fps && bitrate_kbps > degraded.bitrate_kbps))
     );
+    // Upward bitrate recovery on a static screen should also push a sharp P-frame refresh.
+    let (refined, _) = video_packet(&mut stream).await;
+    assert_eq!((refined.width, refined.height), (320, 240));
+    assert!(!refined.is_keyframe() && !refined.config_changed());
     drop(cmd_tx);
     cancel.cancel();
     video.await.unwrap();
@@ -278,23 +292,28 @@ async fn static_recovery_probe_uses_temporal_compression_and_explicit_refresh_is
         ))
         .unwrap();
         let mut stream = client.accept_media_stream().await.unwrap();
-        video_packet(&mut stream).await;
+        let (initial, initial_payload) = video_packet(&mut stream).await;
+        assert!(initial.is_keyframe());
+        let params =
+            removent_media_codec::extract_param_sets(&initial_payload, codec == CodecId::Hevc);
+        let decoder = removent_media_codec::VideoDecoder::new(codec, 320, 240, &params).unwrap();
+        decoder
+            .decode_annexb(&initial_payload, initial.pts_us)
+            .unwrap();
+        // Lowering bitrate without changing resolution hot-updates the encoder
+        // in place without forcing a redundant IDR keyframe; the 1s static
+        // recovery probe must stay inter-frame compressed and decodable.
         quality_tx.send_replace(QualityState {
             bitrate_kbps: 1000,
             ..max
         });
-        let (refresh, payload) = video_packet(&mut stream).await;
-        assert!(refresh.is_keyframe());
-        let params = removent_media_codec::extract_param_sets(&payload, codec == CodecId::Hevc);
-        let decoder = removent_media_codec::VideoDecoder::new(codec, 320, 240, &params).unwrap();
-        decoder.decode_annexb(&payload, refresh.pts_us).unwrap();
         let (probe, delta) = video_packet(&mut stream).await;
         assert!(
             !probe.is_keyframe(),
-            "unchanged probe must preserve references"
+            "hot bitrate drop and static probe must preserve temporal references"
         );
         assert!(
-            delta.len() < payload.len(),
+            delta.len() < initial_payload.len(),
             "probe should avoid another full refresh"
         );
         decoder.decode_annexb(&delta, probe.pts_us).unwrap();
@@ -366,6 +385,8 @@ async fn dynamic_quality_refreshes_static_frame_and_decodes_each_size() {
         let (initial, _) = video_packet(&mut stream).await;
         assert_eq!((initial.width, initial.height), (320, 240));
         let mut previous_pts = initial.pts_us;
+        let mut previous_dims = (320usize, 240usize);
+        let mut decoder: Option<removent_media_codec::VideoDecoder> = None;
         for quality in [
             QualityState {
                 bitrate_kbps: 1000,
@@ -385,24 +406,45 @@ async fn dynamic_quality_refreshes_static_frame_and_decodes_each_size() {
             max,
         ] {
             quality_tx.send_replace(quality);
-            // No new captures: quality changes must refresh the cached screen.
+            // No new captures: resolution changes and upward bitrate recovery
+            // refresh the cached screen without tearing down on bitrate-only steps.
             let (header, payload) = video_packet(&mut stream).await;
             let dims = scaled_dims((320, 240), quality.scale);
+            let dims_changed = dims != previous_dims;
+            previous_dims = dims;
             assert_eq!((header.width as usize, header.height as usize), dims);
-            assert!(header.is_keyframe() && header.config_changed());
+            if dims_changed {
+                assert!(header.is_keyframe() && header.config_changed());
+                let params = if codec == CodecId::Av1 {
+                    Vec::new()
+                } else {
+                    removent_media_codec::extract_param_sets(&payload, codec == CodecId::Hevc)
+                };
+                decoder = Some(
+                    removent_media_codec::VideoDecoder::new(codec, dims.0, dims.1, &params)
+                        .unwrap(),
+                );
+            } else {
+                assert!(
+                    !header.config_changed(),
+                    "bitrate/fps recovery at the same resolution must not trigger decoder rebuild"
+                );
+                if codec != CodecId::Av1 {
+                    assert!(
+                        !header.is_keyframe(),
+                        "same-resolution bitrate recovery should refine with a P-frame"
+                    );
+                }
+            }
             assert!(header.pts_us > previous_pts);
             previous_pts = header.pts_us;
-            let params = if codec == CodecId::Av1 {
-                Vec::new()
-            } else {
-                removent_media_codec::extract_param_sets(&payload, codec == CodecId::Hevc)
-            };
-            let decoder =
-                removent_media_codec::VideoDecoder::new(codec, dims.0, dims.1, &params).unwrap();
-            decoder.decode_annexb(&payload, header.pts_us).unwrap();
+            let active_decoder = decoder.as_ref().expect("decoder initialized");
+            active_decoder.decode_annexb(&payload, header.pts_us).unwrap();
             let decoded = tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
-                    if let Some(frame) = decoder.try_recv_decoded() {
+                    if let Some(frame) = active_decoder.try_recv_decoded()
+                        && frame.pts_us == header.pts_us
+                    {
                         break frame;
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -465,8 +507,9 @@ async fn dynamic_fps_limits_real_wire_frame_rate_under_capture_flood() {
     .unwrap();
     let mut stream = client.accept_media_stream().await.unwrap();
     video_packet(&mut stream).await;
+    // Changing only FPS hot-updates pacing without forcing a spurious keyframe.
     quality_tx.send_replace(QualityState { fps: 15, ..max });
-    video_packet(&mut stream).await; // configuration keyframe
+    tokio::time::sleep(Duration::from_millis(25)).await;
     let stop = cancel.clone();
     let producer = tokio::spawn(async move {
         let mut pts = 1;
@@ -483,12 +526,126 @@ async fn dynamic_fps_limits_real_wire_frame_rate_under_capture_flood() {
     let start = tokio::time::Instant::now();
     // Observe ten complete frames; at 15 fps they cannot arrive as a burst.
     for _ in 0..10 {
-        video_packet(&mut stream).await;
+        let (hdr, _) = video_packet(&mut stream).await;
+        assert!(
+            !hdr.config_changed(),
+            "hot FPS cap must not trigger decoder rebuilds"
+        );
     }
     assert!(start.elapsed() >= Duration::from_millis(550));
     cancel.cancel();
     task.await.unwrap();
     producer.await.unwrap();
+}
+
+#[tokio::test]
+async fn vrr_throttles_tiny_dirty_updates_and_emits_settle_refinement_p_frame() {
+    let (_endpoints, client, host) = quic_pair().await;
+    let ceiling = QualityState {
+        bitrate_kbps: 4000,
+        fps: 60,
+        scale: 1.0,
+    };
+    let constrained = QualityState {
+        bitrate_kbps: 2000,
+        fps: 60,
+        scale: 1.0,
+    };
+    let (tx, rx) = removent_core::latest::channel();
+    let (_kf_tx, kf_rx) = mpsc::channel(4);
+    let (quality_tx, quality_rx) = tokio::sync::watch::channel(constrained);
+    let cancel = CancellationToken::new();
+    let _stop_on_drop = cancel.clone().drop_guard();
+    let task = spawn_video_loop(
+        host.open_media_stream().await.unwrap(),
+        rx,
+        kf_rx,
+        quality_rx,
+        CodecId::H264,
+        128,
+        128,
+        ceiling.bitrate_kbps,
+        ceiling.fps,
+        cancel.clone(),
+        None,
+        0,
+        None,
+        None,
+    );
+    let _keep_quality = quality_tx;
+
+    // Feed continuous tiny-dirty frames (1% area, e.g. blinking cursor / terminal)
+    // at 60 Hz; WAN-constrained VRR should pace output down to ~12 fps (~83ms/frame).
+    // Spawn before accept_media_stream because QUIC uni-streams materialize on first write.
+    let stop = cancel.clone();
+    let tx_tiny = tx.clone();
+    let tiny_producer = tokio::spawn(async move {
+        for i in 0..40i64 {
+            if stop.is_cancelled() {
+                break;
+            }
+            let frame = removent_media_capture::CapturedVideoFrame::new(
+                [(i * 7) as u8, 80, 170, 255].repeat(128 * 128),
+                128,
+                128,
+                (i + 1) * 16_667,
+            )
+            .with_dirty_ratio(0.01);
+            if tx_tiny.send(frame).is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+    });
+    let mut stream = client.accept_media_stream().await.unwrap();
+    let (first, _) = video_packet(&mut stream).await;
+    assert!(first.is_keyframe());
+    let t_start = tokio::time::Instant::now();
+    for _ in 0..5 {
+        let (hdr, _) = video_packet(&mut stream).await;
+        assert!(!hdr.is_keyframe());
+    }
+    let elapsed = t_start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(320),
+        "VRR should pace tiny 1% updates near 12 fps (~415ms for 5 frames), got {elapsed:?}"
+    );
+    tiny_producer.await.unwrap();
+
+    // Send a large-motion frame (50% dirty) and then go quiet: VRR should emit
+    // the motion frame followed by a settle-refinement P-frame ~200ms later.
+    let motion_pts = 2_000_000;
+    tx.send(
+        removent_media_capture::CapturedVideoFrame::new(
+            [200, 120, 60, 255].repeat(128 * 128),
+            128,
+            128,
+            motion_pts,
+        )
+        .with_dirty_ratio(0.5),
+    )
+    .unwrap();
+    // Drain any in-flight tiny frame until we see the motion frame.
+    loop {
+        let (hdr, _) = video_packet(&mut stream).await;
+        if hdr.pts_us >= motion_pts {
+            assert!(!hdr.is_keyframe());
+            break;
+        }
+    }
+    let refine_start = tokio::time::Instant::now();
+    let (refined, _) = video_packet(&mut stream).await;
+    assert!(
+        !refined.is_keyframe() && !refined.config_changed(),
+        "settle refinement must be an inter-frame P-frame"
+    );
+    assert!(
+        refine_start.elapsed() < Duration::from_millis(800),
+        "settle refinement should fire promptly (~200ms), not wait for the 1s probe"
+    );
+
+    cancel.cancel();
+    task.await.unwrap();
 }
 
 pub(super) async fn quic_pair() -> (

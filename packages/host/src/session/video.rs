@@ -1,6 +1,8 @@
 use super::*;
+mod vrr;
 mod worker;
 use removent_media_capture::{CapturedPixels, CapturedVideoFrame};
+use vrr::VrrScheduler;
 use worker::EncoderWorker;
 
 pub(super) fn mark_submitted_frame_sent(
@@ -111,7 +113,9 @@ pub fn spawn_video_loop_with_pause(
             let mut last_sent = tokio::time::Instant::now();
             let mut force = false;
             let mut refresh_unchanged = false;
+            let mut refining = false;
             let mut config_changed = false;
+            let mut vrr = VrrScheduler::new(quality.fps);
             let mut frame_id = 0;
             let mut failed_encodes = 0;
             let mut last_pts: Option<i64> = None;
@@ -153,11 +157,27 @@ pub fn spawn_video_loop_with_pause(
                                 dedup.reset();
                                 submitted.clear();
                                 force = true;
+                                refining = false;
+                                vrr.reset_for_config(quality.fps);
                                 pending = last_raw.is_some();
                                 last_sent = tokio::time::Instant::now();
                                 next_frame = tokio::time::Instant::now();
                             }
                         }
+                    }
+                    _ = async {
+                        if let Some(deadline) = vrr.refinement_deadline() {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    }, if !media_paused && last_raw.is_some() && !pending && vrr.refinement_deadline().is_some() => {
+                        // Motion settled: emit one sharp low-QP refinement P-frame
+                        // without forcing an IDR or rebuilding the decoder.
+                        pending = true;
+                        refresh_unchanged = true;
+                        refining = true;
+                        next_frame = tokio::time::Instant::now();
                     }
                     _ = tokio::time::sleep_until(last_sent + Duration::from_secs(1)), if !media_paused && quality != ceiling && last_raw.is_some() && !pending => {
                         // Probe only while degraded. Reuse temporal references:
@@ -172,23 +192,45 @@ pub fn spawn_video_loop_with_pause(
                         let new = bounded_quality(*quality_rx.borrow_and_update(), ceiling);
                         if new == quality { continue; }
                         let new_dims = scaled_dims(source_dims, new.scale);
-                        if new_dims != dims || new.fps != quality.fps {
-                            // Replace only after successful construction; the first
-                            // packet of this configuration must be independently decodable.
+                        let bitrate_increased = new.bitrate_kbps > quality.bitrate_kbps;
+                        if new_dims != dims {
+                            // Replace only when resolution actually changes; the first
+                            // packet of the new geometry must be independently decodable.
                             let replacement = EncoderWorker::new(codec, new_dims.0, new_dims.1, new.bitrate_kbps, new.fps).await?;
                             encoder = replacement;
                             dims = new_dims;
                             config_changed = true;
+                            dedup.reset();
+                            submitted.clear();
+                            force = true;
+                            refining = false;
+                            vrr.reset_for_config(new.fps);
+                            pending = last_raw.is_some();
+                            next_frame = tokio::time::Instant::now();
                         } else {
-                            encoder.run(move |encoder| encoder.set_bitrate_kbps(new.bitrate_kbps))
-                                .await?.map_err(|e| e.to_string())?;
+                            // Bitrate and/or VRR FPS ceiling changed without altering
+                            // resolution: hot-update encoder parameters in place,
+                            // preserving P-frame references with zero IDR spikes and
+                            // zero client decoder rebuilds.
+                            let new_bitrate = new.bitrate_kbps;
+                            let new_fps = f64::from(new.fps);
+                            encoder.run(move |encoder| {
+                                encoder.set_bitrate_kbps(new_bitrate)?;
+                                encoder.set_expected_frame_rate(new_fps)
+                            }).await?.map_err(|e| e.to_string())?;
+                            if new.fps > quality.fps {
+                                next_frame = next_frame.min(last_sent + frame_interval(new.fps));
+                            }
+                            if bitrate_increased && last_raw.is_some() {
+                                // Refresh a static screen with a sharper P-frame when
+                                // bandwidth recovers, without forcing an IDR.
+                                refresh_unchanged = true;
+                                refining = true;
+                                pending = true;
+                                next_frame = tokio::time::Instant::now();
+                            }
                         }
                         quality = new;
-                        dedup.reset();
-                        submitted.clear();
-                        force = true;
-                        pending = last_raw.is_some();
-                        next_frame = tokio::time::Instant::now();
                     }
                     Some(()) = keyframe_req_rx.recv() => {
                         force = true;
@@ -216,16 +258,72 @@ pub fn spawn_video_loop_with_pause(
                             encoder = EncoderWorker::new(codec, dims.0, dims.1, quality.bitrate_kbps, quality.fps).await?;
                             config_changed = true;
                             force = true;
+                            vrr.reset_for_config(quality.fps);
                             dedup.reset();
                             submitted.clear();
                         }
-                        last_raw = Some(Arc::new(frame));
+                        if let Some(prev) = last_raw.as_ref()
+                            && pending
+                            && prev.generation == frame.generation
+                            && prev.width == frame.width
+                            && prev.height == frame.height
+                        {
+                            let merged = removent_media_capture::merge_dirty_ratio(
+                                prev.dirty_ratio,
+                                frame.dirty_ratio,
+                            );
+                            let mut frame = frame;
+                            frame.dirty_ratio = merged;
+                            last_raw = Some(Arc::new(frame));
+                        } else {
+                            last_raw = Some(Arc::new(frame));
+                        }
+                        refining = false;
                         pending = true;
+                        // Fast VRR attack: if we were sitting in a long low-Hz VRR
+                        // cooldown and high motion or user input arrives, pull the
+                        // next frame deadline forward to full budget cadence immediately.
+                        let high_dirty = last_raw
+                            .as_ref()
+                            .and_then(|f| f.dirty_ratio)
+                            .is_some_and(|r| r >= 0.25);
+                        let recent_input = delivery.as_ref().is_some_and(|h| {
+                            let activity = h.input_activity();
+                            activity
+                                .continuous_age
+                                .is_some_and(|age| age <= Duration::from_millis(400))
+                                || activity
+                                    .discrete_age
+                                    .is_some_and(|age| age <= Duration::from_millis(300))
+                        });
+                        if high_dirty || recent_input {
+                            next_frame = next_frame.min(last_sent + frame_interval(quality.fps));
+                        }
                     }
                     _ = tokio::time::sleep_until(next_frame), if pending && !media_paused => {
                         pending = false;
                         let encode_started = std::time::Instant::now();
                         let raw = last_raw.as_ref().expect("pending capture");
+                        let is_refining = refining;
+                        let wan_constrained = quality.bitrate_kbps < ceiling.bitrate_kbps
+                            || delivery.as_ref().is_some_and(|h| h.is_wan());
+                        let input_activity = delivery
+                            .as_ref()
+                            .map_or_else(Default::default, |h| h.input_activity());
+                        let vrr_decision = vrr.decide(
+                            encode_started,
+                            quality.fps,
+                            raw.dirty_ratio,
+                            input_activity,
+                            wan_constrained,
+                            is_refining,
+                        );
+                        let effective_fps = vrr_decision.fps;
+                        let target_qp = vrr_decision.max_qp;
+                        let prefer_speed = effective_fps > 60
+                            || delivery
+                                .as_ref()
+                                .is_some_and(|h| h.frame_work_load() > 0.6);
                         let native = matches!(raw.pixels, CapturedPixels::Native(_)) && native_available;
                         let mut cpu = None;
                         let should_encode = if native {
@@ -243,13 +341,17 @@ pub fn spawn_video_loop_with_pause(
                             changed
                         };
                         if !should_encode {
-                            next_frame = tokio::time::Instant::now() + frame_interval(quality.fps);
+                            refining = false;
+                            next_frame = tokio::time::Instant::now() + frame_interval(effective_fps);
                             continue;
                         }
                         let pts = last_pts.map_or(raw.pts_us, |last| raw.pts_us.max(last.saturating_add(1)));
                         last_pts = Some(pts);
                         let input = raw.clone();
                         let (result, pixels, native_ok) = encoder.run(move |encoder| {
+                            let _ = encoder.set_expected_frame_rate(f64::from(effective_fps));
+                            let _ = encoder.set_max_frame_qp(target_qp);
+                            encoder.set_speed_priority(prefer_speed);
                             if force { encoder.request_keyframe(); }
                             if native {
                                 let CapturedPixels::Native(buffer) = &input.pixels else { unreachable!() };
@@ -278,15 +380,16 @@ pub fn spawn_video_loop_with_pause(
                                 dedup.reset();
                                 submitted.clear();
                                 force = true;
+                                refining = false;
                                 pending = true;
                                 failed_encodes += 1;
                                 if failed_encodes >= 8 { return Err(format!("encoder repeatedly failed: {e}")); }
-                                next_frame = tokio::time::Instant::now() + frame_interval(quality.fps);
+                                next_frame = tokio::time::Instant::now() + frame_interval(effective_fps);
                                 continue;
                             }
                         };
                         if let Some(health) = &delivery {
-                            health.encoded(encode_started.elapsed(), frame_interval(quality.fps));
+                            health.encoded(encode_started.elapsed(), frame_interval(effective_fps));
                         }
                         encode_us += encode_started.elapsed().as_micros() as u64;
                         let mut sent = false;
@@ -318,7 +421,10 @@ pub fn spawn_video_loop_with_pause(
                             failed_encodes = 0;
                             force = false;
                             refresh_unchanged = false;
-                            last_sent = tokio::time::Instant::now();
+                            refining = false;
+                            let now_tokio = tokio::time::Instant::now();
+                            last_sent = now_tokio;
+                            vrr.on_frame_sent(now_tokio.into_std(), is_refining);
                         } else {
                             // A quality-limited VT encoder may intentionally
                             // drop frames. Let adaptation reduce the frame rate;
@@ -332,7 +438,9 @@ pub fn spawn_video_loop_with_pause(
                         if codec != CodecId::Av1 { submitted.remove(&pts); }
                         // Encode/write time consumes this frame's budget. Do not
                         // add another full interval or accumulate missed deadlines.
-                        next_frame = next_frame_deadline(next_frame, tokio::time::Instant::now(), quality.fps);
+                        let now_tokio = tokio::time::Instant::now();
+                        let base = if vrr_decision.immediate { now_tokio } else { next_frame };
+                        next_frame = next_frame_deadline(base, now_tokio, effective_fps);
                     }
                 }
             }

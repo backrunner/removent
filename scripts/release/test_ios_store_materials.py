@@ -13,6 +13,17 @@ spec.loader.exec_module(store)
 
 
 class StorePackageTests(unittest.TestCase):
+    def test_keywords_limit_counts_utf8_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            public = Path(directory) / "public"
+            store.copy_public_templates(public)
+            path = public / "metadata.json"
+            meta = json.loads(path.read_text())
+            meta["localizations"]["zh-Hans"]["keywords"] = "远" * 34
+            path.write_text(json.dumps(meta))
+            with patch.object(store, "PUBLIC", public), self.assertRaisesRegex(ValueError, "100 UTF-8 bytes"):
+                store.verify_public()
+
     def visual_metadata(self, output):
         public = output / "public"
         public.mkdir()
@@ -23,18 +34,39 @@ class StorePackageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             public = root / "public"; public.mkdir()
-            (public / "review-notes.en.txt").write_text("Review guide")
+            for name in store.PUBLIC_DOCUMENTS:
+                (public / name).write_text("Public review material")
+            for locale in store.LOCALES:
+                (public / locale).mkdir()
+                for name in store.LOCALIZED_COPY:
+                    (public / locale / name).write_text("Public store copy")
+            (public / "private").mkdir()
+            (public / "private" / "receipt.pdf").write_bytes(b"synthetic receipt")
+            (public / "en-US" / "reviewer.private.json").write_text("{}")
             output = root / "output"; output.mkdir()
-            (output / "readiness.json").write_text("{}")
+            meta = {"version": "0.1.3", "build": "4", "bundle_id": "com.alkinum.removent.mobile"}
+            (output / "readiness.json").write_text(json.dumps(meta))
+            for name in ["screenshot-manifest.json", "public-url-checks.json", "visual-privacy-check.json", "review-demo.mp4"]:
+                (output / name).write_bytes(b"example")
+            screenshots = output / "screenshots"
+            screenshots.mkdir()
+            (screenshots / "old-contact.png").write_bytes(b"private")
+            (screenshots / "selected.png").write_bytes(b"selected")
+            visuals = {"screenshots": [{"file": "screenshots/selected.png"}]}
             stale = output / "private-package"; stale.mkdir()
             (stale / "old-contact.txt").write_text("old private contact")
             private = {"review_contact": {"first_name": "Synthetic", "last_name": "Reviewer", "email": "review@example.invalid", "phone": "+10000000000"}}
-            with patch.object(store, "PUBLIC", public), patch.object(store, "OUTPUT", output), patch.object(store, "load_private", return_value=private), patch.object(store, "verify_public", return_value={"version": "0.1.3", "build": "4"}), patch.object(store, "verify_visuals"):
+            with patch.object(store, "PUBLIC", public), patch.object(store, "OUTPUT", output), patch.object(store, "load_private", return_value=private), patch.object(store, "verify_public", return_value=meta), patch.object(store, "verify_visuals", return_value=visuals):
                 store.package(root / "private.json")
                 archive = output / "Removent-iOS-0.1.3-4-private.zip"
                 self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
                 with zipfile.ZipFile(archive) as bundle:
                     self.assertNotIn("old-contact.txt", bundle.namelist())
+                    self.assertNotIn("screenshots/old-contact.png", bundle.namelist())
+                    self.assertNotIn("materials/private/receipt.pdf", bundle.namelist())
+                    self.assertNotIn("materials/en-US/reviewer.private.json", bundle.namelist())
+                    self.assertIn("materials/zh-Hans/what-to-test.txt", bundle.namelist())
+                    self.assertIn("screenshots/selected.png", bundle.namelist())
                     self.assertIn("connect-payload.private.json", bundle.namelist())
                     self.assertNotIn(b"Synthetic", bundle.read("materials/review-notes.en.txt"))
                 self.assertFalse(list(output.glob("private-package-*")))

@@ -1,22 +1,15 @@
-Removent 0.1.5 (6), com.alkinum.removent.mobile
-Free iPhone/iPad remote desktop controller, iOS/iPadOS 26+. No Removent account, subscriptions, or in-app purchases. It mirrors a general computer desktop; it is not a software store or a thin client for one hosted service.
+Removent 0.2.0 (1), com.alkinum.removent.mobile
+Removent is a free iPhone and iPad controller for computers the user owns or has permission to use. It mirrors the computer's desktop, including applications already running there. The app has no Removent account, paid content or in-app purchases.
 
-REVIEW SETUP — REVIEWER-OWNED COMPUTER
-A computer and local network are required to experience remote control. There is no hosted demo login. The app can open its connection forms and settings without a connection or iCloud sign-in.
-1. On an Apple Silicon Mac with macOS 26+, download the stable desktop app from https://removent.pwp.sh/download/ (GitHub release). Open it and grant Screen Recording and Accessibility permissions as requested. Complete host setup locally and enable the host service.
-2. Put the Mac and iPhone/iPad on the same local network. Allow Local Network access in iOS. Select the Mac from Nearby computers, or enter its address and configured port.
-3. For the simplest native path, generate a 12-digit connection code on the host and enter it in the mobile address field. Confirm the first certificate trust request. If using address-based pairing, enter the host's displayed pairing code when prompted. The host can require admission approval; approve it on the Mac.
-4. Verify screen updates, tap/mouse input, and English keyboard typing in a non-sensitive document. Reveal controls with the corner button. Rotate to landscape, open the keyboard, then pinch to zoom and swipe to pan. Choose Trackpad in Session actions to try relative pointer movement. Disconnect using the toolbar.
-5. Remember the computer, reconnect from Saved computers, and inspect Settings → Privacy policy / Support. iCloud is optional and requires the same Apple account on provisioned devices. Core local connections do not require iCloud.
+Try the native connection on a local network
+1. On an Apple Silicon Mac running macOS 26 or later, download the stable desktop host from https://removent.pwp.sh/download/. Open Removent, enable sharing and grant the requested Screen Recording and Accessibility permissions. Keep the Mac awake and signed in. Open a document containing sample text.
+2. On the host, choose Settings > Security > Pairing code as the authentication method. On the iPhone or iPad, allow Local Network access. With both devices on the same network, select the Mac under Nearby computers. Alternatively, tap +, choose Removent, and enter the Mac's LAN address and host port (default 48688). Leave Save connection enabled, then tap Connect.
+3. Compare the computer identity, tap Trust and connect, and enter the six-digit PIN displayed on the Mac. If the host displays an incoming control request, approve it on the Mac.
+4. Tap a target in the document. Use the top-right button to reveal the controls, open the keyboard and type. Rotate to landscape, pinch to zoom, and open Session actions to select Fit to screen or Trackpad. The session uses the iOS system keyboard and forwards committed text, including text composed with an input method.
+5. Disconnect, then reopen the saved computer. Settings contains Privacy policy and Support. Text clipboard is on by default. For a clipboard test, use sample text on both devices, then turn Text clipboard off before reconnecting to stop sharing it. iOS may ask permission to paste. Native audio is playback from a supported host.
 
-ALTERNATIVE SERVERS
-A configured compatible VNC or Windows RDP server can be entered manually. VNC supports documented RFB authentication; not all proprietary methods are supported. RDP uses its own certificate/authentication flow and has no audio, clipboard, or file redirection in this release.
+Other connection options
+A configured VNC or Windows RDP server can be entered manually. RDP uses its own authentication and certificate checks and provides display and input. A user-managed relay is optional for native connections across networks. No relay or iCloud account is needed for the steps above. Optional saved-connection sync uses the user's private CloudKit database. Remote notifications support sync changes.
 
-PERMISSIONS AND BACKGROUND
-Only Local Network permission is requested for discovery/connectivity. Audio is remote playback, not microphone recording. The remote-notification background mode is for CloudKit changes, not perpetual remote desktop execution. After backgrounding, reconnect if prompted.
-
-ATTACHMENTS
-See screenshot-manifest.json and review-demo.mp4 in the prepared package. Demonstration captures use isolated content. They supplement the setup steps and do not provide a hosted review environment or prove WAN/device acceptance.
-
-SUPPORT
-https://removent.pwp.sh/support/ — public support from Alkinum. Review contact is supplied separately in the private generated Connect payload.
+Review setup
+The native walkthrough uses a reviewer-controlled Mac and a reachable local network. It can be repeated without an expiring shared login. The supplemental iPad simulator recording shows pairing, a received desktop frame and keyboard interaction with an isolated protocol host. Public setup and support are available at https://removent.pwp.sh/support/.

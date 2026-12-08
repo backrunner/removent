@@ -11,7 +11,8 @@ final class StoreCaptureTests: XCTestCase {
         let name: (String, String) -> String = { zh ? $1 : $0 }
         let app = XCUIApplication()
         XCUIDevice.shared.orientation = .portrait
-        app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", zh ? "(zh-Hans)" : "(en)", "-AppleLocale", zh ? "zh_CN" : "en_US"]
+        app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-clipboardEnabled", "NO",
+                               "-AppleLanguages", zh ? "(zh-Hans)" : "(en)", "-AppleLocale", zh ? "zh_CN" : "en_US"]
         app.launch()
         app.buttons["addConnection"].tap()
         let computerName = app.textFields["connectionName"]
@@ -19,8 +20,12 @@ final class StoreCaptureTests: XCTestCase {
         let host = app.textFields["connectionHost"]
         XCTAssertTrue(host.waitForExistence(timeout: 5))
         host.tap(); host.typeText("127.0.0.1")
+        if app.buttons["dismissKeyboard"].isHittable { app.buttons["dismissKeyboard"].tap() }
         let port = app.textFields["connectionPort"]
-        port.tap(); port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 5) + "48689")
+        XCTAssertTrue(port.waitForExistence(timeout: 5))
+        port.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.5)).tap()
+        port.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 5) + "48689")
+        XCTAssertEqual(port.value as? String, "48689")
         if app.buttons["dismissKeyboard"].exists { app.buttons["dismissKeyboard"].tap() }
         capture("connection-form", locale: locale)
         let generation = try await status()["pin_generation"] as? Int ?? 0
@@ -42,10 +47,10 @@ final class StoreCaptureTests: XCTestCase {
             let submit = app.buttons["pairingConnect"]
             XCTAssertTrue(submit.isEnabled)
             submit.tap()
-            capture("qa-pairing-after-submit", locale: locale)
-            if pin.waitForExistence(timeout: 1) {
+            // On iPad the first tap can dismiss the software keyboard while
+            // leaving the filled pairing form on screen.
+            if !pin.waitForNonExistence(timeout: 2), submit.isHittable, submit.isEnabled {
                 submit.tap()
-                capture("qa-pairing-after-second-submit", locale: locale)
             }
         }
         let canvas = app.otherElements["remoteCanvas"]
@@ -55,24 +60,28 @@ final class StoreCaptureTests: XCTestCase {
             throw NSError(domain: "StoreCapture", code: 2, userInfo: [NSLocalizedDescriptionKey: "No received remote frame"])
         }
         canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-        capture("remote-screen", locale: locale)
         XCUIDevice.shared.orientation = .landscapeLeft
         try await Task.sleep(for: .seconds(1))
         if app.buttons["showSessionControls"].exists { app.buttons["showSessionControls"].tap() }
+        capture("remote-screen", locale: locale)
         app.buttons["remoteKeyboard"].tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
         app.keys["h"].tap(); app.keys["i"].tap()
         capture("landscape-keyboard", locale: locale)
         app.buttons["remoteKeyboard"].tap()
+        if app.buttons["showSessionControls"].exists { app.buttons["showSessionControls"].tap() }
         app.buttons["disconnectButton"].tap()
         XCUIDevice.shared.orientation = .portrait
         XCTAssertTrue(app.buttons["addConnection"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'savedConnection-'")).firstMatch.exists)
         capture("connections", locale: locale)
         app.buttons[name("Settings", "设置")].tap()
         capture("settings", locale: locale)
-        for _ in 0..<5 where !app.descendants(matching: .any)["privacyPolicyLink"].isHittable { app.swipeUp() }
-        XCTAssertTrue(app.descendants(matching: .any)["privacyPolicyLink"].isHittable)
-        XCTAssertTrue(app.descendants(matching: .any)["supportLink"].exists)
+        for id in ["privacyPolicyLink", "supportLink"] {
+            let link = app.descendants(matching: .any)[id]
+            for _ in 0..<5 where !link.isHittable { app.swipeUp() }
+            XCTAssertTrue(link.isHittable, id)
+        }
         app.terminate()
         // Verify both appearances without altering the prepared light screenshots.
         app.launchArguments += ["-AppleInterfaceStyle", "Dark", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]

@@ -1,167 +1,151 @@
 {
-  "inventory_kind": "conservative resolved closure including build dependencies",
-  "notice_groups": 300,
+  "inventory": "dependency-licenses.json",
+  "inventory_kind": "iOS normal and build dependencies selected by Cargo. The bundled notices retain earlier notices and include additional license texts found in the current crates.",
+  "retained_notice_groups": 300,
+  "supplemental_texts": 18,
+  "native_source_notices_checked": {
+    "aws-lc-sys": [
+      "aws-lc/LICENSE",
+      "aws-lc/third_party/fiat/LICENSE"
+    ],
+    "libz-sys": [
+      "src/zlib/LICENSE",
+      "src/zlib/contrib/dotzlib/LICENSE_1_0.txt",
+      "src/zlib/contrib/minizip/LICENSE.Info-Zip",
+      "src/zlib-ng/LICENSE.md"
+    ],
+    "opusic-sys": [
+      "opus/COPYING"
+    ],
+    "ring": [
+      "src/polyfill/once_cell/LICENSE-APACHE",
+      "src/polyfill/once_cell/LICENSE-MIT",
+      "third_party/fiat/LICENSE"
+    ]
+  },
   "license_text_not_in_package_root": [
     {
       "name": "asn1-rs-impl",
       "version": "0.2.0",
-      "license": "MIT/Apache-2.0"
+      "license": "MIT/Apache-2.0",
+      "repository": "https://github.com/rusticata/asn1-rs.git",
+      "source_commit": "a20e5f7319c896737ad0f2557037817b91ad854f"
     },
     {
       "name": "atomig-macro",
       "version": "0.4.0",
-      "license": "MIT/Apache-2.0"
+      "license": "MIT/Apache-2.0",
+      "repository": "https://github.com/LukasKalbertodt/atomig/",
+      "source_commit": "abd42e50a6a1b0615505189a780fcb5da19d7385"
     },
     {
       "name": "block",
       "version": "0.1.6",
-      "license": "MIT"
-    },
-    {
-      "name": "block2",
-      "version": "0.6.2",
-      "license": "MIT"
-    },
-    {
-      "name": "core-audio-types-rs",
-      "version": "0.3.5",
-      "license": "MIT OR Apache-2.0"
-    },
-    {
-      "name": "core-media-rs",
-      "version": "0.3.5",
-      "license": "MIT OR Apache-2.0"
-    },
-    {
-      "name": "core-utils-rs",
-      "version": "0.3.5",
-      "license": "MIT OR Apache-2.0"
-    },
-    {
-      "name": "core-video-rs",
-      "version": "0.3.5",
-      "license": "MIT OR Apache-2.0"
-    },
-    {
-      "name": "dispatch2",
-      "version": "0.3.1",
-      "license": "Zlib OR Apache-2.0 OR MIT"
+      "license": "MIT",
+      "repository": "http://github.com/SSheldon/rust-block"
     },
     {
       "name": "ironrdp-bulk",
       "version": "0.1.1",
-      "license": "MIT OR Apache-2.0"
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/Devolutions/IronRDP",
+      "source_commit": "e3dc0e70d04253d0f881e051c653fb8cb6403281"
     },
     {
-      "name": "ironrdp-echo",
-      "version": "0.4.0",
-      "license": "MIT OR Apache-2.0"
-    },
-    {
-      "name": "leak",
-      "version": "0.1.2",
-      "license": "Apache-2.0 OR MIT"
-    },
-    {
-      "name": "leaky-cow",
-      "version": "0.1.1",
-      "license": "MIT / Apache-2.0"
-    },
-    {
-      "name": "objc2",
-      "version": "0.6.5",
-      "license": "MIT"
-    },
-    {
-      "name": "objc2-app-kit",
-      "version": "0.3.2",
-      "license": "Zlib OR Apache-2.0 OR MIT"
-    },
-    {
-      "name": "objc2-cloud-kit",
-      "version": "0.3.2",
-      "license": "Zlib OR Apache-2.0 OR MIT"
-    },
-    {
-      "name": "objc2-core-data",
-      "version": "0.3.2",
-      "license": "Zlib OR Apache-2.0 OR MIT"
-    },
-    {
-      "name": "objc2-core-foundation",
-      "version": "0.3.2",
-      "license": "Zlib OR Apache-2.0 OR MIT"
-    },
-    {
-      "name": "objc2-core-graphics",
-      "version": "0.3.2",
-      "license": "Zlib OR Apache-2.0 OR MIT"
-    },
-    {
-      "name": "objc2-core-image",
-      "version": "0.3.2",
-      "license": "Zlib OR Apache-2.0 OR MIT"
-    },
-    {
-      "name": "objc2-core-text",
-      "version": "0.3.2",
-      "license": "Zlib OR Apache-2.0 OR MIT"
-    },
-    {
-      "name": "objc2-core-video",
-      "version": "0.3.2",
-      "license": "Zlib OR Apache-2.0 OR MIT"
-    },
-    {
-      "name": "objc2-encode",
-      "version": "4.1.0",
-      "license": "MIT"
-    },
-    {
-      "name": "objc2-foundation",
-      "version": "0.3.2",
-      "license": "MIT"
-    },
-    {
-      "name": "objc2-io-surface",
-      "version": "0.3.2",
-      "license": "Zlib OR Apache-2.0 OR MIT"
-    },
-    {
-      "name": "objc2-metal",
-      "version": "0.3.2",
-      "license": "Zlib OR Apache-2.0 OR MIT"
-    },
-    {
-      "name": "objc2-quartz-core",
-      "version": "0.3.2",
-      "license": "Zlib OR Apache-2.0 OR MIT"
+      "name": "malloc_buf",
+      "version": "0.0.6",
+      "license": "MIT",
+      "repository": "https://github.com/SSheldon/malloc_buf"
     },
     {
       "name": "profiling",
       "version": "1.0.18",
-      "license": "MIT OR Apache-2.0"
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/aclysma/profiling",
+      "source_commit": "8271551172eb6fa4cba47369aedd93790c623df9"
     },
     {
       "name": "profiling-procmacros",
       "version": "1.0.18",
-      "license": "MIT OR Apache-2.0"
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/aclysma/profiling",
+      "source_commit": "8271551172eb6fa4cba47369aedd93790c623df9"
     },
     {
       "name": "rustcrypto-ff_derive",
       "version": "0.14.0-rc.0",
-      "license": "MIT/Apache-2.0"
+      "license": "MIT/Apache-2.0",
+      "repository": "https://github.com/zkcrypto/ff",
+      "source_commit": "8417973539baabf561975144e0a68d166d0f9a95"
     },
     {
       "name": "simd_helpers",
       "version": "0.1.0",
-      "license": "MIT"
+      "license": "MIT",
+      "repository": "https://github.com/lu-zero/simd_helpers",
+      "source_commit": "ca1a2f84aa386d758e98f8a609d990263932fb85"
     },
     {
       "name": "winscard",
       "version": "0.3.3",
-      "license": "MIT/Apache-2.0"
+      "license": "MIT/Apache-2.0",
+      "repository": "https://github.com/devolutions/sspi-rs",
+      "source_commit": "fb5ce085e48c337b03968349f5e2e85c83959754"
     }
   ],
-  "legal_clearance": false
+  "upstream_notices_verified": {
+    "asn1-rs-impl": [
+      "https://raw.githubusercontent.com/rusticata/asn1-rs/a20e5f7319c896737ad0f2557037817b91ad854f/LICENSE-APACHE",
+      "https://raw.githubusercontent.com/rusticata/asn1-rs/a20e5f7319c896737ad0f2557037817b91ad854f/LICENSE-MIT"
+    ],
+    "atomig-macro": [
+      "https://raw.githubusercontent.com/LukasKalbertodt/atomig/abd42e50a6a1b0615505189a780fcb5da19d7385/LICENSE-APACHE",
+      "https://raw.githubusercontent.com/LukasKalbertodt/atomig/abd42e50a6a1b0615505189a780fcb5da19d7385/LICENSE-MIT"
+    ],
+    "ironrdp-bulk": [
+      "https://raw.githubusercontent.com/Devolutions/IronRDP/e3dc0e70d04253d0f881e051c653fb8cb6403281/LICENSE-APACHE",
+      "https://raw.githubusercontent.com/Devolutions/IronRDP/e3dc0e70d04253d0f881e051c653fb8cb6403281/LICENSE-MIT"
+    ],
+    "profiling": [
+      "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE",
+      "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT"
+    ],
+    "profiling-procmacros": [
+      "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE",
+      "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT"
+    ],
+    "rustcrypto-ff_derive": [
+      "https://raw.githubusercontent.com/zkcrypto/ff/8417973539baabf561975144e0a68d166d0f9a95/LICENSE-APACHE",
+      "https://raw.githubusercontent.com/zkcrypto/ff/8417973539baabf561975144e0a68d166d0f9a95/LICENSE-MIT"
+    ],
+    "winscard": [
+      "https://raw.githubusercontent.com/devolutions/sspi-rs/fb5ce085e48c337b03968349f5e2e85c83959754/LICENSE-APACHE",
+      "https://raw.githubusercontent.com/devolutions/sspi-rs/fb5ce085e48c337b03968349f5e2e85c83959754/LICENSE-MIT"
+    ],
+    "simd_helpers": [
+      "https://raw.githubusercontent.com/lu-zero/simd_helpers/1f2abcdd342c33f85d9ccddeabc3e957583caa61/LICENSE",
+      "https://raw.githubusercontent.com/lu-zero/simd_helpers/1f2abcdd342c33f85d9ccddeabc3e957583caa61/THIRD_PARTY_NOTICES.md"
+    ]
+  },
+  "missing_upstream_notices": [
+    "block",
+    "malloc_buf"
+  ],
+  "bundled_notices_sha256": "a4738ea6cef3743c45597bf47ba4600d7889f7fadc2a018b8a76ade62aa81f8e",
+  "remaining": "Review the crates listed in missing_upstream_notices, native components and the final distribution binary. SPDX metadata alone does not establish all obligations.",
+  "legal_clearance": false,
+  "historical_license_clarifications": {
+    "simd_helpers": {
+      "upstream": "https://github.com/lu-zero/simd_helpers/commit/1f2abcdd342c33f85d9ccddeabc3e957583caa61",
+      "scope": "Maintainer explicitly covers 0.1.0 and macro-generated code."
+    },
+    "malloc_buf": {
+      "upstream": "https://raw.githubusercontent.com/SSheldon/malloc_buf/d9a3e539642bd90e07df458d226b19cdfa606863/LICENSE",
+      "scope": "The 0.0.6 manifest declares MIT. The project subsequently published the reproduced notice. Explicit applicability of the later 2020 notice to the 2015 tag remains unconfirmed."
+    },
+    "block": {
+      "upstream": "https://github.com/SSheldon/rust-block/issues/13",
+      "scope": "The 0.1.6 manifest declares MIT. The official tag has no standalone notice. The proposed license file in pull request 14 is unmerged."
+    }
+  }
 }

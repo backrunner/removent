@@ -1,7 +1,9 @@
 {
   "bundle_id": "com.alkinum.removent.mobile",
-  "version": "0.1.5",
-  "build": "6",
+  "version": "0.2.0",
+  "build": "1",
+  "primary_language_suggestion": "en-US",
+  "sku_suggestion_for_new_record": "removent-ios",
   "operator": "Alkinum",
   "copyright": "2026 Alkinum",
   "primary_category": "Utilities",
@@ -16,13 +18,14 @@
   "marketing_url": "https://removent.pwp.sh/",
   "private_contact_source": "userdata/release/ios-review.private.json",
   "release_mode": "manual",
-  "availability": "Owner decision required before submission",
+  "availability": "174 storefronts, including China mainland (CHN). France (FRA) is excluded.",
   "localizations": {
     "en-US": {
       "name": "Removent",
       "subtitle": "Remote desktop, VNC & RDP",
       "keywords": "remote,desktop,vnc,rdp,mac,computer,keyboard,clipboard,screen,relay,ipad",
-      "promotional_text": "Connect to your own computer with native Removent, VNC, or RDP. Save connections and control the screen from iPhone or iPad.",
+      "promotional_text": "Reach your computer from iPhone or iPad. Tap the desktop directly, switch to a trackpad for precise clicks, or type with the system keyboard.",
+      "marketing_url": "https://removent.pwp.sh/",
       "support_url": "https://removent.pwp.sh/support/",
       "privacy_url": "https://removent.pwp.sh/privacy/"
     },
@@ -30,7 +33,8 @@
       "name": "Removent",
       "subtitle": "iPhone 与 iPad 远程桌面",
       "keywords": "远程桌面,远程控制,电脑,Mac,VNC,RDP,局域网,键盘,剪贴板,屏幕,中继,iPad",
-      "promotional_text": "通过原生 Removent、VNC 或 RDP 连接你获准访问的电脑，在 iPhone 与 iPad 上查看画面、发送输入并保存常用连接。",
+      "promotional_text": "在 iPhone 或 iPad 上打开电脑桌面，轻点屏幕操作，也可以切换到触控板精确移动指针，或调出系统键盘继续输入。",
+      "marketing_url": "https://removent.pwp.sh/zh/",
       "support_url": "https://removent.pwp.sh/zh/support/",
       "privacy_url": "https://removent.pwp.sh/zh/privacy/"
     }

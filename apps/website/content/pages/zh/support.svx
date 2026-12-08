@@ -3,9 +3,11 @@ title: "支持与反馈"
 description: "获取 Removent 连接、输入和隐私方面的帮助。"
 ---
 
-Removent 由 Alkinum 维护。请使用下方表单提交支持请求，无需注册 Removent 账户。
+如需 iPhone、iPad 或桌面版的帮助，可写信到 Alkinum 的 [removent@support.alkinum.com](mailto:removent@support.alkinum.com)，或使用下方私有表单。请注明应用版本、操作系统及遇到问题的步骤。通过表单提交后，请保留显示的工单编号。
 
 <SupportForm locale="zh" />
+
+如需公开报告可复现的问题或提出功能建议，请使用 [Removent GitHub Issues](https://github.com/backrunner/removent/issues)。涉及个人信息或隐私的请求请通过邮件或表单提交。
 
 ## 发送前可以先检查
 

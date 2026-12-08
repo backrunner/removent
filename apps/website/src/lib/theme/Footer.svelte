@@ -10,7 +10,7 @@
     <a href="https://github.com/backrunner/removent/releases">{context.t('site.releases')}</a>
     <a href={resolveLocalizedHref('/support', context)}>{context.t('site.support')}</a>
     <a href={resolveLocalizedHref('/privacy', context)}>{context.t('site.privacy')}</a>
-    <a href="https://github.com/backrunner/removent/blob/main/LICENSE">{context.t('site.license')}</a>
+    <a href={resolveLocalizedHref('/licenses', context)}>{context.t('site.license')}</a>
   </nav>
   <div class="rv-footer-bottom"><span>{context.t('site.built')}</span><span>© {new Date().getFullYear()} <a href="https://github.com/backrunner">Alkinum</a></span></div>
 </footer>

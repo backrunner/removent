@@ -3,9 +3,11 @@ title: "Support"
 description: "Get help with Removent connections, input, and privacy."
 ---
 
-Alkinum maintains Removent. Send a request using the form below. A Removent account is not required.
+For help with the iPhone, iPad or desktop app, email Alkinum at [removent@support.alkinum.com](mailto:removent@support.alkinum.com) or use the private form below. Include your app version, operating system and the step where the issue occurred. Keep the ticket reference shown after submitting the form.
 
 <SupportForm locale="en" />
+
+For a reproducible bug or feature request you want to share publicly, use [Removent GitHub Issues](https://github.com/backrunner/removent/issues). Send private support and privacy requests by email or through the form.
 
 ## Before sending
 

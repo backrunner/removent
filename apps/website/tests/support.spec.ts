@@ -22,6 +22,7 @@ for (const locale of ['en', 'zh']) test(`support form submits ${locale} requests
     await route.fulfill({ status: 201, json: { ticketId: 'reference-123' } });
   });
   await page.goto(locale === 'zh' ? '/zh/support/' : '/support/');
+  await expect(page.getByRole('link', { name: 'removent@support.alkinum.com' })).toHaveAttribute('href', 'mailto:removent@support.alkinum.com');
   await expect(page.locator('.support-panel')).toBeVisible();
   await page.locator('input[name="email"]').fill('reader@example.com');
   await page.locator('input[name="subject"]').fill('Records question');

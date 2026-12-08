@@ -1,11 +1,9 @@
 ---
 title: "Removent — 另一台 Mac，就在眼前。"
-description: "Removent 是原生 Mac 远程桌面。支持局域网直连、自有私有中继，以及 VNC 和 RDP 连接。"
+description: "使用桌面端、iPhone 或 iPad，通过 Removent 原生协议、VNC 或 RDP 控制电脑。查看各平台下载、移动版供应情况和技术支持。"
 layout: home
 ---
 
-Removent 以原生 Mac 工作区拉近你与远程桌面的距离，无需托管账户。
+使用 Removent 控制自己拥有或获准使用的电脑。可以在局域网直连，也可以使用自己的私有中继，无需注册 Removent 账户。
 
-[获取 Removent](/download)，也可以先[阅读文档](/docs)。
-
-在局域网直接连接，配置自有中继跨网络访问，或连接已有的 VNC、RDP 服务端。适用于 macOS 26 或更新版本的 Apple 芯片 Mac。
+[下载页](/download)列出 Mac、Windows 和 Linux 安装包，以及 iPhone 和 iPad 版本的供应情况。首次使用可以先阅读[连接指南](/docs/connecting)。

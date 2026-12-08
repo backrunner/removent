@@ -1,38 +1,39 @@
 ---
-title: "让连接，从这里开始。"
-description: "为 Apple 芯片 Mac 获取 Removent，免费开源，采用 Apache 2.0 许可。"
+title: "下载 Removent"
+description: "获取 Mac、Windows 和 Linux 版，并查看 iPhone 和 iPad 版的供应情况。"
 ---
 
-## Mac 版 Removent
+## iPhone 和 iPad
+
+移动端可控制你拥有或获准使用的电脑，支持 Removent 原生协议、VNC 和 RDP，需要 iOS 26、iPadOS 26 或更新版本。首个 App Store 版本正在准备中。要为原生会话设置被控电脑，请参阅[主机设置指南](/docs/hosting)。
+
+## Mac
 
 **适用于 Apple 芯片（arm64）Mac，需要 macOS 26 Tahoe 或更新版本**
 
 <ReleaseDownload />
 
-上方按钮会直接获取 GitHub Releases 上最新正式版的 `Removent-<version>-macos-arm64.dmg`。可用安装包与版本说明以 GitHub Releases 为准。Removent 处于早期开发阶段，用于无人值守访问前请阅读版本说明。
+上方按钮从 GitHub Releases 获取最新正式版 DMG。Mac 版已使用 Developer ID 签名，并通过 Apple 公证。
 
-## Stable 正式版
+## Windows 和 Linux
 
-[下载 v0.1.9 并查看版本说明](https://github.com/backrunner/removent/releases/tag/v0.1.9)。此版本会自动使用已存入钥匙串的凭据连接，可在连接表单中编辑凭据，并在设置中管理后台服务自启。独立 relay 的安装方式见[中继文档](/docs/relay)。
+- [Windows x86-64 压缩包](https://github.com/backrunner/removent/releases/download/v0.2.0/Removent-windows-x86_64.zip)。完整解压后打开 `removent.exe`。此版本未签名，Windows 可能会显示发布者提示。
+- [Linux x86-64 压缩包](https://github.com/backrunner/removent/releases/download/v0.2.0/Removent-linux-x86_64.tar.gz)。需要 glibc 2.39 或更新版本，开启主机共享需要 X11 会话。
 
-登录窗口远程访问需要管理员授权安装。真实注销或重启、登录前画面与输入、进入用户会话后的交接仍未完成实机验收。此功能不包含 FileVault 启动前解锁。
+校验文件和版本说明见 [v0.2.0 发布页](https://github.com/backrunner/removent/releases/tag/v0.2.0)。主机要求和手动更新步骤见 [Windows 和 Linux 安装指南](https://github.com/backrunner/removent/blob/v0.2.0/docs/guides/windows-linux.md)。如需跨网络访问，请参阅[私有中继配置](/docs/relay)。
 
-Stable 和 Beta 更新渠道均可将此前的版本升级到本次正式版。桌面 App 要求 Apple Silicon 和 macOS 26 或更新版本。CloudKit Production 记录交换已在同一台 Mac 的独立数据目录之间验证；Mac 与 iPhone 真机之间的同步仍待验收。
-
-## 安装并连接
+## 在 Mac 上安装并连接
 
 1. 打开 DMG，选择**安装并打开**，或将 Removent 拖入应用程序目录。
 2. 打开应用。如需共享这台 Mac，请配置[屏幕录制和输入权限](/docs/permissions)。
-3. 在另一台 Mac 上安装 Removent，完成[第一次连接](/docs/connecting)。
+3. 在控制端打开 Removent，完成[第一次连接](/docs/connecting)。
 
-正式分发构建使用 Developer ID 签名与公证。应用会提示更新，只有你主动请求时才安装。
+Mac 登录窗口访问需要管理员授权安装。注销、重启以及登录后的会话交接仍在进行实机测试。FileVault 启动前解锁需要在本机完成。
 
-## 已经安装了 Removent？
+## 已经安装了 Mac 版？
 
 在应用设置中检查更新。更新器在替换前验证下载内容，并保留旧版本以便回滚。稳定更新源不包含预发布版本。
 
 ## 想自己构建？
 
 [源代码](https://github.com/backrunner/removent)采用 Apache 2.0 许可。按照[从源码构建](/docs/building)创建本地开发版本。
-
-应用目前面向 Apple 芯片 macOS。RDP 允许这款 Mac 应用连接 Windows 主机，并不表示已有 Windows 版 Removent。

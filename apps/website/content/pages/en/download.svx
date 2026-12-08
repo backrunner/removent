@@ -1,38 +1,39 @@
 ---
-title: "A closer connection starts here."
-description: "Get Removent for your Apple silicon Mac. Free and open source under Apache 2.0."
+title: "Download Removent"
+description: "Find desktop downloads for Mac, Windows and Linux, and check iPhone and iPad availability."
 ---
 
-## Removent for Mac
+## iPhone and iPad
 
-**macOS 26 Tahoe or later · Apple silicon (arm64)**
+The mobile app controls a computer you own or have permission to use. It supports native Removent, VNC and RDP on iOS 26 and iPadOS 26 or later. The first App Store release is in preparation. To set up a computer for a native session, follow the [host setup guide](/docs/hosting).
+
+## Mac
+
+**macOS 26 Tahoe or later, Apple silicon (arm64)**
 
 <ReleaseDownload />
 
-The button above pulls the latest stable `Removent-<version>-macos-arm64.dmg` straight from GitHub Releases, which is the source of truth for available builds and release notes. Removent is in early development; review the release notes before relying on it for unattended access.
+The button downloads the latest stable DMG from GitHub Releases. The Mac build is Developer ID signed and notarized.
 
-## Stable release
+## Windows and Linux
 
-[Download v0.1.9 and read the release notes](https://github.com/backrunner/removent/releases/tag/v0.1.9). This release reuses saved Keychain credentials automatically, keeps credential editing in the connection form, and adds startup management in Settings. See [the relay guide](/docs/relay) to install the standalone relay.
+- [Windows x86-64 ZIP](https://github.com/backrunner/removent/releases/download/v0.2.0/Removent-windows-x86_64.zip). Extract the whole archive and open `removent.exe`. Windows may show a publisher warning for this unsigned build.
+- [Linux x86-64 archive](https://github.com/backrunner/removent/releases/download/v0.2.0/Removent-linux-x86_64.tar.gz). Requires glibc 2.39 or later. Use an X11 session for hosting.
 
-Login-window remote access requires administrator setup. Actual logout/restart, login-window video/input, and transition back to a user session have not yet completed physical-device acceptance. FileVault preboot unlock is outside this feature.
+Checksums and release notes are on the [v0.2.0 release page](https://github.com/backrunner/removent/releases/tag/v0.2.0). For host requirements and manual updates, read the [Windows and Linux setup guide](https://github.com/backrunner/removent/blob/v0.2.0/docs/guides/windows-linux.md). For access across networks, see [private relay setup](/docs/relay).
 
-The Stable and Beta update channels can both upgrade earlier installations to this release. The desktop app requires Apple Silicon and macOS 26 or later. CloudKit Production record exchange has been verified between isolated stores on one Mac; physical Mac/iPhone convergence remains unverified.
-
-## Install and connect
+## Install and connect on Mac
 
 1. Open the DMG and choose **Install and Open**, or drag Removent into Applications.
 2. Open the app. To share this Mac, complete [screen recording and input permissions](/docs/permissions).
-3. Install Removent on your other Mac and [make your first connection](/docs/connecting).
+3. Open Removent on the controller and [make your first connection](/docs/connecting).
 
-Official distribution builds use Developer ID signing and notarization. Updates are announced in the app and installed only when you request them.
+Login-window access on Mac needs administrator setup. Physical logout, restart and handoff to a signed-in session are still being tested. FileVault unlock requires local access.
 
-## Already using Removent?
+## Already using the Mac app?
 
 Check for updates in the app's Settings. The updater verifies the downloaded app before replacement and keeps the previous version for rollback. The stable update feed excludes prereleases.
 
 ## Prefer to build it yourself?
 
 The [source code](https://github.com/backrunner/removent) is available under Apache 2.0. Follow [Build from source](/docs/building) to create a local development build.
-
-The app currently targets macOS on Apple silicon. RDP lets this Mac app connect to a Windows host; it does not mean a Windows edition of Removent is available.

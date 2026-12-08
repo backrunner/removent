@@ -3,13 +3,13 @@ title: "Privacy policy"
 description: "How Alkinum handles Removent connections, optional iCloud sync, and support requests."
 ---
 
-Effective date: 12 October 2026. Removent is provided under the **Alkinum** brand. Contact us using our [support form](/support).
+Effective 12 October 2026. Updated 8 December 2026. Removent is provided under the **Alkinum** brand. Contact us using our [support form](/support).
 
 ## Connections on iPhone, iPad, and Mac
 
 Removent does not require a hosted Removent account. Connection names, addresses, device identities, trusted certificates, and preferences are stored on your device. Mobile passwords are stored in the iOS Keychain, rather than in connection files. Device pairing and credential storage remain local. Removing the app does not necessarily remove Keychain entries or cloud data.
 
-A connection transmits the remote computer's screen and your input to the computer you choose. Native Removent connections can also transmit remote audio and text clipboard content when enabled. Session options apply to the next connection. The mobile app plays received audio; it does not request microphone recording access. Clipboard access is for transferring text during your chosen session. Do not connect to a computer without its owner's permission.
+A connection transmits the remote computer's screen and your input to the computer you choose. Native Removent connections can also transmit remote audio and text clipboard content when enabled. Session options apply to the next connection. The mobile app plays received audio; it does not request microphone recording access. On iPhone and iPad, Text clipboard is on by default. In a native session that supports it, the app can send text already on your system clipboard to the selected computer when you connect. Subsequent copies sync in both directions and can replace the clipboard on either device. iOS may ask permission to paste text copied from another app. To keep clipboard text on each device, turn off Text clipboard in Removent Settings before connecting. Do not connect to a computer without its owner's permission.
 
 Local Network permission lets the app discover and reach computers on your network. It does not grant access to your photos, contacts, location, or microphone. You can change discovery preferences in Removent and Local Network permission in system Settings.
 
@@ -28,6 +28,8 @@ Local connection information remains until you delete it. Editing a connection p
 Desktop diagnostic logs are local and can include technical device or network information. Do not publish raw logs without reviewing them. Mobile connection errors stay in the app; there is no advertising or analytics SDK and no automatic upload of remote screens or credentials to Alkinum.
 
 ## Support requests
+
+Email sent to [removent@support.alkinum.com](mailto:removent@support.alkinum.com) is routed by Cloudflare to Alkinum’s OnFire support system. Your sender address, subject, message and email headers are used to create a Removent ticket and associate replies with it. Use a short description and omit passwords, pairing codes and private screen contents.
 
 Submitting our support form sends your email, topic, subject, message, language, and optional app/device details to Alkinum's OnFire support system. These are used to investigate and reply to your request. Cloudflare Turnstile performs abuse checks; the website's infrastructure uses request information such as IP addresses for security and rate limiting. No attachments are requested. Do not submit passwords, connection or pairing codes, private screen contents, or Apple ID credentials.
 

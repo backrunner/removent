@@ -46,7 +46,7 @@ The default canonical origin is `https://removent.pwp.sh`. Override it only when
 SITE_URL=https://your-domain.example pnpm build
 ```
 
-Use the same origin when generating and serving the site. Both `/` and `/zh` are prerendered, documentation lives at `/docs` and `/docs/zh`, and standalone pages include `/download`, `/privacy`, `/support`, and their Chinese equivalents. The build also includes Open Graph images, sitemap, robots.txt, markdown twins, and the `llms.txt` interface. There are no runtime search endpoints: the search index loads in the browser on demand.
+Use the same origin when generating and serving the site. The English and Chinese standalone pages include downloads, privacy, support and licenses. Documentation lives at `/docs` and `/docs/zh`. The prerendered HTML includes the locale, and `/ios-notices.txt` serves the same acknowledgements as the iPhone and iPad build. The site also includes Open Graph images, a sitemap, robots.txt, Markdown twins, and the `llms.txt` interface. The search index loads in the browser on demand.
 
 The main download button resolves the latest stable DMG through GitHub's release API, with a Releases-page fallback when lookup fails. Release announcements in the homepage, docs sidebar, and download pages use separate, explicit release-notes links. Keep all three surfaces and both languages in sync when publishing a release. Publish the referenced release before deploying its announcement; prereleases must not replace the stable button or automatic-update feed.
 
@@ -69,10 +69,12 @@ Brand assets come from `../assets/branding/`. Product screenshots come from `../
 
 ## Support intake operations
 
+Email to `removent@support.alkinum.com` goes through a Cloudflare Email Routing rule matching that exact recipient and targeting the main `onfire` Worker. The Removent product has Cloudflare inbound enabled. Outbound mail uses Cloudflare Email Sending with the same sender and Reply-To address. The rule, product settings and sender-domain verification are managed separately from the website Worker.
+
 The form submits an email, subject, message, category, language and optional app/OS/device details. OnFire validates Turnstile server-side. The Worker enforces the canonical origin, bounded JSON, input limits and five attempts per IP per minute. An uncertain ticket POST is never retried automatically.
 
 The public Turnstile site key belongs to the existing OnFire widget. Its hostname list includes `removent.pwp.sh`; its matching verification secret remains in OnFire. Keep hostname registration aligned when changing deployment domains.
 
-The website product credential expires on 2027-01-10. Rotate it before expiry with the same product scope, replace the Worker Secret, and verify a test ticket. Private credential and contact configuration lives in Git-ignored `../../userdata/release/`, mode 0600. Never put secrets in public environment variables or the static build.
+The local release record includes the website product credential’s expiration date. Before expiry, rotate it with the same product scope, replace the Worker Secret, and verify a test ticket. Keep private credentials and contact details in Git-ignored `../../userdata/release/` with mode 0600.
 
-Server tests: `pnpm test:support`. Browser tests use a mocked Turnstile callback and API; they are distinct from live OnFire acceptance and email delivery. Production verification is recorded in `../../dist/app-store-ios/readiness.json`.
+Run `pnpm test:support` for server tests. Browser tests exercise a mocked Turnstile callback and support API. The current release's website, mail and published URL checks are recorded in `../../dist/app-store-ios/0.2.0-1/readiness.json`.

@@ -1,11 +1,9 @@
 ---
 title: "Removent — Your other Mac. Right here."
-description: "Removent is a native remote desktop for Mac. Connect directly, use your own private relay, or open VNC and RDP sessions."
+description: "Control your computer from a desktop, iPhone or iPad with native Removent, VNC or RDP. Find desktop downloads, mobile availability and support."
 layout: home
 ---
 
-Removent brings your remote desktop closer, with a native Mac workspace and no hosted account requirement.
+Use Removent to control a computer you own or have permission to use. Connect directly on your LAN or use your own private relay. No Removent account is required.
 
-[Get Removent](/download) · [Read the documentation](/docs)
-
-Connect over your LAN, configure your own relay for access across networks, or connect to an existing VNC or RDP server. Available for Apple silicon Macs running macOS 26 or later.
+Find the Mac, Windows and Linux downloads and iPhone and iPad availability on the [download page](/download). For setup, see the [connection guide](/docs/connecting).

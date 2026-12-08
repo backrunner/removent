@@ -402,3 +402,134 @@ async fn host_write_failure_ends_session_without_acknowledging_or_pasting() {
     );
     session.close().await.unwrap();
 }
+
+#[test]
+fn host_os_aware_paste_detection_handles_windows_linux_and_macos() {
+    let ctrl_v = ControlMsg::KeyEvent {
+        vk_code: 9,
+        modifiers: KeyModifiers::CONTROL,
+        kind: KeyKind::Down,
+        unicode: None,
+    };
+    let ctrl_shift_v = ControlMsg::KeyEvent {
+        vk_code: 9,
+        modifiers: KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        kind: KeyKind::Down,
+        unicode: None,
+    };
+    let cmd_v = paste(KeyKind::Down);
+
+    // macOS / legacy host: Cmd+V is paste, Ctrl+V is not.
+    assert!(super::super::control::is_paste_for_host(&cmd_v, 0));
+    assert!(!super::super::control::is_paste_for_host(&ctrl_v, 0));
+
+    // Windows / Linux / Android host: Ctrl+V and Ctrl+Shift+V are paste, Cmd+V is not.
+    for feat in [
+        removent_proto::feature_bits::HOST_OS_WINDOWS,
+        removent_proto::feature_bits::HOST_OS_LINUX,
+        removent_proto::feature_bits::MOBILE_HOST,
+    ] {
+        assert!(super::super::control::is_paste_for_host(&ctrl_v, feat));
+        assert!(super::super::control::is_paste_for_host(
+            &ctrl_shift_v,
+            feat
+        ));
+        assert!(!super::super::control::is_paste_for_host(&cmd_v, feat));
+    }
+}
+
+struct MirrorClipboard {
+    inner: std::sync::Mutex<(u64, Option<String>, Option<u64>)>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl MirrorClipboard {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: std::sync::Mutex::new((0, None, None)),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        })
+    }
+    fn set_local(&self, text: &str) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.0 += 1;
+            g.1 = Some(text.to_string());
+            g.2 = Some(g.0);
+        }
+        self.notify.notify_one();
+    }
+}
+
+impl TextClipboard for MirrorClipboard {
+    fn change_count(&self) -> Result<u64, String> {
+        Ok(self.inner.lock().unwrap().0)
+    }
+    fn read(&self) -> Result<String, String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .1
+            .clone()
+            .ok_or_else(|| "empty".into())
+    }
+    fn write(&self, text: &str) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        g.0 += 1;
+        g.1 = Some(text.to_string());
+        g.2 = None;
+        Ok(())
+    }
+    fn change_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(self.notify.clone())
+    }
+    fn should_force_paste_snapshot(&self, acked_cc: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .2
+            .is_some_and(|lcc| lcc > acked_cc)
+    }
+}
+
+#[tokio::test]
+async fn mirror_clipboard_passes_paste_when_empty_or_acked_and_syncs_when_unacked() {
+    let mirror = MirrorClipboard::new();
+    let (session, mut peer) = fixture(Caps::all(), Some(mirror.clone())).await;
+    let (mut reader, _outbound) = removent_net::clipboard::ClipboardReader::new(peer.conn.clone());
+
+    // 1. Empty mirror must NOT wipe remote clipboard or swallow Cmd+V.
+    session.input_tx.send(paste(KeyKind::Down)).await.unwrap();
+    assert_eq!(
+        next_message(&mut reader, &mut peer).await,
+        paste(KeyKind::Down)
+    );
+
+    // 2. Local push before ack must sync reliably and wait for ack before Cmd+V.
+    mirror.set_local("from iPhone");
+    session.input_tx.send(paste(KeyKind::Down)).await.unwrap();
+    loop {
+        match next_message(&mut reader, &mut peer).await {
+            ControlMsg::ClipboardSync { seq, data, .. } => {
+                assert_eq!(data, b"from iPhone");
+                peer.sink
+                    .send(ControlMsg::ClipboardAck { seq })
+                    .await
+                    .unwrap();
+            }
+            message => {
+                assert_eq!(message, paste(KeyKind::Down));
+                break;
+            }
+        }
+    }
+
+    // 3. Once acked, a subsequent Cmd+V passes straight through without overwriting
+    //    any non-text content (e.g. an image) later copied on the remote machine.
+    session.input_tx.send(paste(KeyKind::Down)).await.unwrap();
+    assert_eq!(
+        next_message(&mut reader, &mut peer).await,
+        paste(KeyKind::Down)
+    );
+    session.close().await.unwrap();
+}

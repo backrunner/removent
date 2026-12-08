@@ -72,8 +72,9 @@ pub(super) fn build_session(
     let input_conn = conn.clone();
     let input_forwarder = tokio::spawn(async move {
         while let Some(event) = input_rx.recv().await {
-            if is_paste(&event.message)
+            if is_paste_for_host(&event.message, host_features)
                 && let (Some(clip), Some(state)) = (&input_clip, &input_state)
+                && clip.should_force_paste_snapshot(state.acked_change_count())
             {
                 let snapshot = match state.snapshot(clip.as_ref(), true) {
                     Ok(Some(snapshot)) => snapshot,
@@ -160,6 +161,9 @@ pub(super) fn build_session(
                                 }
                             }
                             ControlMsg::ClipboardAck { seq } => {
+                                if let Some(state) = pump_clip_state.as_ref() {
+                                    state.note_ack(seq);
+                                }
                                 let mut pending = paste_ack.lock().unwrap();
                                 if pending.as_ref().is_some_and(|(expected, _)| *expected == seq)
                                     && let Some((_, tx)) = pending.take()
@@ -260,6 +264,7 @@ pub(super) fn build_session(
         last_quality,
         last_pong_us,
         network_state,
+        clip_state,
         last_kf,
         tasks,
         closed,
@@ -294,8 +299,40 @@ impl Drop for PumpCleanup {
 
 /// Native hosts use macOS virtual keys. Include Paste and Match Style (Cmd+Opt+Shift+V),
 /// but preserve Ctrl+Cmd+V and other application-specific shortcuts.
+#[cfg(test)]
 pub(super) fn is_paste(message: &ControlMsg) -> bool {
-    matches!(message, ControlMsg::KeyEvent { vk_code: 9, modifiers, kind: removent_proto::KeyKind::Down, .. }
-        if modifiers.contains(removent_proto::KeyModifiers::COMMAND)
-            && !modifiers.intersects(removent_proto::KeyModifiers::CONTROL | removent_proto::KeyModifiers::FUNCTION))
+    is_paste_for_host(message, 0)
+}
+
+/// Host-OS-aware paste detection:
+/// - macOS hosts (or legacy hosts without OS bits) paste with Cmd+V (and Cmd+Opt+Shift+V).
+/// - Windows, Linux, and Android hosts paste with Ctrl+V (and Ctrl+Shift+V).
+pub(super) fn is_paste_for_host(message: &ControlMsg, host_features: u64) -> bool {
+    let ControlMsg::KeyEvent {
+        vk_code: 9,
+        modifiers,
+        kind: removent_proto::KeyKind::Down,
+        ..
+    } = message
+    else {
+        return false;
+    };
+    let is_non_macos = host_features
+        & (removent_proto::feature_bits::HOST_OS_WINDOWS
+            | removent_proto::feature_bits::HOST_OS_LINUX
+            | removent_proto::feature_bits::MOBILE_HOST)
+        != 0;
+    if is_non_macos {
+        modifiers.contains(removent_proto::KeyModifiers::CONTROL)
+            && !modifiers.intersects(
+                removent_proto::KeyModifiers::COMMAND
+                    | removent_proto::KeyModifiers::OPTION
+                    | removent_proto::KeyModifiers::FUNCTION,
+            )
+    } else {
+        modifiers.contains(removent_proto::KeyModifiers::COMMAND)
+            && !modifiers.intersects(
+                removent_proto::KeyModifiers::CONTROL | removent_proto::KeyModifiers::FUNCTION,
+            )
+    }
 }

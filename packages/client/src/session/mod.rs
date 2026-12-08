@@ -96,6 +96,8 @@ pub struct ClientSession {
     pub(super) last_pong_us: Arc<std::sync::atomic::AtomicU64>,
     /// Shared client network/pause state used by `video_feedback::report_loop`.
     pub(super) network_state: Arc<Mutex<crate::video_feedback::ClientNetworkState>>,
+    /// Session-level clipboard sync state (when clipboard capability is enabled).
+    pub(super) clip_state: Option<Arc<ClipSyncState>>,
     /// Time of the last outbound KeyframeRequest (rate limiting).
     last_kf: Arc<Mutex<Option<Instant>>>,
     /// Background task handles (aborted on close/drop of the session).
@@ -231,6 +233,13 @@ impl ClientSession {
 
     pub fn last_pong_us(&self) -> u64 {
         self.last_pong_us.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Highest local clipboard change count acknowledged by the host in this session.
+    pub fn acked_clipboard_change_count(&self) -> u64 {
+        self.clip_state
+            .as_ref()
+            .map_or(0, |state| state.acked_change_count())
     }
 
     /// Force-close a stale transport without marking a clean end so the

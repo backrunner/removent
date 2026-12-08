@@ -229,7 +229,8 @@ async fn forward(reg: &Registration, rate: u64) -> Result<()> {
         if let Some(target) = target {
             // Quinn's per-peer queue evicts old unsent datagrams when full.
             // Waiting for space here would stall the other routes of a host.
-            let _ = target.send_datagram(packet);
+            // Re-fragment in place only if the egress path has a narrower MTU.
+            wire::forward_or_refragment(&target, packet);
         }
     }
 }

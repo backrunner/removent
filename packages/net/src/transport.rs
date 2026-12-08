@@ -20,6 +20,12 @@ fn transport_config() -> Result<quinn::TransportConfig> {
     // Loss-based congestion control compounds badly inside a lossy relay
     // tunnel. Estimate delivery rate/RTT while retaining QUIC pacing and bounds.
     tc.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    // Bound inner QUIC MTU below typical 1400-1500B WAN outer QUIC DATAGRAM
+    // capacity (leaving room for the 16-byte relay tunnel header) so inner
+    // packets traverse QUIC relays unfragmented instead of splitting in two.
+    let mut mtud = quinn::MtuDiscoveryConfig::default();
+    mtud.upper_bound(1320);
+    tc.mtu_discovery_config(Some(mtud));
     Ok(tc)
 }
 

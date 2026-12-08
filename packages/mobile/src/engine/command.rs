@@ -59,6 +59,9 @@ pub enum Command {
     ReadClipboard {
         generation: u64,
     },
+    TakeRemoteClipboard {
+        generation: u64,
+    },
     Keyframe {
         generation: u64,
     },

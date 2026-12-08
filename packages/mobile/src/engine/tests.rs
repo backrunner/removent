@@ -300,3 +300,93 @@ fn suspend_preserves_session_for_resume_and_disconnect_clears_it() {
     assert!(engine.suspended.is_none());
     assert!(engine.command(Command::Resume).is_err());
 }
+
+#[test]
+fn mobile_clipboard_pushes_remote_updates_coalesces_events_and_wakes_local_writes() {
+    use removent_core::TextClipboard;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::new(dir.path().to_str().unwrap(), "ClipMobile").unwrap();
+    let attempt = Attempt {
+        shared: engine.shared.clone(),
+        generation: 0,
+        recovery: Default::default(),
+        allow_auth_on_resume: false,
+    };
+    let clip = clipboard::MobileClipboard::new(attempt);
+    engine.shared.state.lock().unwrap().clipboard = Some(clip.clone());
+
+    // Before any clipboard text is shared, ReadClipboard returns null (not "").
+    assert_eq!(
+        engine
+            .command(Command::ReadClipboard { generation: 0 })
+            .unwrap()["text"],
+        Value::Null
+    );
+    assert_eq!(
+        engine
+            .command(Command::TakeRemoteClipboard { generation: 0 })
+            .unwrap()["text"],
+        Value::Null
+    );
+    assert!(!clip.should_force_paste_snapshot(0));
+
+    // Multiple rapid inbound remote writes coalesce into a single event with the latest text.
+    clip.write("first remote").unwrap();
+    clip.write("second remote 中文").unwrap();
+    {
+        let mut state = engine.shared.state.lock().unwrap();
+        assert_eq!(state.events.len(), 1);
+        let ev = state.events.pop_front().unwrap();
+        assert_eq!(ev["type"], "clipboard");
+        assert_eq!(ev["generation"], 0);
+    }
+    assert_eq!(
+        engine
+            .command(Command::TakeRemoteClipboard { generation: 0 })
+            .unwrap()["text"],
+        "second remote 中文"
+    );
+    // Consuming remote_clipboard leaves ReadClipboard populated for manual fallback.
+    assert_eq!(
+        engine
+            .command(Command::ReadClipboard { generation: 0 })
+            .unwrap()["text"],
+        "second remote 中文"
+    );
+    assert_eq!(
+        engine
+            .command(Command::TakeRemoteClipboard { generation: 0 })
+            .unwrap()["text"],
+        Value::Null
+    );
+    assert!(!clip.should_force_paste_snapshot(0));
+
+    // Next inbound remote write emits a fresh notification event.
+    clip.write("third remote").unwrap();
+    assert_eq!(engine.shared.state.lock().unwrap().events.len(), 1);
+    engine.shared.state.lock().unwrap().events.clear();
+    let _ = engine
+        .command(Command::TakeRemoteClipboard { generation: 0 })
+        .unwrap();
+
+    // Local write via Command::Clipboard updates change_count, marks unacked local text,
+    // and never emits a remote clipboard event back to the UI.
+    let cc_before = clip.change_count().unwrap();
+    engine
+        .command(Command::Clipboard {
+            generation: 0,
+            text: "local from iOS 🚀".into(),
+        })
+        .unwrap();
+    let cc_after = clip.change_count().unwrap();
+    assert_eq!(cc_after, cc_before + 1);
+    assert!(engine.shared.state.lock().unwrap().events.is_empty());
+    assert!(clip.should_force_paste_snapshot(cc_before));
+    assert_eq!(
+        clip.unacked_local_text(cc_before).as_deref(),
+        Some("local from iOS 🚀")
+    );
+    assert!(!clip.should_force_paste_snapshot(cc_after));
+    assert!(clip.unacked_local_text(cc_after).is_none());
+}

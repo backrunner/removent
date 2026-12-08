@@ -5,7 +5,7 @@ use removent_client::{
     connection::{ConnectionProgress, ConnectionProtocol, ConnectionRequest},
     saved::{SavedConnection, SavedConnections},
 };
-use removent_core::{DataPaths, DeviceIdentity, MemoryClipboard, TextClipboard};
+use removent_core::{DataPaths, DeviceIdentity};
 use removent_proto::{Caps, ControlMsg};
 use serde_json::{Value, json};
 use std::{
@@ -65,7 +65,9 @@ pub struct State {
             std::result::Result<removent_client::connection::ConnectionAddress, String>,
         >,
     >,
-    clipboard: Option<Arc<MemoryClipboard>>,
+    clipboard: Option<Arc<clipboard::MobileClipboard>>,
+    remote_clipboard: Option<String>,
+    pending_local_clipboard: Option<String>,
 }
 
 impl State {
@@ -85,6 +87,8 @@ impl State {
             self.pairing_address = None;
         }
         self.clipboard = None;
+        self.remote_clipboard = None;
+        self.pending_local_clipboard = None;
     }
     fn event(&mut self, event: Value) {
         // UI suspension must not accumulate unbounded events. Media has separate slots.
@@ -157,6 +161,15 @@ impl Attempt {
     }
     fn cursor(&self, cursor: removent_client::CursorUpdate) {
         self.update(|s| s.cursor = Some(cursor));
+    }
+    fn remote_clipboard(&self, text: String) {
+        self.update(|s| {
+            let notify = s.remote_clipboard.is_none();
+            s.remote_clipboard = Some(text);
+            if notify {
+                s.event(json!({"type":"clipboard", "generation":self.generation}));
+            }
+        });
     }
     fn finish(&self, result: Result<()>) {
         self.update(|s| {
@@ -273,7 +286,7 @@ impl Engine {
                     let state = changes.borrow_and_update().clone();
                     if matches!(state, removent_client::recovery::State::Offline | removent_client::recovery::State::Reconnecting { .. }) {
                         attempt.update(|s| {
-                            s.input = None; s.control = None; s.probe = None; s.media_pause = None; s.network_profile_tx = None; s.audio.clear(); s.pin = None; s.certificate = None;
+                            s.input = None; s.control = None; s.probe = None; s.media_pause = None; s.network_profile_tx = None; s.audio.clear(); s.pin = None; s.certificate = None; s.clipboard = None; s.remote_clipboard = None;
                             s.event(json!({"generation":attempt.generation, "type":"recovery",
                                 "offline":state == removent_client::recovery::State::Offline,
                                 "visible":matches!(state, removent_client::recovery::State::Offline | removent_client::recovery::State::Reconnecting { after_offline: true })}));
@@ -573,17 +586,23 @@ impl Engine {
                 s.clipboard
                     .as_ref()
                     .context("Clipboard requires a Removent session")?
-                    .write(&text)
-                    .map_err(anyhow::Error::msg)?;
+                    .set_local(&text);
                 Ok(Value::Null)
             }
             Command::ReadClipboard { generation } => {
                 let s = self.shared.state.lock().unwrap();
                 ensure!(s.generation == generation, "Connection was cancelled");
-                Ok(
-                    json!({"text":s.clipboard.as_ref().context("Clipboard is unavailable")?
-                    .read().map_err(anyhow::Error::msg)?}),
-                )
+                let text = s
+                    .clipboard
+                    .as_ref()
+                    .context("Clipboard is unavailable")?
+                    .read_latest();
+                Ok(json!({"text": text}))
+            }
+            Command::TakeRemoteClipboard { generation } => {
+                let mut s = self.shared.state.lock().unwrap();
+                ensure!(s.generation == generation, "Connection was cancelled");
+                Ok(json!({"text": s.remote_clipboard.take()}))
             }
             Command::Keyframe { generation } => {
                 let s = self.shared.state.lock().unwrap();
@@ -618,6 +637,7 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests;
 
+mod clipboard;
 mod compatibility;
 pub(crate) mod credentials;
 mod native;

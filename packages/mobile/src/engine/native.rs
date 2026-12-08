@@ -131,7 +131,7 @@ pub(super) async fn run_native(
         request.pairing_code.is_some(),
     )?;
     expected = trust.expected;
-    let clip = MemoryClipboard::new();
+    let clip = clipboard::MobileClipboard::new(attempt.clone());
     let config = || removent_client::ClientConfig {
         native_video: true,
         video_quality: request.video_quality,
@@ -263,6 +263,7 @@ pub(super) async fn run_native(
         let (profile_tx, mut profile_rx) =
             mpsc::channel::<(removent_proto::NetworkProfile, u32)>(4);
         let mut initial_profile = (removent_proto::NetworkProfile::Normal, 0);
+        let mut carried_local_clipboard = None;
         attempt.update(|s| {
             s.input = Some(InputChannel::Ordered(session.input_tx.clone()));
             s.control = Some(session.cmd_tx.clone());
@@ -272,10 +273,16 @@ pub(super) async fn run_native(
             initial_profile = s.network_profile;
             s.pin = None;
             s.clipboard = clipboard.then(|| clip.clone());
+            carried_local_clipboard = clipboard
+                .then(|| s.pending_local_clipboard.take())
+                .flatten();
             s.audio = Arc::new(removent_client::audio::AudioQueue::default());
             s.audio_rate = params.sample_rate;
             s.audio_channels = params.channels;
         });
+        if let Some(text) = carried_local_clipboard {
+            clip.set_local(&text);
+        }
         if initial_profile.0 != removent_proto::NetworkProfile::Normal || initial_profile.1 > 0 {
             session.set_network_profile(initial_profile.0, initial_profile.1);
         }
@@ -351,6 +358,12 @@ pub(super) async fn run_native(
                 }
             }
         }
+        let interrupted = session.was_interrupted();
+        let unacked_local = if interrupted && clipboard {
+            clip.unacked_local_text(session.acked_clipboard_change_count())
+        } else {
+            None
+        };
         attempt.update(|s| {
             s.input = None;
             s.control = None;
@@ -358,8 +371,13 @@ pub(super) async fn run_native(
             s.media_pause = None;
             s.network_profile_tx = None;
             s.audio.clear();
+            s.clipboard = None;
+            s.remote_clipboard = None;
+            if let Some(text) = unacked_local {
+                s.pending_local_clipboard = Some(text);
+            }
         });
-        if !session.was_interrupted() {
+        if !interrupted {
             return Ok(());
         }
         anyhow::bail!("Connection interrupted")

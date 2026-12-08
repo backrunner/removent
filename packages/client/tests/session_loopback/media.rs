@@ -149,6 +149,7 @@ async fn full_session_pair_negotiate_media() {
                     width: W,
                     height: H,
                     generation: 0,
+                    dirty_ratio: None,
                 })
                 .is_err()
             {

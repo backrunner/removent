@@ -131,6 +131,7 @@ async fn audio_disabled_session_uses_single_media_stream() {
                     width: W,
                     height: H,
                     generation: 0,
+                    dirty_ratio: None,
                 })
                 .is_err()
             {

@@ -40,6 +40,9 @@ pub struct CapturedVideoFrame {
     pub height: usize,
     /// Present on every frame so a restart survives latest-frame coalescing.
     pub generation: u64,
+    /// Fraction of the frame surface (`0.0..=1.0`) reported as changed since the
+    /// previous capture, when provided by the capture backend (e.g. SCK dirty rects).
+    pub dirty_ratio: Option<f32>,
 }
 
 impl CapturedVideoFrame {
@@ -50,7 +53,23 @@ impl CapturedVideoFrame {
             height,
             pts_us,
             generation: 0,
+            dirty_ratio: None,
         }
+    }
+
+    pub fn with_dirty_ratio(mut self, ratio: f32) -> Self {
+        self.dirty_ratio = Some(ratio.clamp(0.0, 1.0));
+        self
+    }
+}
+
+/// Merge dirty-area ratios when an unread capture frame is coalesced by a newer
+/// one. Unknown (`None`) dominates because an unmeasured frame may have changed
+/// the entire screen.
+pub fn merge_dirty_ratio(older: Option<f32>, newer: Option<f32>) -> Option<f32> {
+    match (older, newer) {
+        (Some(a), Some(b)) => Some((a + b).clamp(0.0, 1.0)),
+        _ => None,
     }
 }
 

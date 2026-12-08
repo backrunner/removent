@@ -43,6 +43,27 @@ impl<T> Sender<T> {
         Ok(())
     }
 
+    /// Replaces any unread value while letting the caller carry metadata (such
+    /// as accumulated dirty-area ratio) from the evicted item into the newest.
+    pub fn send_coalescing(
+        &self,
+        mut value: T,
+        merge_replaced: impl FnOnce(&T, &mut T),
+    ) -> Result<(), T> {
+        let mut state = self.0.state.lock().unwrap();
+        if !state.receiver_alive {
+            return Err(value);
+        }
+        if let Some(old) = state.value.as_ref() {
+            merge_replaced(old, &mut value);
+        }
+        let old = state.value.replace(value);
+        drop(state);
+        self.0.ready.notify_one();
+        drop(old);
+        Ok(())
+    }
+
     pub fn is_closed(&self) -> bool {
         !self.0.state.lock().unwrap().receiver_alive
     }
@@ -140,5 +161,17 @@ mod tests {
         drop(rx);
         assert!(tx.is_closed());
         assert!(tx.send(frame).is_err());
+    }
+
+    #[tokio::test]
+    async fn send_coalescing_preserves_metadata_from_replaced_items() {
+        let (tx, mut rx) = channel::<(u64, f32)>();
+        tx.send_coalescing((1, 0.3), |old, new| new.1 = (old.1 + new.1).min(1.0))
+            .unwrap();
+        tx.send_coalescing((2, 0.05), |old, new| new.1 = (old.1 + new.1).min(1.0))
+            .unwrap();
+        let (id, ratio) = rx.recv().await.unwrap();
+        assert_eq!(id, 2);
+        assert!((ratio - 0.35).abs() < 1e-5);
     }
 }

@@ -139,6 +139,7 @@ async fn lan_video_throughput() {
                     height: h,
                     pts_us: started.elapsed().as_micros() as i64,
                     generation: 0,
+                    dirty_ratio: None,
                 })
                 .unwrap();
                 n += 1;

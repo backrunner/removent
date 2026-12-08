@@ -130,6 +130,7 @@ pub fn start(
                         width: w,
                         height: h,
                         generation,
+                        dirty_ratio: None,
                     });
                 }
                 IOSurfaceUnlock(surface, 1, ptr::null_mut());

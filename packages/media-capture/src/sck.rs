@@ -189,6 +189,7 @@ fn retain_screen_frame(sb: &CMSampleBuffer) -> Option<crate::CapturedVideoFrame>
         pixels: crate::CapturedPixels::Native(buffer),
         pts_us: unsafe { pts_us(sb) }?,
         generation: 0,
+        dirty_ratio: None,
     };
     frame
         .pixels
@@ -308,14 +309,26 @@ impl SckOutput {
     ) {
         self.health.lock().unwrap().frame();
         frame.generation = self.generation;
+        // Read dirty rects once for both VRR area ratio and optional region diagnostics.
+        let rects = dirty_rects();
+        frame.dirty_ratio = rects
+            .as_deref()
+            .and_then(|r| regions::dirty_area_ratio(frame.width, frame.height, r));
         // Observe every delivered capture before the latest-frame channel coalesces them.
         if let Some(regions) = &self.regions {
             regions
                 .lock()
                 .unwrap()
-                .frame(frame.width, frame.height, dirty_rects);
+                .frame(frame.width, frame.height, || rects);
         }
-        let _ = self.video_tx.send(frame);
+        let _ = self.video_tx.send_coalescing(frame, |old, new| {
+            if old.generation == new.generation
+                && old.width == new.width
+                && old.height == new.height
+            {
+                new.dirty_ratio = crate::merge_dirty_ratio(old.dirty_ratio, new.dirty_ratio);
+            }
+        });
     }
 
     fn on_audio(&self, sb: &CMSampleBuffer) {

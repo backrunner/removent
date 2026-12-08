@@ -342,6 +342,7 @@ async fn receiver_stall_drives_host_adaptation_and_keeps_input_live() {
             width: 320,
             height: 240,
             generation: 0,
+            dirty_ratio: None,
         })
         .unwrap();
     let _refreshes = AbortOnDrop(tokio::spawn(async move {

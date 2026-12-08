@@ -6,6 +6,61 @@ use std::time::{Duration, Instant};
 const TILE: usize = 64;
 const INTERVAL: Duration = Duration::from_secs(5);
 
+/// Computes the fraction of the frame surface (`0.0..=1.0`) covered by valid
+/// dirty rectangles without double-counting overlaps. Returns `None` when
+/// metadata is empty, out of bounds, or exceeds the 8192×8192 tile grid.
+pub(super) fn dirty_area_ratio(width: usize, height: usize, rects: &[CGRect]) -> Option<f32> {
+    if width == 0 || height == 0 || rects.is_empty() {
+        return None;
+    }
+    if rects.len() == 1 {
+        let rect = &rects[0];
+        let (left, top) = (rect.min_x(), rect.min_y());
+        let (right, bottom) = (rect.max_x(), rect.max_y());
+        if !(left >= 0.0
+            && top >= 0.0
+            && right > left
+            && bottom > top
+            && right <= width as f64
+            && bottom <= height as f64)
+        {
+            return None;
+        }
+        let area = (right - left) * (bottom - top);
+        let total = (width as f64) * (height as f64);
+        return Some((area / total).clamp(0.0, 1.0) as f32);
+    }
+    let columns = width.div_ceil(TILE);
+    let rows = height.div_ceil(TILE);
+    if columns == 0 || rows == 0 || columns > 128 || rows > 128 {
+        return None;
+    }
+    let mut touched_rows = [0u128; 128];
+    for rect in rects {
+        let (left, top) = (rect.min_x(), rect.min_y());
+        let (right, bottom) = (rect.max_x(), rect.max_y());
+        if !(left >= 0.0
+            && top >= 0.0
+            && right > left
+            && bottom > top
+            && right <= width as f64
+            && bottom <= height as f64)
+        {
+            return None;
+        }
+        let x0 = left as usize / TILE;
+        let y0 = top as usize / TILE;
+        let x1 = (right.ceil() as usize).div_ceil(TILE);
+        let y1 = (bottom.ceil() as usize).div_ceil(TILE);
+        let bits = (u128::MAX >> (128 - (x1 - x0))) << x0;
+        for row in &mut touched_rows[y0..y1] {
+            *row |= bits;
+        }
+    }
+    let touched: u32 = touched_rows[..rows].iter().map(|r| r.count_ones()).sum();
+    Some((touched as f32 / (columns * rows) as f32).clamp(0.0, 1.0))
+}
+
 #[derive(Default)]
 struct Grid {
     width: usize,
@@ -252,7 +307,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publish_records_coalesced_captures_and_skips_metadata_when_disabled() {
+    async fn publish_records_coalesced_captures_and_accumulates_dirty_ratio() {
         use crate::sck::{AudioChunker, AudioState, SckOutput};
         use std::sync::{Arc, Mutex};
 
@@ -272,14 +327,30 @@ mod tests {
         let frame = |pts| crate::CapturedVideoFrame::new(vec![0; 128 * 4], 128, 1, pts);
         for pts in 0..2 {
             output.publish_frame(frame(pts), || {
-                Some(vec![CGRect::new(pts as f64 * 64., 0., 1., 1.)])
+                Some(vec![CGRect::new(pts as f64 * 64., 0., 32., 1.)])
             });
         }
-        assert_eq!(rx.recv().await.unwrap().pts_us, 1);
+        let coalesced = rx.recv().await.unwrap();
+        assert_eq!(coalesced.pts_us, 1);
+        assert!(
+            (coalesced.dirty_ratio.unwrap() - 0.5).abs() < 1e-5,
+            "coalesced frame should retain accumulated dirty area"
+        );
         let diagnostics = output.regions.take().unwrap().into_inner().unwrap();
         assert_eq!(diagnostics.grid.hits, [1, 1]);
-        output.publish_frame(frame(2), || panic!("disabled diagnostics read metadata"));
+        output.publish_frame(frame(2), || Some(vec![CGRect::new(0., 0., 16., 1.)]));
         let delivered = rx.recv().await.unwrap();
         assert_eq!((delivered.pts_us, delivered.generation), (2, 42));
+        assert!((delivered.dirty_ratio.unwrap() - 0.125).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dirty_area_ratio_deduplicates_overlaps_and_rejects_invalid_rects() {
+        let a = CGRect::new(0., 0., 64., 64.);
+        let b = CGRect::new(0., 0., 64., 64.);
+        assert!((dirty_area_ratio(128, 64, &[a]).unwrap() - 0.5).abs() < 1e-5);
+        assert!((dirty_area_ratio(128, 64, &[a, b]).unwrap() - 0.5).abs() < 1e-5);
+        assert!(dirty_area_ratio(128, 64, &[]).is_none());
+        assert!(dirty_area_ratio(128, 64, &[CGRect::new(-1., 0., 10., 10.)]).is_none());
     }
 }

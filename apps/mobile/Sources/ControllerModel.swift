@@ -80,8 +80,27 @@ final class ControllerModel: ObservableObject {
     var reconnectBannerTask: Task<Void, Never>?
     var pathMonitor: NWPathMonitor?
     let audio = RemoteAudio()
+    private(set) var clipboardSync: ClipboardSyncController!
 
-    init(storageDirectory: URL? = nil, startServices: Bool = true) {
+    init(
+        storageDirectory: URL? = nil,
+        startServices: Bool = true,
+        pasteboard: PasteboardBridge? = nil,
+        clipboardSettleDelay: Duration = .milliseconds(80)
+    ) {
+        let initialAppState: ClipboardSyncController.AppForegroundState =
+            (startServices && UIApplication.shared.applicationState == .background)
+            ? .backgroundOrReturning
+            : .active
+        let clipboardBridge: PasteboardBridge? = pasteboard ?? (startServices ? SystemPasteboardBridge() : nil)
+        self.clipboardSync = ClipboardSyncController(
+            bridge: clipboardBridge,
+            observeNotifications: startServices,
+            initialState: initialAppState,
+            activationSettleDelay: clipboardSettleDelay
+        ) { [weak self] text, generation in
+            self?.syncLocalClipboard(text, generation: generation)
+        }
         do {
             var directory = try storageDirectory ?? FileManager.default.url(for: .applicationSupportDirectory,
                 in: .userDomainMask, appropriateFor: nil, create: true).appendingPathComponent("Removent", isDirectory: true)
@@ -197,6 +216,7 @@ final class ControllerModel: ObservableObject {
             throw MobileError.message("Controller returned an invalid session")
         }
         generation = value.uint64Value
+        clipboardSync.resetForNewSession()
         retryCommand = command; sessionTitle = title; error = nil
         recovering = false; cancelReconnectBanner(); networkOverlay = false; networkOffline = false
         suspendedInBackground = false; wasActiveBeforeBackground = false
@@ -214,6 +234,7 @@ final class ControllerModel: ObservableObject {
     func disconnect(dismiss: Bool = true) {
         let result = try? call(["op":"disconnect"]) as? [String:Any]
         generation = (result?["generation"] as? NSNumber)?.uint64Value ?? generation + 1
+        clipboardSync.sessionDidEnd()
         recovering = false; cancelReconnectBanner(); networkOverlay = false; networkOffline = false
         suspendedInBackground = false; wasActiveBeforeBackground = false
         endBackgroundKeepAlive()
@@ -269,17 +290,36 @@ final class ControllerModel: ObservableObject {
     }
     @discardableResult
     func sendClipboard(_ text: String) -> Bool {
-        do { try call(["op":"clipboard", "generation":generation, "text":text]); error = nil; return true }
-        catch { self.error = error.localizedDescription; return false }
+        do {
+            try call(["op":"clipboard", "generation":generation, "text":text])
+            clipboardSync.noteManualLocalSend()
+            error = nil
+            return true
+        } catch { self.error = error.localizedDescription; return false }
+    }
+    func syncLocalClipboard(_ text: String, generation: UInt64) {
+        guard ready, !recovering, remoteClipboard, self.generation == generation else { return }
+        _ = try? call(["op":"clipboard", "generation":generation, "text":text])
+    }
+    func takeRemoteClipboard(generation: UInt64) {
+        guard ready, !recovering, remoteClipboard, self.generation == generation else { return }
+        guard let result = try? call(["op":"take_remote_clipboard", "generation":generation]) as? [String:Any],
+              let text = result["text"] as? String, !text.isEmpty else { return }
+        clipboardSync.receiveRemoteText(text, generation: generation)
     }
     @discardableResult
     func copyRemoteClipboard() -> Bool {
         do {
             let result = try call(["op":"read_clipboard", "generation":generation]) as? [String:Any]
-            guard let text = result?["text"] as? String else {
+            guard let text = result?["text"] as? String, !text.isEmpty else {
                 throw MobileError.message(L("The computer has not shared any text yet.", "电脑尚未共享文本。"))
             }
-            UIPasteboard.general.string = text; error = nil; return true
+            if clipboardSync.hasBridge {
+                clipboardSync.writeManualRemoteText(text)
+            } else {
+                UIPasteboard.general.string = text
+            }
+            error = nil; return true
         } catch { self.error = error.localizedDescription; return false }
     }
     func refresh() {
@@ -316,6 +356,7 @@ final class ControllerModel: ObservableObject {
     private func poll() {
         guard let handle, !isBackgrounded else { return }
         pollEventsOnly()
+        clipboardSync.pollIfNeeded(now: CACurrentMediaTime())
         if let cursor = rm_take_cursor(handle) {
             let value = cursor.pointee
             if value.generation == generation {
@@ -426,6 +467,7 @@ final class ControllerModel: ObservableObject {
             }
         case "recovery":
             recovering = true; audio.stop(); needsPIN = false; certificatePrompt = nil
+            clipboardSync.sessionDidPause()
             networkOffline = event["offline"] as? Bool ?? false
             networkOverlay = event["visible"] as? Bool ?? false
             status = networkOffline ? L("Network disconnected", "网络已断开") : L("Reconnecting…", "正在重新连接…")
@@ -467,12 +509,16 @@ final class ControllerModel: ObservableObject {
             if event["audio"] as? Bool == true && !isBackgrounded {
                 startAudioIfNeeded(rate: audioSampleRate, channels: audioChannels)
             }
+            clipboardSync.sessionDidBecomeReady(generation: generation, enabled: remoteClipboard)
+        case "clipboard":
+            takeRemoteClipboard(generation: generation)
         case "notice":
             error = event["code"] as? String == "keychain_read_failed"
                 ? L("Could not read Keychain. Enter the credentials again.", "无法读取钥匙串，请重新输入凭据。")
                 : L("Could not save credentials. Check Keychain access.", "无法保存凭据，请检查钥匙串权限。")
         case "closed":
             recovering = false; cancelReconnectBanner(); networkOverlay = false; networkOffline = false
+            clipboardSync.sessionDidEnd()
             ready = false; needsPIN = false; certificatePrompt = nil; isConnecting = false; isMobileHost = false; supportsMediaPause = false; audio.stop(); UIApplication.shared.isIdleTimerDisabled = false
             status = L("Disconnected", "连接已断开"); error = event["error"] as? String
             if error?.contains("saved_native_credentials_failed") == true {

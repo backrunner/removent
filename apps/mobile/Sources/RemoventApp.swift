@@ -9,9 +9,8 @@ struct RemoventApp: App {
         WindowGroup {
             HomeView(model:model, discovery:model.discovery)
                 .onAppear { delegate.sync = model.cloudSync }
-                .onChange(of:phase) { _, phase in
-                    if phase == .background { model.background() }
-                    else if phase == .active || (phase == .inactive && model.isBackgrounded) { model.foreground() }
+                .onChange(of: phase) { _, phase in
+                    model.handleScenePhase(phase)
                 }
         }
     }

@@ -796,4 +796,147 @@ final class ControllerTests: XCTestCase {
         XCTAssertEqual(arbiter.phase, .twoScroll)
         XCTAssertTrue(scrollAtMinZoom.contains { if case .scrollBegan = $0 { return true }; return false })
     }
+
+    func testBidirectionalClipboardSyncAvoidsEchoAndHandlesBackgroundConflicts() async {
+        final class MockPasteboard: PasteboardBridge, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _changeCount: Int = 1
+            private var _hasStrings: Bool = true
+            private var _string: String? = "copied before connect"
+            private var _denyRead = false
+            private(set) var readCount = 0
+            private(set) var writes: [String] = []
+
+            var changeCount: Int { lock.withLock { _changeCount } }
+            var hasStrings: Bool { lock.withLock { _hasStrings } }
+
+            func readString() -> String? {
+                lock.withLock {
+                    readCount += 1
+                    return _denyRead ? nil : _string
+                }
+            }
+
+            @discardableResult
+            func writeString(_ text: String) -> Int {
+                lock.withLock {
+                    _string = text
+                    _hasStrings = true
+                    _denyRead = false
+                    _changeCount += 1
+                    writes.append(text)
+                    return _changeCount
+                }
+            }
+
+            func simulateExternalCopy(_ text: String?, hasStrings: Bool = true, denyRead: Bool = false) {
+                lock.withLock {
+                    _string = text
+                    _hasStrings = hasStrings
+                    _denyRead = denyRead
+                    _changeCount += 1
+                }
+            }
+
+            var currentString: String? { lock.withLock { _string } }
+        }
+
+        let pasteboard = MockPasteboard()
+        var sentToRemote: [(String, UInt64)] = []
+        let sync = ClipboardSyncController(
+            bridge: pasteboard,
+            observeNotifications: false,
+            initialState: .active,
+            activationSettleDelay: .zero,
+            pollInterval: 0.25
+        ) { text, generation in
+            sentToRemote.append((text, generation))
+        }
+
+        // 1. Fresh session ready syncs existing local iOS text to remote.
+        sync.resetForNewSession()
+        sync.sessionDidBecomeReady(generation: 1, enabled: true)
+        await sync.waitForIdleForTesting()
+        XCTAssertEqual(sentToRemote.map(\.0), ["copied before connect"])
+        XCTAssertEqual(pasteboard.readCount, 1)
+
+        // 2. Remote copy writes immediately to iOS pasteboard without echoing back.
+        sync.receiveRemoteText("copied on Mac 中文", generation: 1)
+        await sync.waitForIdleForTesting()
+        XCTAssertEqual(pasteboard.currentString, "copied on Mac 中文")
+        XCTAssertEqual(pasteboard.writes, ["copied on Mac 中文"])
+        sync.handlePasteboardChangedNotification()
+        sync.pollIfNeeded(now: 1.0)
+        await sync.waitForIdleForTesting()
+        XCTAssertEqual(sentToRemote.count, 1, "Remote write must not echo back to remote")
+        XCTAssertEqual(pasteboard.readCount, 1, "Suppressed changeCount must not even read pasteboard")
+
+        // 3. Swiping out (.active -> .inactive) still lets an in-flight remote copy land on iOS.
+        sync.handleScenePhase(.inactive)
+        sync.receiveRemoteText("fast copy before swipe", generation: 1)
+        await sync.waitForIdleForTesting()
+        XCTAssertEqual(pasteboard.currentString, "fast copy before swipe")
+
+        // 4. Going to background + returning without local copy applies deferred remote update.
+        sync.handleScenePhase(.background)
+        sync.receiveRemoteText("remote while backgrounded", generation: 1)
+        await sync.waitForIdleForTesting()
+        XCTAssertEqual(pasteboard.currentString, "fast copy before swipe", "Background remote write must wait for active")
+        sync.handleScenePhase(.inactive) // returning from background
+        sync.handleScenePhase(.active)
+        await sync.waitForIdleForTesting()
+        XCTAssertEqual(pasteboard.currentString, "remote while backgrounded")
+        XCTAssertEqual(sentToRemote.count, 1, "Deferred remote write must not echo")
+
+        // 5. Conflict resolution: remote copy + user copy in another app while backgrounded -> local wins!
+        sync.handleScenePhase(.background)
+        sync.receiveRemoteText("stale remote during away", generation: 1)
+        pasteboard.simulateExternalCopy("fresh from WeChat")
+        sync.handleScenePhase(.inactive)
+        sync.handleScenePhase(.active)
+        await sync.waitForIdleForTesting()
+        XCTAssertEqual(pasteboard.currentString, "fresh from WeChat", "Fresh local copy must not be overwritten by deferred remote copy")
+        XCTAssertEqual(sentToRemote.last?.0, "fresh from WeChat")
+
+        // 6. Foreground polling detects Universal Clipboard / Split View external copy.
+        pasteboard.simulateExternalCopy("from iPad Split View")
+        sync.pollIfNeeded(now: 2.0)
+        await sync.waitForIdleForTesting()
+        XCTAssertEqual(sentToRemote.last?.0, "from iPad Split View")
+
+        // 7. Non-text pasteboard item (e.g. image) checks metadata only without calling readString.
+        let readsBeforeImage = pasteboard.readCount
+        pasteboard.simulateExternalCopy(nil, hasStrings: false)
+        sync.pollIfNeeded(now: 3.0)
+        await sync.waitForIdleForTesting()
+        XCTAssertEqual(pasteboard.readCount, readsBeforeImage, "Non-text pasteboard must not trigger readString prompt")
+
+        // 8. User taps Don't Allow -> never re-prompts for that same changeCount, even across new sessions.
+        pasteboard.simulateExternalCopy("secret from Safari", hasStrings: true, denyRead: true)
+        sync.pollIfNeeded(now: 4.0)
+        await sync.waitForIdleForTesting()
+        let readsAfterDeny = pasteboard.readCount
+        sync.pollIfNeeded(now: 5.0)
+        sync.resetForNewSession()
+        sync.sessionDidBecomeReady(generation: 2, enabled: true)
+        await sync.waitForIdleForTesting()
+        XCTAssertEqual(pasteboard.readCount, readsAfterDeny, "Declined changeCount must never re-prompt")
+
+        // 9. Recovery preserves lastObservedChangeCount; copy made during recovery syncs on ready.
+        pasteboard.simulateExternalCopy("allowed again")
+        sync.pollIfNeeded(now: 6.0)
+        await sync.waitForIdleForTesting()
+        XCTAssertEqual(sentToRemote.last?.0, "allowed again")
+        let countBeforeRecovery = sentToRemote.count
+        sync.sessionDidPause()
+        sync.sessionDidBecomeReady(generation: 2, enabled: true)
+        await sync.waitForIdleForTesting()
+        XCTAssertEqual(sentToRemote.count, countBeforeRecovery, "Unchanged pasteboard must not re-send after recovery")
+        sync.sessionDidPause()
+        pasteboard.simulateExternalCopy("copied while reconnecting")
+        sync.sessionDidBecomeReady(generation: 3, enabled: true)
+        await sync.waitForIdleForTesting()
+        XCTAssertEqual(sentToRemote.last?.0, "copied while reconnecting")
+        XCTAssertEqual(sentToRemote.last?.1, 3)
+    }
 }

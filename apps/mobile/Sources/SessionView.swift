@@ -499,11 +499,26 @@ struct SessionView: View {
                     Button(L("Send text", "发送文本")) {
                         if model.sendClipboard(clipboardText) { clipboard = false }
                     }
+                    .disabled(clipboardText.isEmpty)
                 }
                 Section {
                     Button(L("Copy computer clipboard", "复制电脑剪贴板")) {
                         if model.copyRemoteClipboard() { clipboard = false }
                     }
+                }
+                Section {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        Button {
+                            UIApplication.shared.open(url)
+                        } label: {
+                            Label(L("Open system settings", "打开系统设置"), systemImage: "gearshape")
+                        }
+                    }
+                } footer: {
+                    Text(L(
+                        "Text clipboard syncs automatically in both directions during the session. To avoid system paste prompts when switching apps, set Paste from Other Apps to Allow in Settings.",
+                        "会话中已开启自动双向文本剪贴板同步。若切换应用时系统反复弹出粘贴确认，可在系统设置中将“从其他 App 粘贴”设为“允许”。"
+                    ))
                 }
                 if let error = model.error {
                     Section { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red) }

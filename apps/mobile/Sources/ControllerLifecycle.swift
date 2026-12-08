@@ -38,7 +38,28 @@ extension ControllerModel {
         _ = try? call(["op": "set_network_profile", "profile": profile.rawValue])
     }
 
+    func handleScenePhase(_ phase: ScenePhase) {
+        switch phase {
+        case .background:
+            clipboardSync.handleScenePhase(.background)
+            background()
+        case .inactive:
+            clipboardSync.handleScenePhase(.inactive)
+            if isBackgrounded {
+                foreground(isActive: false)
+            } else if ready && !recovering {
+                pollEventsOnly()
+            }
+        case .active:
+            foreground(isActive: true)
+            clipboardSync.handleScenePhase(.active)
+        @unknown default:
+            break
+        }
+    }
+
     func background() {
+        clipboardSync.updateForegroundState(.backgroundOrReturning)
         guard !isBackgrounded else { return }
         isBackgrounded = true
         servicesStarted = false
@@ -67,7 +88,7 @@ extension ControllerModel {
         }
     }
 
-    func foreground() {
+    func foreground(isActive: Bool = true) {
         let returningFromBackground = isBackgrounded
         isBackgrounded = false
         endBackgroundKeepAlive()
@@ -79,6 +100,11 @@ extension ControllerModel {
         #else
         startDiscovery()
         #endif
+        defer {
+            if isActive {
+                clipboardSync.updateForegroundState(.active)
+            }
+        }
         guard returningFromBackground else { return }
         pollEventsOnly()
         guard presentingSession else {
@@ -114,6 +140,7 @@ extension ControllerModel {
     }
 
     func suspendForBackground() {
+        clipboardSync.sessionDidPause()
         if let result = try? call(["op": "suspend"]) as? [String: Any],
            let value = result["generation"] as? NSNumber {
             generation = value.uint64Value
@@ -165,6 +192,7 @@ extension ControllerModel {
     }
 
     func resumeSeamless() {
+        clipboardSync.sessionDidPause()
         let preserveCanvas = ready && frameSize != .zero
         if let result = try? call(["op": "resume"]) as? [String: Any],
            let value = result["generation"] as? NSNumber {

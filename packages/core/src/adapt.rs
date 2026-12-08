@@ -1,9 +1,21 @@
-//! Adaptive quality. Dynamic profiles reduce pixels within the selected range
-//! before motion smoothness; legacy peers preserve their negotiated dimensions.
+//! Adaptive quality. WAN and standard desktop sessions preserve crisp
+//! resolution first via VRR frame-rate scaling across discrete resolution tiers
+//! with hysteresis; high-refresh LAN sessions and decoder-bound clients shed
+//! pixels before motion smoothness. Legacy peers preserve negotiated dimensions.
 //! The per-frame budget is a conservative rate-control floor, not a proof that
 //! arbitrary content/font sizes remain legible (see the codec quantizer ceiling).
 
 use crate::QualityPreset;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PathClass {
+    /// Low-RTT local network where high-refresh motion can take precedence.
+    #[default]
+    Lan,
+    /// Wide-area, relayed, cellular, or constrained path where resolution and
+    /// text clarity take priority over high constant frame rates.
+    Wan,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QualityState {
@@ -37,6 +49,16 @@ const PRESSURE_DOWNGRADE_MS: u64 = 1000;
 const WRITE_BACKPRESSURE_MS: u64 = 500;
 const FAST_DOWNGRADE_INTERVAL_MS: u64 = 750;
 pub const MIN_REFRESH_FPS: u8 = 2;
+/// Minimum FPS kept at the current discrete resolution tier before stepping
+/// down resolution on clarity-first WAN paths.
+const CLARITY_TIER_MIN_FPS: u8 = 15;
+/// Hysteresis FPS threshold required at the next higher discrete resolution
+/// tier before stepping resolution back up (prevents rapid encoder rebuilds).
+const CLARITY_TIER_UPGRADE_FPS: u8 = 18;
+/// Base-RTT threshold (ms) above which a Normal path is treated as WAN.
+const WAN_ENTER_MIN_RTT_MS: f32 = 15.0;
+const WAN_EXIT_MIN_RTT_MS: f32 = 8.0;
+const DISCRETE_SCALES: [f32; 5] = [1.0, 0.75, 0.5, 0.375, 0.25];
 
 /// 0.08 bits/pixel/frame, rounded up. An engineering guardrail for screen
 /// content, complemented by a codec quantizer ceiling where supported.
@@ -44,11 +66,28 @@ pub fn readable_frame_bits(width: u32, height: u32) -> u64 {
     (u64::from(width.max(1)) * u64::from(height.max(1))).div_ceil(100) * 8
 }
 
+fn scaled_frame_bits(width: u32, height: u32, scale: f32) -> u64 {
+    let w = ((width as f32 * scale).round() as u32 & !1).max(2);
+    let h = ((height as f32 * scale).round() as u32 & !1).max(2);
+    readable_frame_bits(w, h)
+}
+
+fn wan_initial_probe_kbps(quality: removent_proto::VideoQuality) -> u32 {
+    match quality {
+        removent_proto::VideoQuality::Low => 4_000,
+        removent_proto::VideoQuality::Standard => 8_000,
+        removent_proto::VideoQuality::High => 12_000,
+        removent_proto::VideoQuality::Ultra => 16_000,
+    }
+}
+
 pub struct AdaptationController {
     state: QualityState,
     negotiated_max_bitrate_kbps: u32,
     max_bitrate_kbps: u32,
     network_profile: removent_proto::NetworkProfile,
+    path_class: PathClass,
+    wan_probe_applied: bool,
     client_max_bitrate_kbps: u32,
     client_congested: bool,
     negotiated_fps: u8,
@@ -100,6 +139,8 @@ impl AdaptationController {
             negotiated_max_bitrate_kbps: max_bitrate_kbps,
             max_bitrate_kbps,
             network_profile: removent_proto::NetworkProfile::Normal,
+            path_class: PathClass::Lan,
+            wan_probe_applied: false,
             client_max_bitrate_kbps: 0,
             client_congested: false,
             negotiated_fps: fps.max(1),
@@ -135,18 +176,108 @@ impl AdaptationController {
         controller
     }
 
+    fn prefers_clarity_first(&self, decoder_bound: bool) -> bool {
+        if decoder_bound {
+            return false;
+        }
+        // High-refresh LAN sessions (>60 Hz) still prioritize smooth motion;
+        // WAN/relayed/cellular paths and <=60 Hz desktop sessions prioritize
+        // crisp resolution via VRR frame-rate scaling.
+        self.path_class == PathClass::Wan
+            || self.network_profile != removent_proto::NetworkProfile::Normal
+            || self.base_fps <= 60
+    }
+
     fn refresh_dynamic(&mut self) {
+        self.refresh_dynamic_for_pressure(false);
+    }
+
+    fn refresh_dynamic_for_pressure(&mut self, decoder_bound: bool) {
         let Some((quality, width, height)) = self.dynamic else {
             return;
         };
         let minimum = quality.minimum_scale(width, height);
         let budget = f64::from(self.state.bitrate_kbps) * 1000.;
-        let full_frame = self.preferred_frame_bits as f64;
-        self.state.scale = (budget / (full_frame * f64::from(self.base_fps)))
-            .sqrt()
-            .clamp(f64::from(minimum), 1.) as f32;
-        let frame = full_frame * f64::from(self.state.scale).powi(2);
-        self.state.fps = ((budget / frame).round() as u8).clamp(self.min_fps, self.base_fps);
+        if !self.prefers_clarity_first(decoder_bound) {
+            let full_frame = self.preferred_frame_bits as f64;
+            self.state.scale = (budget / (full_frame * f64::from(self.base_fps)))
+                .sqrt()
+                .clamp(f64::from(minimum), 1.) as f32;
+            let frame = full_frame * f64::from(self.state.scale).powi(2);
+            self.state.fps = ((budget / frame).round() as u8).clamp(self.min_fps, self.base_fps);
+            return;
+        }
+        // Clarity-first WAN allocation: keep the highest discrete resolution
+        // tier that sustains readable screen frames (>= 15 fps, with 18 fps
+        // hysteresis before upgrading resolution) and spend remaining budget on
+        // smoother VRR frame rates up to base_fps.
+        let keep_fps = f64::from(CLARITY_TIER_MIN_FPS.min(self.base_fps));
+        let upgrade_fps = f64::from(CLARITY_TIER_UPGRADE_FPS.min(self.base_fps));
+        let current_scale = self.state.scale;
+        let mut chosen_scale = minimum;
+        for rung in DISCRETE_SCALES {
+            let candidate = rung.max(minimum);
+            let bits = scaled_frame_bits(width, height, candidate) as f64;
+            let affordable = budget / bits;
+            let required = if candidate > current_scale + 0.01 {
+                upgrade_fps
+            } else {
+                keep_fps
+            };
+            if affordable >= required || self.state.bitrate_kbps >= self.negotiated_max_bitrate_kbps
+            {
+                chosen_scale = candidate;
+                break;
+            }
+            if (candidate - minimum).abs() < f32::EPSILON {
+                chosen_scale = minimum;
+                break;
+            }
+        }
+        self.state.scale = chosen_scale;
+        let bits = scaled_frame_bits(width, height, chosen_scale) as f64;
+        self.state.fps = ((budget / bits).round() as u8).clamp(self.min_fps, self.base_fps);
+    }
+
+    pub fn path_class(&self) -> PathClass {
+        self.path_class
+    }
+
+    /// Observe base path RTT (e.g. QUIC `min_rtt`) to classify LAN vs WAN
+    /// automatically. On first WAN detection, cap only the initial probing
+    /// rate so 4K/1080p60 sessions do not flood a narrow WAN link on startup;
+    /// `max_bitrate_kbps` remains uncapped for fast fiber WAN recovery.
+    pub fn observe_path_rtt_ms(&mut self, min_rtt_ms: f32) -> Option<QualityState> {
+        if !min_rtt_ms.is_finite() || min_rtt_ms <= 0. {
+            return None;
+        }
+        let next = match self.path_class {
+            PathClass::Lan if min_rtt_ms >= WAN_ENTER_MIN_RTT_MS => PathClass::Wan,
+            PathClass::Wan
+                if min_rtt_ms < WAN_EXIT_MIN_RTT_MS
+                    && self.network_profile == removent_proto::NetworkProfile::Normal =>
+            {
+                PathClass::Lan
+            }
+            other => other,
+        };
+        let changed_class = next != self.path_class;
+        self.path_class = next;
+        let before = self.state;
+        if self.path_class == PathClass::Wan && !self.wan_probe_applied {
+            self.wan_probe_applied = true;
+            if let Some((quality, _, _)) = self.dynamic {
+                let probe = wan_initial_probe_kbps(quality)
+                    .clamp(self.bitrate_floor_kbps(), self.max_bitrate_kbps);
+                if self.state.bitrate_kbps > probe && self.now_ms < 3_000 {
+                    self.state.bitrate_kbps = probe;
+                    self.refresh_dynamic();
+                }
+            }
+        } else if changed_class && self.dynamic.is_some() {
+            self.refresh_dynamic();
+        }
+        (self.state != before).then_some(self.state)
     }
 
     pub fn state(&self) -> QualityState {
@@ -188,6 +319,9 @@ impl AdaptationController {
         congested: bool,
     ) -> Option<QualityState> {
         self.network_profile = profile;
+        if profile != removent_proto::NetworkProfile::Normal {
+            self.path_class = PathClass::Wan;
+        }
         self.client_max_bitrate_kbps = max_bitrate_kbps;
         self.client_congested = congested;
         self.max_bitrate_kbps = self.effective_max_bitrate_kbps();
@@ -310,6 +444,19 @@ impl AdaptationController {
         window_ms: u64,
         write_backpressure: bool,
     ) -> Option<QualityState> {
+        self.on_sample_with_transport(sample, window_ms, write_backpressure, 0)
+    }
+
+    /// Full delivery sample incorporating host-observed QUIC transport
+    /// throughput (`transport_kbps`, 0 when unavailable) for faster WAN
+    /// convergence under bandwidth drops without overshooting below capacity.
+    pub fn on_sample_with_transport(
+        &mut self,
+        sample: &Sample,
+        window_ms: u64,
+        write_backpressure: bool,
+        transport_kbps: u32,
+    ) -> Option<QualityState> {
         self.now_ms = self.now_ms.saturating_add(window_ms);
         if !sample.is_valid() {
             self.pause_recovery();
@@ -326,11 +473,12 @@ impl AdaptationController {
         } else {
             (1000.0 / f32::from(self.state.fps)).max(40.0)
         };
+        let decoder_bound = sample.decode_ms > decode_budget_ms;
         let bad = write_backpressure
             || self.client_congested
             || sample.loss_pct > 2.0
             || sample.jitter_ms > 20.0
-            || sample.decode_ms > decode_budget_ms;
+            || decoder_bound;
         if !bad && sample.loss_pct < 0.5 && sample.jitter_ms < 10. {
             self.healthy_since_ms.get_or_insert(self.now_ms);
         } else {
@@ -374,20 +522,37 @@ impl AdaptationController {
                     .is_some_and(|t| self.now_ms.saturating_sub(t) >= PRESSURE_DOWNGRADE_MS))
         {
             let mut bitrate = (u64::from(self.state.bitrate_kbps) * 7 / 10) as u32;
+            let observed_kbps = if sample.recv_kbps > 0 {
+                sample.recv_kbps
+            } else {
+                transport_kbps
+            };
             let mut fps = self.state.fps;
             if self.dynamic.is_some() {
-                // Spend fewer pixels before sacrificing motion smoothness.
+                // Under genuine network congestion (not decoder-only stalls),
+                // use measured delivery throughput to converge faster toward
+                // true link capacity without cutting more than 50% per step.
+                if !decoder_bound
+                    && (write_backpressure || sample.loss_pct > 2.0 || sample.jitter_ms > 20.0)
+                    && observed_kbps > 0
+                    && observed_kbps < self.state.bitrate_kbps
+                {
+                    let guided = (u64::from(observed_kbps) * 85 / 100)
+                        .max(u64::from(self.state.bitrate_kbps) / 2)
+                        as u32;
+                    bitrate = bitrate.min(guided);
+                }
                 self.state.bitrate_kbps = bitrate.max(self.bitrate_floor_kbps());
-                self.refresh_dynamic();
+                self.refresh_dynamic_for_pressure(decoder_bound);
             } else if fps > 15 {
                 // Keep bits/frame while first shedding motion smoothness.
                 fps = ((u16::from(fps) * 7 / 10) as u8).max(15);
                 bitrate = (u64::from(self.state.bitrate_kbps) * u64::from(fps)
                     / u64::from(self.state.fps)) as u32;
-            } else if sample.recv_kbps > 0 {
+            } else if observed_kbps > 0 {
                 // Goodput is meaningful only WITH pressure. An idle screen's
                 // tiny byte rate must never be mistaken for a slow link.
-                let observed = (u64::from(sample.recv_kbps) * 85 / 100) as u32;
+                let observed = (u64::from(observed_kbps) * 85 / 100) as u32;
                 bitrate = bitrate.min(observed.max(self.state.bitrate_kbps / 2));
             }
             if self.dynamic.is_none() {

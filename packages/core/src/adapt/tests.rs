@@ -243,12 +243,21 @@ fn network_hint_caps_cellular_and_constrained_and_recovers_on_normal() {
     let initial = c.state();
     assert_eq!(initial.scale, 1.0);
 
-    // Switching to cellular immediately caps bitrate & lowers pixel scale.
+    // Switching to cellular immediately caps bitrate to 5 Mbps while keeping
+    // full 1080p resolution by shedding frame rate via VRR (~30 fps).
     let cellular = c
         .set_network_hint(removent_proto::NetworkProfile::Cellular, 0, false)
         .expect("cellular profile must cap bitrate immediately");
     assert!(cellular.bitrate_kbps <= 5_000);
-    assert!(cellular.scale < 1.0);
+    assert_eq!(
+        cellular.scale, 1.0,
+        "5 Mbps cellular should preserve full 1080p via VRR fps instead of shrinking to 540p"
+    );
+    assert!(
+        cellular.fps < initial.fps && cellular.fps >= 25,
+        "expected ~30 fps at 1080p/5 Mbps, got {}",
+        cellular.fps
+    );
 
     // Client-reported congestion steps down further once cooldown elapses.
     feed(&mut c, good(), 1);
@@ -256,20 +265,125 @@ fn network_hint_caps_cellular_and_constrained_and_recovers_on_normal() {
         .set_network_hint(removent_proto::NetworkProfile::Cellular, 0, true)
         .expect("congestion hint must step down clarity");
     assert!(congested.bitrate_kbps < cellular.bitrate_kbps);
-    assert!(congested.scale <= cellular.scale);
+    assert!(congested.fps <= cellular.fps);
 
     // While client reports congestion, healthy samples must not upgrade prematurely.
     feed(&mut c, good(), 10);
     assert!(c.state().bitrate_kbps <= congested.bitrate_kbps);
 
-    // Constrained / Low Data Mode caps even tighter.
+    // Constrained / Low Data Mode caps max bitrate even tighter without jumping above congested rate.
     let constrained = c
         .set_network_hint(removent_proto::NetworkProfile::Constrained, 0, false)
         .unwrap_or_else(|| c.state());
     assert!(constrained.bitrate_kbps <= 2_000);
+    assert!(
+        constrained.scale <= congested.scale
+            && constrained.scale >= quality.minimum_scale(1920, 1080)
+    );
+    // Even after healthy recovery while Constrained, bitrate stays <= 2 Mbps at 0.75 tier.
+    feed(&mut c, good(), 40);
+    assert_eq!(c.state().bitrate_kbps, 2_000);
+    assert_eq!(
+        c.state().scale,
+        0.75,
+        "2 Mbps Constrained should stabilize at discrete 0.75 clarity tier (~1440x810@21fps)"
+    );
 
     // Returning to Normal Wi-Fi unlocks smooth recovery back to full 1080p clarity.
     c.set_network_hint(removent_proto::NetworkProfile::Normal, 0, false);
     feed(&mut c, good(), 120);
     assert_eq!(c.state(), initial);
+}
+
+#[test]
+fn wan_high_refresh_and_uhd_shed_fps_before_resolution_across_discrete_tiers() {
+    let quality = removent_proto::VideoQuality::Ultra;
+    let max_kbps = quality.bitrate_kbps(3840, 2160, 120);
+    let mut c = AdaptationController::with_video_quality(max_kbps, 120, quality, 3840, 2160);
+    // Detecting WAN RTT (>=15ms) classifies the path as WAN and applies a safe
+    // initial probe rate while retaining full 4K resolution via VRR frame rate.
+    let wan_start = c
+        .observe_path_rtt_ms(45.0)
+        .expect("WAN path should cap initial 4K120 probe rate");
+    assert_eq!(c.path_class(), PathClass::Wan);
+    assert_eq!(wan_start.bitrate_kbps, 16_000);
+    assert_eq!(wan_start.scale, 1.0, "16 Mbps WAN should keep full 4K");
+    assert!(wan_start.fps >= 20 && wan_start.fps <= 30);
+
+    // Sustained congestion at 8 Mbps observed throughput converges faster and
+    // steps cleanly to discrete 0.75 (2880x1620) rather than arbitrary floats.
+    let mut scale_history = Vec::new();
+    for _ in 0..80 {
+        if let Some(st) = c.on_sample_with_transport(
+            &Sample {
+                loss_pct: 4.0,
+                recv_kbps: 8_000,
+                ..good()
+            },
+            250,
+            true,
+            8_000,
+        ) {
+            scale_history.push(st.scale);
+        }
+    }
+    assert!(
+        scale_history
+            .iter()
+            .all(|s| [1.0, 0.75, 0.5, 0.375, 0.25].contains(s)),
+        "WAN clarity tiers must stay discrete to avoid encoder rebuild churn: {scale_history:?}"
+    );
+}
+
+#[test]
+fn wan_clarity_hysteresis_prevents_resolution_oscillation_and_recovers_to_ceiling() {
+    let quality = removent_proto::VideoQuality::Standard;
+    let max_kbps = quality.bitrate_kbps(1920, 1080, 60);
+    let mut c = AdaptationController::with_video_quality(max_kbps, 60, quality, 1920, 1080);
+    c.observe_path_rtt_ms(60.0);
+    // Drop to 2 Mbps (0.75 scale = 1440x810).
+    let low = c
+        .set_network_hint(removent_proto::NetworkProfile::Constrained, 0, false)
+        .unwrap();
+    assert_eq!(low.scale, 0.75);
+    // Unlock Normal and feed one healthy upgrade (+25% -> 2500 kbps).
+    // 2500 kbps / 165.888 kb = 15.07 fps (< 18 fps upgrade hysteresis), so scale
+    // stays at 0.75 and boosts fps instead of flickering back to 1.0 prematurely.
+    c.set_network_hint(removent_proto::NetworkProfile::Normal, 0, false);
+    feed(&mut c, good(), 6);
+    assert_eq!(c.state().bitrate_kbps, 2_500);
+    assert_eq!(
+        c.state().scale,
+        0.75,
+        "hysteresis should hold 0.75 at 2500 kbps before stepping up to 1.0"
+    );
+    assert!(c.state().fps > low.fps);
+    // Next healthy step (3125 kbps -> ~18.8 fps at 1080p) upgrades cleanly to 1.0.
+    feed(&mut c, good(), 5);
+    assert_eq!(c.state().scale, 1.0);
+    // Full recovery returns to the negotiated LAN/fiber ceiling.
+    feed(&mut c, good(), 120);
+    assert_eq!(c.state().bitrate_kbps, max_kbps);
+    assert_eq!(c.state().scale, 1.0);
+    assert_eq!(c.state().fps, 60);
+}
+
+#[test]
+fn transport_guided_cut_converges_faster_without_overshooting_floor() {
+    let quality = removent_proto::VideoQuality::Standard;
+    let mut c = AdaptationController::with_video_quality(12_000, 30, quality, 1920, 1080);
+    // Simulate sudden drop from 12 Mbps to a 2 Mbps link with write backpressure.
+    for _ in 0..2 {
+        assert!(
+            c.on_sample_with_transport(&good(), 250, true, 2_000)
+                .is_none()
+        );
+    }
+    let first_cut = c
+        .on_sample_with_transport(&good(), 250, true, 2_000)
+        .expect("fast first cut under write backpressure");
+    // Guided cut should drop by 50% (6000 kbps) instead of slow 30% (8400 kbps),
+    // but never cut more than 50% in one step.
+    assert_eq!(first_cut.bitrate_kbps, 6_000);
+    assert_eq!(first_cut.scale, 1.0, "6 Mbps keeps full 1080p30");
 }

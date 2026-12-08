@@ -232,6 +232,13 @@ pub fn spawn_control_pump_with_pause(
                                     next_input.note_mouse(display_id, x_px, y_px, kind);
                                     let Ok(_manual) = begin_manual(&deps.automation, next_input.has_held_input() || buttons != 0).await else { break; };
                                     cleanup.tracker = next_input;
+                                    if let Some(delivery) = &deps.delivery {
+                                        if matches!(kind, MouseKind::Moved | MouseKind::LeftDragged | MouseKind::RightDragged | MouseKind::MiddleDragged) {
+                                            delivery.note_continuous_input();
+                                        } else {
+                                            delivery.note_discrete_input();
+                                        }
+                                    }
                                     if let Some(input) = deps.input.as_ref()
                                         && let Err(e) = input.mouse(display_id, x_px, y_px, buttons, kind)
                                     {
@@ -254,6 +261,9 @@ pub fn spawn_control_pump_with_pause(
                                     next_input.note_key(vk_code, modifiers, kind);
                                     let Ok(_manual) = begin_manual(&deps.automation, next_input.has_held_input() || modifiers.intersects(removent_proto::KeyModifiers::SHIFT | removent_proto::KeyModifiers::CONTROL | removent_proto::KeyModifiers::OPTION | removent_proto::KeyModifiers::COMMAND | removent_proto::KeyModifiers::FUNCTION)).await else { break; };
                                     cleanup.tracker = next_input;
+                                    if let Some(delivery) = &deps.delivery {
+                                        delivery.note_discrete_input();
+                                    }
                                     if let Some(input) = deps.input.as_ref()
                                         && let Err(e) = input.key(vk_code, modifiers, kind, unicode)
                                     {
@@ -275,6 +285,9 @@ pub fn spawn_control_pump_with_pause(
                                     next_input.note_scroll(display_id, phase);
                                     let Ok(_manual) = begin_manual(&deps.automation, next_input.has_held_input()).await else { break; };
                                     cleanup.tracker = next_input;
+                                    if let Some(delivery) = &deps.delivery {
+                                        delivery.note_continuous_input();
+                                    }
                                     if let Some(input) = deps.input.as_ref()
                                         && let Err(e) = input.scroll(display_id, dx_mm, dy_mm, phase)
                                     {
@@ -309,6 +322,13 @@ pub fn spawn_control_pump_with_pause(
                                     next_input.note_touch(phase, &points);
                                     let Ok(_manual) = begin_manual(&deps.automation, next_input.has_held_input()).await else { break; };
                                     cleanup.tracker = next_input;
+                                    if let Some(delivery) = &deps.delivery {
+                                        if phase == removent_proto::TouchPhase::Move {
+                                            delivery.note_continuous_input();
+                                        } else {
+                                            delivery.note_discrete_input();
+                                        }
+                                    }
                                     if let Some(input) = deps.input.as_ref()
                                         && let Err(e) = input.touch(phase, &points)
                                     {
@@ -325,6 +345,9 @@ pub fn spawn_control_pump_with_pause(
                                         break;
                                     }
                                     let Ok(_manual) = begin_manual(&deps.automation, cleanup.tracker.has_held_input()).await else { break; };
+                                    if let Some(delivery) = &deps.delivery {
+                                        delivery.note_discrete_input();
+                                    }
                                     if let Some(input) = deps.input.as_ref()
                                         && let Err(e) = input.system_action(action)
                                     {
@@ -368,6 +391,9 @@ pub fn spawn_control_pump_with_pause(
                                     next_input.note_gesture(display_id, kind, phase);
                                     let Ok(_manual) = begin_manual(&deps.automation, next_input.has_held_input()).await else { break; };
                                     cleanup.tracker = next_input;
+                                    if let Some(delivery) = &deps.delivery {
+                                        delivery.note_continuous_input();
+                                    }
                                     if let Some(input) = deps.input.as_ref()
                                         && let Err(e) = input.gesture(display_id, kind, phase, delta, velocity)
                                     {
@@ -491,8 +517,14 @@ pub fn spawn_control_pump_with_pause(
                             continue;
                         }
                         let elapsed = sample_elapsed_ms(&mut last_sample_at);
-                        let (local, write_backpressure) = deps.delivery.as_ref()
-                            .map_or((None, false), |health| health.sample_with_write_backpressure());
+                        let snap = deps
+                            .delivery
+                            .as_ref()
+                            .map_or_else(crate::delivery::DeliverySnapshot::default, |health| {
+                                health.sample_delivery()
+                            });
+                        let local = snap.healthy;
+                        let write_backpressure = snap.write_backpressure;
                         let remote = remote_sample.as_ref().filter(|(at, _)| at.elapsed() <= Duration::from_millis(750)).map(|(_, sample)| *sample);
                         let sample = match (local, remote) {
                             (Some(healthy), remote) => {
@@ -508,9 +540,17 @@ pub fn spawn_control_pump_with_pause(
                             if let Some((width, height)) = deps.delivery.as_ref().and_then(|d| d.capture_dims()) {
                                 controller.set_dimensions(width, height);
                             }
+                            if let Some(min_rtt_ms) = snap.min_rtt_ms {
+                                controller.observe_path_rtt_ms(min_rtt_ms);
+                            }
                             if elapsed > 1000 || sample.is_none() { controller.pause_recovery(); }
                             if let Some(sample) = sample {
-                                controller.on_sample_with_write_backpressure(&sample, elapsed.min(1000), write_backpressure);
+                                controller.on_sample_with_transport(
+                                    &sample,
+                                    elapsed.min(1000),
+                                    write_backpressure,
+                                    snap.transport_kbps,
+                                );
                             }
                             if let Some(delivery) = &deps.delivery {
                                 delivery.update_send_budget(controller.state().bitrate_kbps);
@@ -519,9 +559,12 @@ pub fn spawn_control_pump_with_pause(
                         });
                         if let Some(st) = decision {
                             tracing::info!(
-                                bitrate_kbps = st.bitrate_kbps, fps = st.fps,
+                                bitrate_kbps = st.bitrate_kbps, fps = st.fps, scale = st.scale,
                                 local_healthy = ?local, sample = ?sample,
                                 write_backpressure,
+                                min_rtt_ms = ?snap.min_rtt_ms,
+                                queue_delay_ms = snap.queue_delay_ms,
+                                transport_kbps = snap.transport_kbps,
                                 frame_work_load = ?deps.delivery.as_ref().map(|d| d.frame_work_load()),
                                 "video quality adapted"
                             );

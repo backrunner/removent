@@ -1,12 +1,46 @@
 //! Measurements from actual media writes, shared with the control pump.
 use removent_net::RvpConnection;
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 
-#[derive(Default)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct InputActivity {
+    /// Time since the most recent pointer move/drag, scroll, touch move, or gesture.
+    pub continuous_age: Option<Duration>,
+    /// Time since the most recent key press, mouse click, touch down/up, or action.
+    pub discrete_age: Option<Duration>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct DeliverySnapshot {
+    pub healthy: Option<bool>,
+    pub write_backpressure: bool,
+    pub min_rtt_ms: Option<f32>,
+    pub queue_delay_ms: f32,
+    pub transport_kbps: u32,
+}
+
 pub struct DeliveryHealth {
+    epoch: Instant,
+    last_continuous_input_ms: AtomicU64,
+    last_discrete_input_ms: AtomicU64,
     window: Mutex<Window>,
     conn: Option<RvpConnection>,
+}
+
+impl Default for DeliveryHealth {
+    fn default() -> Self {
+        Self {
+            epoch: Instant::now(),
+            last_continuous_input_ms: AtomicU64::new(0),
+            last_discrete_input_ms: AtomicU64::new(0),
+            window: Mutex::default(),
+            conn: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -17,6 +51,9 @@ struct Window {
     slow_write: bool,
     sent_packets: u64,
     lost_packets: u64,
+    tx_bytes: u64,
+    last_stats_at: Option<Instant>,
+    queue_bloat_streak: u8,
     capture_dims: Option<(u32, u32)>,
     encode_load: f64,
     last_encoded_at: Option<Instant>,
@@ -24,16 +61,48 @@ struct Window {
 
 impl DeliveryHealth {
     pub fn new(conn: RvpConnection) -> Self {
-        let path = conn.inner().stats().path;
+        let stats = conn.inner().stats();
+        let path = stats.path;
+        let now = Instant::now();
         Self {
+            epoch: now,
+            last_continuous_input_ms: AtomicU64::new(0),
+            last_discrete_input_ms: AtomicU64::new(0),
             window: Mutex::new(Window {
                 sent_packets: path.sent_packets,
                 lost_packets: path.lost_packets,
+                tx_bytes: stats.udp_tx.bytes,
+                last_stats_at: Some(now),
                 capture_dims: None,
                 encode_load: 0.,
                 ..Default::default()
             }),
             conn: Some(conn),
+        }
+    }
+
+    fn stamp_ms(&self) -> u64 {
+        (self.epoch.elapsed().as_millis() as u64).max(1)
+    }
+
+    pub fn note_continuous_input(&self) {
+        self.last_continuous_input_ms
+            .store(self.stamp_ms(), Ordering::Relaxed);
+    }
+
+    pub fn note_discrete_input(&self) {
+        self.last_discrete_input_ms
+            .store(self.stamp_ms(), Ordering::Relaxed);
+    }
+
+    pub fn input_activity(&self) -> InputActivity {
+        let now = self.stamp_ms();
+        let age = |stamp: u64| {
+            (stamp != 0).then(|| Duration::from_millis(now.saturating_sub(stamp)))
+        };
+        InputActivity {
+            continuous_age: age(self.last_continuous_input_ms.load(Ordering::Relaxed)),
+            discrete_age: age(self.last_discrete_input_ms.load(Ordering::Relaxed)),
         }
     }
 
@@ -87,6 +156,13 @@ impl DeliveryHealth {
         self.window.lock().unwrap().encode_load
     }
 
+    pub fn is_wan(&self) -> bool {
+        self.conn.as_ref().is_some_and(|conn| {
+            let path = conn.inner().stats().path;
+            path.sent_packets > 0 && path.min_rtt >= Duration::from_millis(15)
+        })
+    }
+
     /// A fixed large send budget hides seconds of stale media on narrow links.
     /// Track the selected bitrate and base RTT, rather than a queue-inflated RTT.
     /// Keep a small burst allowance and bound fast/high-latency paths as well.
@@ -106,20 +182,82 @@ impl DeliveryHealth {
     /// Distinguish blocked media writes from loss or encoder pressure. Only
     /// active stalls and newly completed slow writes count toward fast relief.
     pub(crate) fn sample_with_write_backpressure(&self) -> (Option<bool>, bool) {
+        let snap = self.sample_delivery();
+        (snap.healthy, snap.write_backpressure)
+    }
+
+    /// Rich transport and media-write snapshot including QUIC base RTT,
+    /// queueing delay (`rtt - min_rtt`), and observed drained throughput.
+    pub(crate) fn sample_delivery(&self) -> DeliverySnapshot {
         let mut window = self.window.lock().unwrap();
-        let loss = self.conn.as_ref().is_some_and(|conn| {
-            let path = conn.inner().stats().path;
+        let now = Instant::now();
+        let mut loss = false;
+        let mut min_rtt_ms = None;
+        let mut queue_delay_ms = 0.0f32;
+        let mut queue_congested = false;
+        let mut transport_kbps = 0u32;
+
+        if let Some(conn) = &self.conn {
+            let stats = conn.inner().stats();
+            let path = stats.path;
             let sent = path.sent_packets.saturating_sub(window.sent_packets);
             let lost = path.lost_packets.saturating_sub(window.lost_packets);
+            let tx_bytes = stats.udp_tx.bytes.saturating_sub(window.tx_bytes);
+            let elapsed_s = window
+                .last_stats_at
+                .replace(now)
+                .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64());
             window.sent_packets = path.sent_packets;
             window.lost_packets = path.lost_packets;
-            lost > 0 && lost as f64 / sent.max(lost) as f64 > 0.02
-        });
+            window.tx_bytes = stats.udp_tx.bytes;
+
+            let loss_ratio = if sent.max(lost) > 0 {
+                lost as f64 / sent.max(lost) as f64
+            } else {
+                0.0
+            };
+            loss = lost > 0 && loss_ratio > 0.02;
+
+            if path.min_rtt > Duration::ZERO && path.sent_packets > 0 {
+                let base_ms = path.min_rtt.as_secs_f32() * 1000.0;
+                min_rtt_ms = Some(base_ms);
+                queue_delay_ms = path.rtt.saturating_sub(path.min_rtt).as_secs_f32() * 1000.0;
+                // Ignore brief BBR ProbeBW RTT excursions; require sustained
+                // queueing delay while actively sending media.
+                let queue_threshold = (base_ms * 0.45).clamp(35.0, 90.0);
+                let active_send = sent >= 4 || window.started.is_some();
+                if active_send && queue_delay_ms > queue_threshold {
+                    window.queue_bloat_streak = window.queue_bloat_streak.saturating_add(1);
+                } else {
+                    window.queue_bloat_streak = 0;
+                }
+                queue_congested = window.queue_bloat_streak >= 2;
+            }
+
+            if sent >= 4 && elapsed_s >= 0.05 {
+                let good_ratio = (1.0 - loss_ratio).clamp(0.25, 1.0);
+                let tx_kbps = (tx_bytes as f64 * 8.0 * good_ratio / elapsed_s / 1000.0)
+                    .min(f64::from(u32::MAX)) as u32;
+                let cwnd_kbps = if path.cwnd > 0 && path.min_rtt >= Duration::from_millis(2) {
+                    // Quinn BBR targets cwnd ≈ 2 * BDP in ProbeBW.
+                    (path.cwnd as f64 * 4.0 / path.min_rtt.as_secs_f64() / 1000.0)
+                        .min(f64::from(u32::MAX)) as u32
+                } else {
+                    0
+                };
+                transport_kbps = if cwnd_kbps > 0 && tx_kbps > 0 {
+                    tx_kbps.min(cwnd_kbps.saturating_mul(2))
+                } else {
+                    tx_kbps
+                };
+            }
+        }
+
         let stalled = window
             .started
             .is_some_and(|t| t.elapsed() >= Duration::from_millis(100));
         let write_backpressure = std::mem::take(&mut window.slow_write) || stalled;
-        let sample = if write_backpressure || window.slow || loss {
+        let healthy = if write_backpressure || window.slow || loss || queue_congested {
             Some(false)
         } else {
             window
@@ -128,7 +266,13 @@ impl DeliveryHealth {
                 .map(|(_, healthy)| healthy)
         };
         window.slow = false;
-        (sample, write_backpressure)
+        DeliverySnapshot {
+            healthy,
+            write_backpressure,
+            min_rtt_ms,
+            queue_delay_ms,
+            transport_kbps,
+        }
     }
 }
 

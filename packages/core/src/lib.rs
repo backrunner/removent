@@ -24,7 +24,7 @@ pub mod update_gate;
 #[cfg(windows)]
 pub mod windows_power;
 
-pub use adapt::{AdaptationController, QualityState, Sample};
+pub use adapt::{AdaptationController, PathClass, QualityState, Sample};
 pub use clip::{
     ClipSyncState, MemoryClipboard, TextClipboard, apply_incoming as apply_incoming_clip,
     spawn_clipboard_poller,

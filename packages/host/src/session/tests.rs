@@ -587,13 +587,18 @@ async fn vrr_throttles_tiny_dirty_updates_and_emits_settle_refinement_p_frame() 
             if stop.is_cancelled() {
                 break;
             }
-            let frame = removent_media_capture::CapturedVideoFrame::new(
-                [(i * 7) as u8, 80, 170, 255].repeat(128 * 128),
-                128,
-                128,
-                (i + 1) * 16_667,
-            )
-            .with_dirty_ratio(0.01);
+            let mut pixels = [40, 80, 170, 255].repeat(128 * 128);
+            // Update a realistic ~1% cursor patch (16x10 px) instead of flipping 100% of pixels,
+            // so screen-content encoders do not treat tiny cursor blinks as full scene cuts.
+            for y in 0..10 {
+                for x in 0..16 {
+                    let offset = (y * 128 + x) * 4;
+                    pixels[offset] = ((i * 7) % 256) as u8;
+                }
+            }
+            let frame =
+                removent_media_capture::CapturedVideoFrame::new(pixels, 128, 128, (i + 1) * 16_667)
+                    .with_dirty_ratio(0.01);
             if tx_tiny.send(frame).is_err() {
                 break;
             }
@@ -618,14 +623,11 @@ async fn vrr_throttles_tiny_dirty_updates_and_emits_settle_refinement_p_frame() 
     // Send a large-motion frame (50% dirty) and then go quiet: VRR should emit
     // the motion frame followed by a settle-refinement P-frame ~200ms later.
     let motion_pts = 2_000_000;
+    let mut motion_pixels = [40, 80, 170, 255].repeat(128 * 64);
+    motion_pixels.extend([200, 120, 60, 255].repeat(128 * 64));
     tx.send(
-        removent_media_capture::CapturedVideoFrame::new(
-            [200, 120, 60, 255].repeat(128 * 128),
-            128,
-            128,
-            motion_pts,
-        )
-        .with_dirty_ratio(0.5),
+        removent_media_capture::CapturedVideoFrame::new(motion_pixels, 128, 128, motion_pts)
+            .with_dirty_ratio(0.5),
     )
     .unwrap();
     // Drain any in-flight tiny frame until we see the motion frame.

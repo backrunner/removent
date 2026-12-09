@@ -1,6 +1,6 @@
 # Removent iPhone and iPad submission materials
 
-Candidate **0.2.0 (1)**, bundle ID `com.alkinum.removent.mobile`, minimum iOS / iPadOS 26. The English and Simplified Chinese listing, reviewer walkthrough and native captures were refreshed on 8 December 2026. The [Connect field guide](review-guide.zh-CN.md) covers a first release. The Mac host is distributed separately through GitHub Releases.
+Release **0.2.0 (1)**, bundle ID `com.alkinum.removent.mobile`, minimum iOS / iPadOS 26. The English and Simplified Chinese listing, reviewer walkthrough and native captures were refreshed on 8 December 2026. The [Connect field guide](review-guide.zh-CN.md) covers a first release. The Mac host is distributed separately through GitHub Releases.
 
 ## Local handoff
 
@@ -56,10 +56,10 @@ The publisher uploaded this candidate through Xcode Organizer. The CloudKit sche
 
 ## Submission status
 
-Apple processed the publisher’s Xcode upload of 0.2.0 (1). The build is attached to the [Removent store version](https://appstoreconnect.apple.com/apps/6844606102/distribution/ios/version/inflight). Both storefront languages have descriptions, support and privacy URLs, and five native screenshots for each of the three display sizes. The reviewer notes, contact fields and private iPad recording are saved. The initial price is free, with manual release in 174 storefronts. Connect lists China mainland as available when the app is released and France as unavailable. Both mainland compliance declarations are valid. [Storefront availability](https://appstoreconnect.apple.com/apps/6844606102/distribution/pricing/availability)
+Apple approved the publisher’s Xcode upload of 0.2.0 (1). On 9 December 2026 (Singapore time), App Store Connect showed **Ready for Distribution** and 173 of the 174 selected storefronts available. China mainland is selected and requires the app’s ICP filing number. France is excluded. The US and Singapore storefronts list Removent for free. [US App Store](https://apps.apple.com/us/app/removent/id6844606102) and [Singapore App Store](https://apps.apple.com/sg/app/removent/id6844606102)
 
-On 9 December 2026 (Singapore time), Apple received iOS version 0.2.0, build 1 for review and marked it **Waiting for Review**. The published privacy label is Data Not Collected. The saved age rating is 4+ with regional variations, and the publisher confirmed the content rights declaration. The release owner can find the submission receipt in the local readiness report.
+Both storefront languages have descriptions, support and privacy URLs, and five native screenshots for each of the three display sizes. The published privacy label is Data Not Collected. The saved age rating is 4+ with regional variations, and the publisher confirmed the content rights declaration. The reviewer notes, contact fields and private iPad recording are saved. Both mainland compliance declarations are valid. [Storefront availability](https://appstoreconnect.apple.com/apps/6844606102/distribution/pricing/availability)
 
-On the same date, Apple received build 1 for **TestFlight Beta App Review** in the external group **Removent Public Beta**. The group accepts all compatible testers once Apple approves the build. Automatic notification is enabled. English and Simplified Chinese descriptions and test instructions are saved, with feedback sent to `removent@support.alkinum.com`. The public invitation page confirmed that new testers could not join while the first build was waiting for Beta App Review. [Public TestFlight invitation](https://testflight.apple.com/join/sPRg8aTE)
+Apple also approved build 1 for **Removent Public Beta**. The public invitation now lets new testers open the beta in TestFlight on a compatible iPhone or iPad. Automatic notification is enabled. English and Simplified Chinese descriptions and test instructions are saved, with feedback sent to `removent@support.alkinum.com`. [Public TestFlight invitation](https://testflight.apple.com/join/sPRg8aTE)
 
 The [readiness report](../../../dist/app-store-ios/0.2.0-1/readiness.json) records the latest verified release state. Two historical dependency notices are documented in [the license audit](license-notice-audit.json).

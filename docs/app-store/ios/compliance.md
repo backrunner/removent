@@ -35,13 +35,13 @@ Apple 原因代码依据：[Required reason API](https://developer.apple.com/doc
 
 ## 年龄、权利与地区
 
-移动端不提供社交、博彩、广告、内容商店或内嵌网页浏览器。审核说明写明应用会显示用户有权访问的远程电脑画面。发布者确认没有另外提供第三方媒体、文章或内容库。Connect 已保存相应的内容版权声明。品牌资源及依赖许可证见许可清单。2026 年 12 月 9 日，发布者确认将中国大陆纳入首发。Connect 保存了 174 个商店，中国大陆显示「App 发布时供应」，法国显示「未供应」。[地区供应记录](https://appstoreconnect.apple.com/apps/6844606102/distribution/pricing/availability)
+移动端不提供社交、博彩、广告、内容商店或内嵌网页浏览器。审核说明写明应用会显示用户有权访问的远程电脑画面。发布者确认没有另外提供第三方媒体、文章或内容库。Connect 已保存相应的内容版权声明。品牌资源及依赖许可证见许可清单。2026 年 12 月 9 日，首发选中的 174 个商店中有 173 个可供应。中国大陆已选，仍需 App ICP 备案号。法国未选。[地区供应记录](https://appstoreconnect.apple.com/apps/6844606102/distribution/pricing/availability)
 
 ### 中国大陆
 
 App Store Connect 对 AIGC 服务和须经安全评估的功能分别提问。0.2.0（1）只显示用户有权访问的远程电脑，没有 AI 聊天、图像、音视频或人脸生成服务，也没有向公众分发生成内容或在用户间发送端到端加密即时消息的功能。会话加密保护的是所选电脑的画面、输入和剪贴板。两项均按本版实际功能申报「否」。重新载入 Connect 后，两项状态均为「有效」。[App 合规记录](https://appstoreconnect.apple.com/apps/6844606102/distribution/compliance) [Apple 中国大陆合规说明](https://developer.apple.com/cn/help/app-store-connect/manage-compliance-information/view-china-mainland-compliance-information/)
 
-Connect 单独列出 App 的 ICP 备案号。Apple 要求适用的 App 提供与工信部备案一致的资料，在境内从事互联网信息服务的 App 主办者需按工信部规定办理。本次保存大陆供应范围时，ICP 字段为空，Apple 未要求补交材料。正式版本仍在等待审核。[Apple 地区资料说明](https://developer.apple.com/cn/help/app-store-connect/reference/app-information/app-information/) [工信部 APP 备案通知](https://www.miit.gov.cn/zwgk/zcwj/wjfb/tz/art/2023/art_920db564162e4312916a01bed6540ad8.html)
+Connect 单独列出 App 的 ICP 备案号。Apple 要求适用的 App 提供与工信部备案一致的资料，在境内从事互联网信息服务的 App 主办者需按工信部规定办理。正式版发布后，中国大陆的供应状态显示「缺少 ICP 备案号」。取得并录入 Removent 的 App 备案号后，再核对大陆商店的供应状态。[Apple 地区资料说明](https://developer.apple.com/cn/help/app-store-connect/reference/app-information/app-information/) [工信部 APP 备案通知](https://www.miit.gov.cn/zwgk/zcwj/wjfb/tz/art/2023/art_920db564162e4312916a01bed6540ad8.html)
 
 ## App 隐私标签的填报依据
 

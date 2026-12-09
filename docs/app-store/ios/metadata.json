@@ -18,7 +18,7 @@
   "marketing_url": "https://removent.pwp.sh/",
   "private_contact_source": "userdata/release/ios-review.private.json",
   "release_mode": "manual",
-  "availability": "174 storefronts, including China mainland (CHN). France (FRA) is excluded.",
+  "availability": "174 selected storefronts, including China mainland (CHN). France (FRA) is excluded.",
   "localizations": {
     "en-US": {
       "name": "Removent",

@@ -225,7 +225,9 @@ fn hot_vrr_rate_fps_qp_and_speed_updates_preserve_inter_frame_decoding() {
             },
         )
         .unwrap();
-        decoder.decode_annexb(&first[0].data, first[0].pts_us).unwrap();
+        decoder
+            .decode_annexb(&first[0].data, first[0].pts_us)
+            .unwrap();
         assert_eq!(
             rx.recv_timeout(std::time::Duration::from_secs(3))
                 .unwrap()
@@ -236,7 +238,9 @@ fn hot_vrr_rate_fps_qp_and_speed_updates_preserve_inter_frame_decoding() {
         // Hot-adjust expected FPS, bitrate, QP, and speed priority without rebuilding.
         encoder.set_expected_frame_rate(15.0).unwrap();
         encoder.set_bitrate_kbps(1500).unwrap();
-        encoder.set_max_frame_qp(SCREEN_REFINEMENT_FRAME_QP).unwrap();
+        encoder
+            .set_max_frame_qp(SCREEN_REFINEMENT_FRAME_QP)
+            .unwrap();
         encoder.set_speed_priority(false);
         let refined = encoder.encode_bgra(&make(4), 66_667).unwrap();
         assert_eq!(refined.len(), 1);
@@ -262,7 +266,9 @@ fn hot_vrr_rate_fps_qp_and_speed_updates_preserve_inter_frame_decoding() {
         let burst = encoder.encode_bgra(&make(12), 83_333).unwrap();
         assert_eq!(burst.len(), 1);
         assert!(!burst[0].keyframe);
-        decoder.decode_annexb(&burst[0].data, burst[0].pts_us).unwrap();
+        decoder
+            .decode_annexb(&burst[0].data, burst[0].pts_us)
+            .unwrap();
         assert_eq!(
             rx.recv_timeout(std::time::Duration::from_secs(3))
                 .unwrap()

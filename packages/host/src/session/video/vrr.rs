@@ -90,8 +90,8 @@ impl VrrScheduler {
             .is_some_and(|age| age <= DISCRETE_INPUT_WINDOW);
 
         let large_dirty = dirty_ratio.is_some_and(|r| r >= LARGE_DIRTY_THRESHOLD);
-        let medium_dirty =
-            dirty_ratio.is_some_and(|r| (MEDIUM_DIRTY_THRESHOLD..LARGE_DIRTY_THRESHOLD).contains(&r));
+        let medium_dirty = dirty_ratio
+            .is_some_and(|r| (MEDIUM_DIRTY_THRESHOLD..LARGE_DIRTY_THRESHOLD).contains(&r));
         let tiny_dirty = dirty_ratio.is_some_and(|r| r < MEDIUM_DIRTY_THRESHOLD);
 
         let demand_fps = if continuous_input || large_dirty {
@@ -140,7 +140,8 @@ impl VrrScheduler {
         // and arm a post-motion settle refinement P-frame.
         let motion_burst = wan_constrained
             && effective_fps >= 20
-            && (large_dirty || (continuous_input && dirty_ratio.is_none_or(|r| r >= MEDIUM_DIRTY_THRESHOLD)));
+            && (large_dirty
+                || (continuous_input && dirty_ratio.is_none_or(|r| r >= MEDIUM_DIRTY_THRESHOLD)));
         let max_qp = if motion_burst {
             self.needs_refinement = true;
             SCREEN_MOTION_FRAME_QP
@@ -173,7 +174,9 @@ impl VrrScheduler {
     /// Deadline at which a post-motion refinement P-frame should fire if no
     /// new screen updates arrive in the meantime.
     pub(super) fn refinement_deadline(&self) -> Option<Instant> {
-        self.needs_refinement.then_some(self.refinement_ready_at).flatten()
+        self.needs_refinement
+            .then_some(self.refinement_ready_at)
+            .flatten()
     }
 }
 
@@ -215,7 +218,10 @@ mod tests {
         assert_eq!(d2.fps, 60);
         assert_eq!(d2.max_qp, SCREEN_MOTION_FRAME_QP);
         vrr.on_frame_sent(t2, false);
-        assert_eq!(vrr.refinement_deadline(), Some(t2 + SETTLE_REFINEMENT_DELAY));
+        assert_eq!(
+            vrr.refinement_deadline(),
+            Some(t2 + SETTLE_REFINEMENT_DELAY)
+        );
 
         // Brief hold prevents instant drop mid-gesture, then steps back down after hold expires.
         let t3 = t2 + Duration::from_millis(100);

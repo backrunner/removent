@@ -77,6 +77,7 @@ pub struct VideoEncoder {
 struct H264Encoder {
     encoder: openh264::encoder::Encoder,
     yuv: Option<openh264::formats::YUVBuffer>,
+    initialized: bool,
 }
 
 impl VideoEncoder {
@@ -95,6 +96,7 @@ impl VideoEncoder {
                 Some(H264Encoder {
                     encoder: Self::new_h264(bitrate, fps)?,
                     yuv: None,
+                    initialized: false,
                 }),
                 None,
             ),
@@ -119,6 +121,7 @@ impl VideoEncoder {
             .max_frame_rate(FrameRate::from_hz(f32::from(fps.max(1))))
             .profile(Profile::High)
             .qp(QpRange::new(10, 34))
+            .long_term_reference(true)
             .intra_frame_period(IntraFramePeriod::from_num_frames(
                 u32::from(fps.max(1)).saturating_mul(60),
             ))
@@ -152,20 +155,84 @@ impl VideoEncoder {
         }
     }
     pub fn set_bitrate_kbps(&mut self, bitrate: u32) -> Result<(), VideoError> {
+        let bitrate = bitrate.max(1);
         if let Some(e) = &mut self.av1 {
             e.set_bitrate_kbps(bitrate)?;
             self.bitrate = bitrate;
             return Ok(());
         }
-        if bitrate != self.bitrate {
-            self.h264.as_mut().unwrap().encoder = Self::new_h264(bitrate, self.fps)?;
-            self.bitrate = bitrate;
+        if bitrate == self.bitrate {
+            return Ok(());
         }
+        let h264 = self.h264.as_mut().unwrap();
+        if !h264.initialized {
+            h264.encoder = Self::new_h264(bitrate, self.fps)?;
+            self.bitrate = bitrate;
+            return Ok(());
+        }
+        #[repr(C)]
+        #[allow(dead_code)]
+        struct BitrateInfo {
+            layer: std::ffi::c_int,
+            bitrate: std::ffi::c_int,
+        }
+        const ENCODER_OPTION_BITRATE: std::ffi::c_int = 5;
+        const ENCODER_OPTION_MAX_BITRATE: std::ffi::c_int = 6;
+        const SPATIAL_LAYER_0: std::ffi::c_int = 0;
+        const SPATIAL_LAYER_ALL: std::ffi::c_int = 4;
+        let bps = bitrate.saturating_mul(1000).min(i32::MAX as u32) as std::ffi::c_int;
+        let mut max_layer0 = BitrateInfo {
+            layer: SPATIAL_LAYER_0,
+            bitrate: bps,
+        };
+        let mut max_all = BitrateInfo {
+            layer: SPATIAL_LAYER_ALL,
+            bitrate: bps,
+        };
+        let mut target_all = BitrateInfo {
+            layer: SPATIAL_LAYER_ALL,
+            bitrate: bps,
+        };
+        // SAFETY: `h264.initialized` guarantees OpenH264's encoder context has been
+        // initialized, and `BitrateInfo` matches OpenH264's C `SBitrateInfo` layout.
+        unsafe {
+            let raw = h264.encoder.raw_api();
+            if bitrate > self.bitrate {
+                let _ = raw.set_option(ENCODER_OPTION_MAX_BITRATE, (&raw mut max_layer0).cast());
+                let _ = raw.set_option(ENCODER_OPTION_MAX_BITRATE, (&raw mut max_all).cast());
+                let _ = raw.set_option(ENCODER_OPTION_BITRATE, (&raw mut target_all).cast());
+            } else {
+                let _ = raw.set_option(ENCODER_OPTION_BITRATE, (&raw mut target_all).cast());
+                let _ = raw.set_option(ENCODER_OPTION_MAX_BITRATE, (&raw mut max_layer0).cast());
+                let _ = raw.set_option(ENCODER_OPTION_MAX_BITRATE, (&raw mut max_all).cast());
+            }
+        }
+        self.bitrate = bitrate;
         Ok(())
     }
 
     pub fn set_expected_frame_rate(&mut self, fps: f64) -> Result<(), VideoError> {
-        self.fps = (fps.round() as u8).clamp(1, removent_proto::MAX_VIDEO_FPS);
+        let clamped = (fps.round() as u8).clamp(1, removent_proto::MAX_VIDEO_FPS);
+        if clamped == self.fps {
+            return Ok(());
+        }
+        self.fps = clamped;
+        if let Some(h264) = &mut self.h264 {
+            if !h264.initialized {
+                h264.encoder = Self::new_h264(self.bitrate, clamped)?;
+            } else {
+                const ENCODER_OPTION_FRAME_RATE: std::ffi::c_int = 4;
+                let mut hz = f32::from(clamped);
+                // SAFETY: `h264.initialized` guarantees the encoder is initialized and
+                // `ENCODER_OPTION_FRAME_RATE` expects a pointer to `float` (`f32`).
+                unsafe {
+                    let _ = h264
+                        .encoder
+                        .raw_api()
+                        .set_option(ENCODER_OPTION_FRAME_RATE, (&raw mut hz).cast());
+                }
+            }
+        }
         Ok(())
     }
 
@@ -199,6 +266,7 @@ impl VideoEncoder {
             .get_or_insert_with(|| openh264::formats::YUVBuffer::new(self.width, self.height));
         yuv.read_bgra8(pixels);
         let data = h264.encoder.encode(yuv)?.to_vec();
+        h264.initialized = true;
         if data.is_empty() {
             return Ok(vec![]);
         }

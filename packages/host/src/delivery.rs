@@ -97,9 +97,8 @@ impl DeliveryHealth {
 
     pub fn input_activity(&self) -> InputActivity {
         let now = self.stamp_ms();
-        let age = |stamp: u64| {
-            (stamp != 0).then(|| Duration::from_millis(now.saturating_sub(stamp)))
-        };
+        let age =
+            |stamp: u64| (stamp != 0).then(|| Duration::from_millis(now.saturating_sub(stamp)));
         InputActivity {
             continuous_age: age(self.last_continuous_input_ms.load(Ordering::Relaxed)),
             discrete_age: age(self.last_discrete_input_ms.load(Ordering::Relaxed)),

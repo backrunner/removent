@@ -586,7 +586,12 @@ struct SessionView: View {
                 }
                 LabeledContent(L("Click", "单击"), value: L("Tap", "轻点"))
                 LabeledContent(L("Right-click", "右键"), value: L("Two-finger tap", "双指轻点"))
-                LabeledContent(L("Drag", "拖动"), value: L("Touch and hold, then move", "长按后移动"))
+                LabeledContent(
+                    L("Drag", "拖动"),
+                    value: effectiveTouchMode == .trackpad
+                        ? L("Touch and hold, or tap twice and drag", "长按后移动，或轻点两次按住拖动")
+                        : L("Touch and hold, then move", "长按后移动")
+                )
                 LabeledContent(L("Scroll computer", "滚动电脑页面"), value: L("Two-finger swipe", "双指滑动"))
                 LabeledContent(L("Zoom", "缩放"), value: L("Pinch", "双指捏合"))
                 LabeledContent(L("Pan zoomed picture", "平移放大画面"), value: effectiveTouchMode == .direct ? L("One-finger swipe", "单指滑动") : L("Three-finger swipe", "三指滑动"))

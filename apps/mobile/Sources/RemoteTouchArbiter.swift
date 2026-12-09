@@ -34,19 +34,26 @@ enum TouchArbiterAction: Equatable {
 /// remote scroll events, and lifting one finger early never jerks the cursor.
 struct RemoteTouchArbiter {
     enum Phase: Equatable {
-        case idle, singleUndecided, singlePan(committed: Bool), singleDrag
+        case idle, singleUndecided, tapDragPending, singlePan(committed: Bool), singleDrag
         case twoUndecided, twoScroll, twoZoom, threePan, absorbingLift
     }
 
-    static let longPressDuration: TimeInterval = 0.35
-    static let tapMaxDuration: TimeInterval = 0.35
-    static let singlePanStartDistance: CGFloat = 6
-    static let singlePanStartTravel: CGFloat = 8
+    static let longPressDuration: TimeInterval = 0.24
+    static let tapDragHoldDuration: TimeInterval = 0.18
+    static let tapMaxDuration: TimeInterval = 0.26
+    static let tapDragMaxGap: TimeInterval = 0.18
+    static let tapDragMaxDistance: CGFloat = 28
+    static let tapDragStartDistance: CGFloat = 4
+    static let rapidTapCommitWindow: TimeInterval = 0.40
+    static let singlePanStartDistance: CGFloat = 8
     static let singleGraceDuration: TimeInterval = 0.14
     static let singleGraceTravel: CGFloat = 26
     static let twoTapMaxPan: CGFloat = 12
     static let twoTapMaxSpanDelta: CGFloat = 14
     static let zoomMinBaselineSpan: CGFloat = 32
+
+    var allowsTapDrag = false
+    var allowsDragHandoff = false
 
     private(set) var phase: Phase = .idle
     private var sessionStart: TimeInterval = 0
@@ -56,6 +63,17 @@ struct RemoteTouchArbiter {
     private var singleStart = CGPoint.zero
     private var singleLast = CGPoint.zero
     private var singleTravel: CGFloat = 0
+    private var dragTouchLocations: [ObjectIdentifier: CGPoint] = [:]
+
+    private struct PendingTap: Equatable {
+        let location: CGPoint
+        let liftedAt: TimeInterval
+    }
+
+    // Persists across per-touch resets so a quick second touch can turn a tap into a clean
+    // single-click drag (without emitting a phantom pre-click or double-click clickState).
+    private var pendingTap: PendingTap?
+    private var lastCommittedTapTime: TimeInterval?
 
     private var twoIDA: ObjectIdentifier?
     private var twoIDB: ObjectIdentifier?
@@ -72,15 +90,45 @@ struct RemoteTouchArbiter {
 
     private var threeLastCentroid = CGPoint.zero
 
-    var needsLongPressTimer: Bool { phase == .singleUndecided }
+    var longPressDelay: TimeInterval? {
+        switch phase {
+        case .singleUndecided: Self.longPressDuration
+        case .tapDragPending: Self.tapDragHoldDuration
+        default: nil
+        }
+    }
+
+    var pendingTapDelay: TimeInterval? {
+        phase == .idle && pendingTap != nil ? Self.tapDragMaxGap : nil
+    }
 
     mutating func reset() {
         phase = .idle; sessionStart = 0; maxTouches = 0
         singleTouchID = nil; singleStart = .zero; singleLast = .zero; singleTravel = 0
+        dragTouchLocations.removeAll()
         twoIDA = nil; twoIDB = nil; twoStartA = .zero; twoStartB = .zero
         twoStartCentroid = .zero; twoStartSpan = 0; twoLastCentroid = .zero
         twoStartTime = 0; maxTwoPan = 0; maxTwoSpanDelta = 0
         allowRightTap = false; zoomLockSpan = 1; threeLastCentroid = .zero
+    }
+
+    mutating func clearTapHistory() {
+        pendingTap = nil
+        lastCommittedTapTime = nil
+    }
+
+    mutating func pendingTapFired(at now: TimeInterval) -> [TouchArbiterAction] {
+        guard phase == .idle, let pending = pendingTap else { return [] }
+        pendingTap = nil
+        lastCommittedTapTime = now
+        return [.tap(location: pending.location)]
+    }
+
+    private mutating func flushPendingTap(at now: TimeInterval) -> [TouchArbiterAction] {
+        guard let pending = pendingTap else { return [] }
+        pendingTap = nil
+        lastCommittedTapTime = now
+        return [.tap(location: pending.location)]
     }
 
     mutating func touchesBegan(active: [TouchPointSample], at now: TimeInterval) -> [TouchArbiterAction] {
@@ -88,19 +136,38 @@ struct RemoteTouchArbiter {
         if phase == .idle {
             sessionStart = now
             maxTouches = active.count
-            if active.count == 1 { beginSingleUndecided(active[0]) }
-            else if active.count == 2 { beginTwoUndecided(active[0], active[1], at: now, allowRightTap: true) }
-            else { beginThreePan(active) }
-            return []
+            if active.count == 1 {
+                if allowsTapDrag,
+                   let pending = pendingTap,
+                   now >= pending.liftedAt,
+                   (now - pending.liftedAt) <= Self.tapDragMaxGap,
+                   Self.distance(active[0].location, pending.location) <= Self.tapDragMaxDistance {
+                    beginTapDragPending(active[0])
+                    return []
+                }
+                let flushed = flushPendingTap(at: now)
+                beginSingleUndecided(active[0])
+                return flushed
+            } else if active.count == 2 {
+                let flushed = flushPendingTap(at: now)
+                beginTwoUndecided(active[0], active[1], at: now, allowRightTap: true)
+                return flushed
+            } else {
+                let flushed = flushPendingTap(at: now)
+                beginThreePan(active)
+                return flushed
+            }
         }
 
         maxTouches = max(maxTouches, active.count)
         switch phase {
-        case .singleUndecided:
+        case .singleUndecided, .tapDragPending:
+            let flushed = flushPendingTap(at: now)
             if active.count == 2 { beginTwoUndecided(active[0], active[1], at: now, allowRightTap: true) }
             else if active.count >= 3 { beginThreePan(active) }
-            return []
+            return flushed
         case .singlePan(let committed):
+            clearTapHistory()
             let inGrace = !committed
                 && (now - sessionStart <= Self.singleGraceDuration)
                 && (singleTravel <= Self.singleGraceTravel)
@@ -113,7 +180,14 @@ struct RemoteTouchArbiter {
                 return [closeAction]
             }
             return []
-        case .singleDrag, .absorbingLift, .idle:
+        case .singleDrag:
+            if allowsDragHandoff {
+                for sample in active where dragTouchLocations[sample.id] == nil {
+                    dragTouchLocations[sample.id] = sample.location
+                }
+            }
+            return []
+        case .absorbingLift, .idle:
             return []
         case .twoUndecided:
             if active.count >= 3 { beginThreePan(active) }
@@ -146,11 +220,28 @@ struct RemoteTouchArbiter {
             let delta = CGPoint(x: sample.location.x - singleLast.x, y: sample.location.y - singleLast.y)
             singleLast = sample.location
             singleTravel += hypot(delta.x, delta.y)
+            // Use net displacement rather than cumulative 120Hz micro-jitter so holding
+            // a finger still reliably engages long-press drag without aborting into pan.
             let disp = hypot(sample.location.x - singleStart.x, sample.location.y - singleStart.y)
-            if disp >= Self.singlePanStartDistance || singleTravel >= Self.singlePanStartTravel {
+            if disp >= Self.singlePanStartDistance {
                 phase = .singlePan(committed: false)
+                clearTapHistory()
                 let initialDelta = CGPoint(x: sample.location.x - singleStart.x, y: sample.location.y - singleStart.y)
                 return [.cursorPanBegan, .cursorPanChanged(delta: initialDelta, location: sample.location)]
+            }
+            return []
+        case .tapDragPending:
+            guard let sample = matchSingleTouch(in: active) else { return [] }
+            let delta = CGPoint(x: sample.location.x - singleLast.x, y: sample.location.y - singleLast.y)
+            singleLast = sample.location
+            singleTravel += hypot(delta.x, delta.y)
+            let disp = hypot(sample.location.x - singleStart.x, sample.location.y - singleStart.y)
+            if disp >= Self.tapDragStartDistance {
+                phase = .singleDrag
+                clearTapHistory()
+                dragTouchLocations = [sample.id: sample.location]
+                let initialDelta = CGPoint(x: sample.location.x - singleStart.x, y: sample.location.y - singleStart.y)
+                return [.dragBegan(location: singleStart), .dragChanged(delta: initialDelta, location: sample.location)]
             }
             return []
         case .singlePan(let committed):
@@ -164,10 +255,33 @@ struct RemoteTouchArbiter {
             phase = .singlePan(committed: nowCommitted)
             return delta == .zero ? [] : [.cursorPanChanged(delta: delta, location: sample.location)]
         case .singleDrag:
+            if allowsDragHandoff && active.count > 1 {
+                var bestDelta = CGPoint.zero
+                var bestDistSq: CGFloat = 0
+                var updated: [ObjectIdentifier: CGPoint] = [:]
+                for sample in active {
+                    if let prev = dragTouchLocations[sample.id] {
+                        let dx = sample.location.x - prev.x
+                        let dy = sample.location.y - prev.y
+                        let distSq = dx * dx + dy * dy
+                        if distSq > bestDistSq {
+                            bestDistSq = distSq
+                            bestDelta = CGPoint(x: dx, y: dy)
+                        }
+                    }
+                    updated[sample.id] = sample.location
+                }
+                dragTouchLocations = updated
+                if let primary = matchSingleTouch(in: active) {
+                    singleLast = primary.location
+                }
+                return bestDelta == .zero ? [] : [.dragChanged(delta: bestDelta, location: singleLast)]
+            }
             guard let sample = matchSingleTouch(in: active) else { return [] }
             let delta = CGPoint(x: sample.location.x - singleLast.x, y: sample.location.y - singleLast.y)
             singleLast = sample.location
-            return [.dragChanged(delta: delta, location: sample.location)]
+            dragTouchLocations = [sample.id: sample.location]
+            return delta == .zero ? [] : [.dragChanged(delta: delta, location: sample.location)]
         case .twoUndecided:
             guard active.count == 2, let (a, b) = matchTwoTouches(in: active) else { return [] }
             return evaluateTwoFingerUndecided(a: a, b: b, zoomScale: zoomScale, minZoom: minZoom, maxZoom: maxZoom)
@@ -193,9 +307,13 @@ struct RemoteTouchArbiter {
     }
 
     mutating func longPressFired() -> [TouchArbiterAction] {
-        guard phase == .singleUndecided else { return [] }
+        guard phase == .singleUndecided || phase == .tapDragPending else { return [] }
         phase = .singleDrag
-        return [.dragBegan(location: singleLast)]
+        clearTapHistory()
+        if let id = singleTouchID {
+            dragTouchLocations = [id: singleLast]
+        }
+        return [.dragBegan(location: singleStart)]
     }
 
     mutating func touchesEnded(remaining: [TouchPointSample], at now: TimeInterval) -> [TouchArbiterAction] {
@@ -207,14 +325,58 @@ struct RemoteTouchArbiter {
             let location = singleStart
             let isTap = maxTouches == 1 && (now - sessionStart) < Self.tapMaxDuration
             reset()
-            return isTap ? [.tap(location: location)] : []
+            guard isTap else {
+                clearTapHistory()
+                return []
+            }
+            let followsRecentTap = lastCommittedTapTime.map { now >= $0 && (now - $0) <= Self.rapidTapCommitWindow } ?? false
+            if allowsTapDrag && !followsRecentTap {
+                pendingTap = PendingTap(location: location, liftedAt: now)
+                return []
+            }
+            pendingTap = nil
+            lastCommittedTapTime = now
+            return [.tap(location: location)]
+        case .tapDragPending:
+            guard remaining.isEmpty else { return [] }
+            let location = singleStart
+            let isTap = maxTouches == 1 && (now - sessionStart) < Self.tapMaxDuration
+            let firstTap = pendingTap
+            pendingTap = nil
+            reset()
+            var actions: [TouchArbiterAction] = []
+            if let firstTap {
+                actions.append(.tap(location: firstTap.location))
+            }
+            if isTap {
+                actions.append(.tap(location: location))
+                lastCommittedTapTime = now
+            } else if firstTap != nil {
+                lastCommittedTapTime = now
+            }
+            return actions
         case .singlePan:
             guard remaining.isEmpty || matchSingleTouch(in: remaining) == nil else { return [] }
             if remaining.isEmpty { reset() } else { phase = .absorbingLift }
             return [.cursorPanEnded]
         case .singleDrag:
+            if allowsDragHandoff {
+                var updated: [ObjectIdentifier: CGPoint] = [:]
+                for sample in remaining {
+                    updated[sample.id] = sample.location
+                }
+                dragTouchLocations = updated
+                if let next = remaining.first {
+                    if matchSingleTouch(in: remaining) == nil {
+                        singleTouchID = next.id
+                        singleLast = next.location
+                    }
+                    return []
+                }
+            }
             guard remaining.isEmpty || matchSingleTouch(in: remaining) == nil else { return [] }
             let endLocation = singleLast
+            clearTapHistory()
             if remaining.isEmpty { reset() } else { phase = .absorbingLift }
             return [.dragEnded(location: endLocation)]
         case .twoUndecided:
@@ -259,14 +421,23 @@ struct RemoteTouchArbiter {
         case .twoScroll: actions = [.scrollEnded]
         case .twoZoom: actions = [.zoomEnded]
         case .threePan: actions = [.viewportPanEnded]
-        case .idle, .singleUndecided, .twoUndecided, .absorbingLift: actions = []
+        case .idle, .singleUndecided, .tapDragPending, .twoUndecided, .absorbingLift: actions = []
         }
+        clearTapHistory()
         reset()
         return actions
     }
 
     private mutating func beginSingleUndecided(_ sample: TouchPointSample) {
         phase = .singleUndecided
+        singleTouchID = sample.id
+        singleStart = sample.location
+        singleLast = sample.location
+        singleTravel = 0
+    }
+
+    private mutating func beginTapDragPending(_ sample: TouchPointSample) {
+        phase = .tapDragPending
         singleTouchID = sample.id
         singleStart = sample.location
         singleLast = sample.location
@@ -354,8 +525,8 @@ struct RemoteTouchArbiter {
     }
 
     private func matchSingleTouch(in active: [TouchPointSample]) -> TouchPointSample? {
-        if let id = singleTouchID, let match = active.first(where: { $0.id == id }) { return match }
-        return active.first
+        guard let id = singleTouchID else { return active.first }
+        return active.first(where: { $0.id == id })
     }
 
     private func matchTwoTouches(in active: [TouchPointSample]) -> (CGPoint, CGPoint)? {
@@ -379,124 +550,5 @@ struct RemoteTouchArbiter {
         var x: CGFloat = 0, y: CGFloat = 0
         for s in samples { x += s.location.x; y += s.location.y }
         return CGPoint(x: x / CGFloat(samples.count), y: y / CGFloat(samples.count))
-    }
-}
-
-/// Single UIKit direct-touch gesture recognizer backed by `RemoteTouchArbiter`.
-@MainActor
-final class RemoteTouchGestureRecognizer: UIGestureRecognizer {
-    var zoomMetricsProvider: (() -> (current: CGFloat, min: CGFloat, max: CGFloat))?
-    var onActions: (([TouchArbiterAction]) -> Void)?
-
-    private var arbiter = RemoteTouchArbiter()
-    private var trackedTouches: [ObjectIdentifier: UITouch] = [:]
-    private var longPressWorkItem: DispatchWorkItem?
-    private weak var coordinateSpaceView: UIView?
-
-    init(coordinateSpaceView: UIView) {
-        self.coordinateSpaceView = coordinateSpaceView
-        super.init(target: nil, action: nil)
-        allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        cancelsTouchesInView = false
-        delaysTouchesBegan = false
-        delaysTouchesEnded = false
-    }
-
-    func cancelActiveGesture() {
-        cancelLongPressTimer()
-        let actions = arbiter.cancel()
-        trackedTouches.removeAll()
-        if !actions.isEmpty { onActions?(actions) }
-        if state == .began || state == .changed { state = .cancelled }
-        else if state == .possible { state = .failed }
-    }
-
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        super.touchesBegan(touches, with: event)
-        trackedTouches = trackedTouches.filter { $0.value.phase != .ended && $0.value.phase != .cancelled }
-        for touch in touches where touch.type == .direct {
-            trackedTouches[ObjectIdentifier(touch)] = touch
-        }
-        let actions = arbiter.touchesBegan(active: currentSamples(), at: CACurrentMediaTime())
-        syncLongPressTimer()
-        emit(actions)
-    }
-
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        super.touchesMoved(touches, with: event)
-        let metrics = zoomMetricsProvider?() ?? (current: 1, min: 1, max: 4)
-        let actions = arbiter.touchesMoved(
-            active: currentSamples(),
-            at: CACurrentMediaTime(),
-            zoomScale: metrics.current,
-            minZoom: metrics.min,
-            maxZoom: metrics.max
-        )
-        syncLongPressTimer()
-        emit(actions)
-    }
-
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-        super.touchesEnded(touches, with: event)
-        for touch in touches { trackedTouches.removeValue(forKey: ObjectIdentifier(touch)) }
-        let actions = arbiter.touchesEnded(remaining: currentSamples(), at: CACurrentMediaTime())
-        syncLongPressTimer()
-        emit(actions)
-        if trackedTouches.isEmpty {
-            if state == .began || state == .changed || !actions.isEmpty { state = .ended }
-            else if state == .possible { state = .failed }
-        }
-    }
-
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
-        super.touchesCancelled(touches, with: event)
-        cancelLongPressTimer()
-        trackedTouches.removeAll()
-        let actions = arbiter.cancel()
-        if !actions.isEmpty { onActions?(actions) }
-        if state == .began || state == .changed { state = .cancelled }
-        else if state == .possible { state = .failed }
-    }
-
-    override func reset() {
-        super.reset()
-        cancelLongPressTimer()
-        trackedTouches.removeAll()
-        arbiter.reset()
-    }
-
-    private func currentSamples() -> [TouchPointSample] {
-        let hostView = coordinateSpaceView ?? view
-        return trackedTouches.values
-            .filter { $0.phase != .ended && $0.phase != .cancelled }
-            .map { TouchPointSample(id: ObjectIdentifier($0), location: $0.location(in: hostView)) }
-    }
-
-    private func syncLongPressTimer() {
-        if arbiter.needsLongPressTimer {
-            guard longPressWorkItem == nil else { return }
-            let item = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                self.longPressWorkItem = nil
-                self.emit(self.arbiter.longPressFired())
-            }
-            longPressWorkItem = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + RemoteTouchArbiter.longPressDuration, execute: item)
-        } else {
-            cancelLongPressTimer()
-        }
-    }
-
-    private func cancelLongPressTimer() {
-        longPressWorkItem?.cancel()
-        longPressWorkItem = nil
-    }
-
-    private func emit(_ actions: [TouchArbiterAction]) {
-        if arbiter.phase != .idle && arbiter.phase != .singleUndecided && arbiter.phase != .twoUndecided {
-            if state == .possible { state = .began }
-            else if state == .began || state == .changed { state = .changed }
-        }
-        if !actions.isEmpty { onActions?(actions) }
     }
 }

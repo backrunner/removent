@@ -19,6 +19,8 @@ final class ConnectionTests: XCTestCase {
         XCTAssertTrue(sni.isHittable)
         XCTAssertFalse(app.textFields["hostFingerprint"].exists)
         let verify = app.switches["verifyRelayCertificate"]
+        for _ in 0..<4 where !verify.isHittable { app.swipeUp() }
+        XCTAssertTrue(verify.isHittable)
         XCTAssertEqual(verify.value as? String, "1")
         capture(app, "Relay SNI with optional certificate verification")
         verify.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
@@ -665,6 +667,51 @@ final class ConnectionTests: XCTestCase {
         app.buttons["addConnection"].tap()
         capture(app, "Connection Chinese")
         XCTAssertTrue(app.buttons["取消"].isHittable)
+    }
+
+    func testConnectionFormKeyboardKeepsConnectButtonAlignedAndUnobstructed() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        app.buttons["addConnection"].tap()
+        let host = app.textFields["connectionHost"]
+        let connect = app.buttons["connectButton"]
+        let dismiss = app.buttons["dismissKeyboard"]
+        XCTAssertTrue(host.waitForExistence(timeout: 5))
+        XCTAssertTrue(connect.waitForExistence(timeout: 5))
+        XCTAssertFalse(dismiss.exists)
+        let initialConnectFrame = connect.frame
+
+        func assertAlignedWithKeyboard() {
+            XCTAssertTrue(dismiss.waitForExistence(timeout: 5))
+            XCTAssertTrue(connect.isHittable)
+            XCTAssertTrue(dismiss.isHittable)
+            let connectFrame = connect.frame
+            let dismissFrame = dismiss.frame
+            XCTAssertEqual(connectFrame.midY, dismissFrame.midY, accuracy: 4, "Connect and dismiss buttons must align on one row")
+            XCTAssertTrue(connectFrame.intersection(dismissFrame).isEmpty, "Dismiss button must not overlap Connect button")
+            XCTAssertLessThan(connectFrame.maxX, dismissFrame.minX, "Dismiss button must sit to the right of Connect")
+            let keyboard = app.keyboards.firstMatch
+            if keyboard.exists && keyboard.frame.minY < app.frame.maxY - 20 {
+                XCTAssertLessThanOrEqual(connectFrame.maxY, keyboard.frame.minY + 1, "Connect button must stay above the keyboard")
+                XCTAssertLessThanOrEqual(dismissFrame.maxY, keyboard.frame.minY + 1, "Dismiss button must stay above the keyboard")
+            }
+        }
+
+        host.tap()
+        assertAlignedWithKeyboard()
+        host.typeText("192.168.1.10")
+        let port = app.textFields["connectionPort"]
+        if port.isHittable {
+            port.tap()
+            assertAlignedWithKeyboard()
+        }
+        capture(app, "Connection form with keyboard open")
+        dismiss.tap()
+        XCTAssertTrue(dismiss.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(connect.frame.width, initialConnectFrame.width, accuracy: 2)
+        XCTAssertEqual(connect.frame.midY, initialConnectFrame.midY, accuracy: 2)
+        app.buttons["取消"].tap()
     }
 
     private func showControls(_ app: XCUIApplication) {

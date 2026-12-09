@@ -1,51 +1,5 @@
-import SwiftUI
 import UIKit
 import CoreVideo
-
-struct RemoteCanvas: UIViewRepresentable {
-    let model: ControllerModel
-    @Binding var keyboard: Bool
-    @Binding var modifiers: Int
-    var touchMode: TouchMode = .direct
-    var fitRequest = 0
-    var typingViewport: CGRect?
-    var keyboardFocusAllowed = true
-    var onWindowSizeChange: (CGSize) -> Void = { _ in }
-    var onKeyboardFrameChange: (CGRect) -> Void = { _ in }
-    func makeUIView(context: Context) -> CanvasView {
-        let view = CanvasView()
-        view.model = model
-        return view
-    }
-    func updateUIView(_ view: CanvasView, context: Context) {
-        view.setConnected(model.ready)
-        view.hostOS = model.hostOS
-        view.modifiers = modifiers
-        view.touchMode = touchMode
-        view.fitRequest = fitRequest
-        view.typingViewport = typingViewport
-        view.onWindowSizeChange = onWindowSizeChange
-        view.onKeyboardFrameChange = onKeyboardFrameChange
-        view.keyboard.additionalModifiers = modifiers
-        view.keyboard.dismiss = { keyboard = false }
-        view.keyboard.wantsKeyboard = keyboard && model.ready && keyboardFocusAllowed
-        if view.keyboard.wantsKeyboard && !view.keyboard.isFirstResponder && view.window?.isKeyWindow == true {
-            view.keyboard.becomeFirstResponder()
-        }
-        if !view.keyboard.wantsKeyboard && view.keyboard.isFirstResponder { _ = view.keyboard.resignFirstResponder() }
-        model.onFrame = { [weak view] image in view?.show(image) }
-        model.onSurface = { [weak view] surface, pts, generation in view?.show(surface, pts:pts, generation:generation) }
-        model.onCursor = { [weak view] update in view?.applyCursor(update) }
-    }
-    static func dismantleUIView(_ uiView: CanvasView, coordinator: ()) {
-        uiView.onWindowSizeChange = nil
-        uiView.onKeyboardFrameChange = nil
-        _ = uiView.keyboard.resignFirstResponder()
-        uiView.model?.onFrame = nil
-        uiView.model?.onSurface = nil
-        uiView.model?.onCursor = nil
-    }
-}
 
 /// Coordinates are always measured in the image view's unzoomed coordinate space.
 /// Pinch zoom and three-finger pan are local; two-finger pan scrolls the remote.
@@ -87,6 +41,8 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
     private var centerBeforeTyping: CGPoint?
     private var fitsTypingArea = false
     private let cursor = UIImageView()
+    private let dragRing = UIView()
+    private let dragFeedback = UIImpactFeedbackGenerator(style: .light)
     private(set) var cursorAppearance = RemoteCursorRenderer.defaultCursor(for: .macOS)
     private var usingDynamicCursor = false
     private var remoteCursorHidden = false
@@ -117,6 +73,7 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
             savedCursorBeforePan = nil; savedOffsetBeforePan = nil
             lastClick = nil; centerBeforeTyping = nil; fitsTypingArea = false
             cursorPosition = CGPoint(x: 0.5, y: 0.5); cursor.isHidden = true
+            setDragRingVisible(false, animated: false)
             usingDynamicCursor = false; remoteCursorHidden = false
             applyDefaultCursor()
             image.image = nil; remoteSize = .zero
@@ -150,7 +107,23 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         nativeOverlay.imageView = image
         nativeOverlay.model = model
         addSubview(nativeOverlay)
+        dragRing.bounds = CGRect(x: 0, y: 0, width: 22, height: 22)
+        dragRing.layer.cornerRadius = 11
+        dragRing.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.18)
+        dragRing.layer.borderColor = UIColor.systemBlue.withAlphaComponent(0.78).cgColor
+        dragRing.layer.borderWidth = 1.5
+        dragRing.layer.shadowColor = UIColor.black.cgColor
+        dragRing.layer.shadowOpacity = 0.25
+        dragRing.layer.shadowOffset = .zero
+        dragRing.layer.shadowRadius = 2
+        dragRing.isUserInteractionEnabled = false
+        dragRing.isAccessibilityElement = false
+        dragRing.isHidden = true
+        dragRing.alpha = 0
+        addSubview(dragRing)
         cursor.contentMode = .scaleToFill
+        cursor.layer.minificationFilter = .linear
+        cursor.layer.magnificationFilter = .linear
         cursor.isUserInteractionEnabled = false
         cursor.isAccessibilityElement = false
         applyDefaultCursor()
@@ -183,6 +156,17 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         touchGesture.zoomMetricsProvider = { [weak self] in
             guard let self else { return (1, 1, 4) }
             return (self.scroll.zoomScale, self.scroll.minimumZoomScale, self.scroll.maximumZoomScale)
+        }
+        touchGesture.interactionConfigProvider = { [weak self] in
+            guard let self else { return (false, false) }
+            let isTrackpad = self.touchMode == .trackpad
+            return (
+                allowsTapDrag: isTrackpad,
+                allowsDragHandoff: isTrackpad
+            )
+        }
+        touchGesture.onPrepareDragHaptic = { [weak self] in
+            self?.dragFeedback.prepare()
         }
         touchGesture.onActions = { [weak self] actions in
             self?.handleTouchActions(actions)
@@ -229,7 +213,7 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
     private func layoutViewport() {
         guard !bounds.isEmpty else { return }
         let viewport = typingViewport.map { bounds.intersection($0) } ?? bounds
-        guard !viewport.isEmpty else { scroll.isHidden = true; cursor.isHidden = true; return }
+        guard !viewport.isEmpty else { scroll.isHidden = true; cursor.isHidden = true; dragRing.isHidden = true; return }
         scroll.isHidden = false
         let resized = lastCanvasSize != bounds.size
         guard resized || scroll.frame != viewport || (centerBeforeTyping != nil) != (typingViewport != nil) else { return }
@@ -366,27 +350,94 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         cursor.image = cursorAppearance.image
         updateCursor()
     }
+    /// Scale the cursor proportionally to the rendered desktop so pointers stay
+    /// crisp and natural on compact phone viewports while matching native desktop
+    /// size on tablets and zoomed views.
+    static func cursorDisplayScale(imageSize: CGSize) -> CGFloat {
+        guard imageSize.width > 0, imageSize.height > 0 else { return 1.0 }
+        let desktopBasis = 0.75 * sqrt(imageSize.width * imageSize.height)
+        return min(1.0, max(0.58, desktopBasis / 600.0))
+    }
+    var renderedCursorFrame: CGRect { cursor.frame }
     private func updateCursor() {
+        updateDragRingPosition()
         cursor.isHidden = !connected || touchMode != .trackpad || remoteSize == .zero || remoteCursorHidden
         guard !cursor.isHidden else { return }
         let tip = image.convert(CGPoint(x: cursorPosition.x * image.bounds.width,
                                         y: cursorPosition.y * image.bounds.height), to: self)
         cursor.isHidden = !scroll.frame.contains(tip) || scroll.isHidden
+        let scale = Self.cursorDisplayScale(imageSize: image.frame.size)
         cursor.frame = CGRect(
-            x: tip.x - cursorAppearance.hotspot.x,
-            y: tip.y - cursorAppearance.hotspot.y,
-            width: cursorAppearance.size.width,
-            height: cursorAppearance.size.height
+            x: tip.x - cursorAppearance.hotspot.x * scale,
+            y: tip.y - cursorAppearance.hotspot.y * scale,
+            width: cursorAppearance.size.width * scale,
+            height: cursorAppearance.size.height * scale
         )
+    }
+    private func updateDragRingPosition() {
+        guard dragging, connected, remoteSize != .zero, !scroll.isHidden else { return }
+        let normalized: CGPoint
+        if touchMode == .trackpad {
+            normalized = cursorPosition
+        } else if let last = lastDragPoint {
+            normalized = CGPoint(x: last.x / remoteSize.width, y: last.y / remoteSize.height)
+        } else {
+            return
+        }
+        let tip = image.convert(CGPoint(x: normalized.x * image.bounds.width,
+                                        y: normalized.y * image.bounds.height), to: self)
+        dragRing.center = tip
+        if !scroll.frame.contains(tip) {
+            dragRing.isHidden = true
+        } else if dragRing.alpha > 0 {
+            dragRing.isHidden = false
+        }
+    }
+    private func setDragRingVisible(_ visible: Bool, animated: Bool) {
+        if visible {
+            let diameter: CGFloat = touchMode == .trackpad ? 22 : 52
+            if dragRing.bounds.width != diameter {
+                dragRing.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+                dragRing.layer.cornerRadius = diameter / 2
+            }
+            updateDragRingPosition()
+            dragRing.isHidden = !connected || scroll.isHidden
+            guard !dragRing.isHidden else { return }
+            if animated {
+                dragRing.transform = CGAffineTransform(scaleX: 1.2, y: 1.2)
+                UIView.animate(withDuration: 0.12, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
+                    self.dragRing.alpha = 1
+                    self.dragRing.transform = .identity
+                }
+            } else {
+                dragRing.alpha = 1
+                dragRing.transform = .identity
+            }
+        } else {
+            if animated && !dragRing.isHidden {
+                UIView.animate(withDuration: 0.12, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
+                    self.dragRing.alpha = 0
+                } completion: { _ in
+                    if !self.dragging {
+                        self.dragRing.isHidden = true
+                    }
+                }
+            } else {
+                dragRing.alpha = 0
+                dragRing.isHidden = true
+            }
+        }
     }
     private func moveCursor(by delta: CGPoint) {
         let size = image.frame.size
         guard size.width > 0, size.height > 0 else { return }
         cursorPosition.x = min(1, max(0, cursorPosition.x + delta.x / size.width))
         cursorPosition.y = min(1, max(0, cursorPosition.y + delta.y / size.height))
-        let location = image.convert(CGPoint(x: cursorPosition.x * image.bounds.width,
-                                             y: cursorPosition.y * image.bounds.height), to: scroll)
-        scroll.scrollRectToVisible(CGRect(x: location.x - 14, y: location.y - 14, width: 28, height: 28), animated: false)
+        if scroll.zoomScale > 1.01 || typingViewport != nil {
+            let location = image.convert(CGPoint(x: cursorPosition.x * image.bounds.width,
+                                                 y: cursorPosition.y * image.bounds.height), to: scroll)
+            scroll.scrollRectToVisible(CGRect(x: location.x - 20, y: location.y - 20, width: 40, height: 40), animated: false)
+        }
         updateCursor()
     }
     static func remotePoint(_ point:CGPoint, imageSize:CGSize, remoteSize:CGSize) -> CGPoint? {
@@ -441,7 +492,7 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
                 savedCursorBeforePan = nil
                 savedOffsetBeforePan = nil
             case let .dragBegan(location):
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                dragFeedback.impactOccurred()
                 let p = touchMode == .trackpad ? cursorPoint : point(at: location, clamp: false)
                 handleDrag(.began, point: p)
             case let .dragChanged(delta, location):
@@ -450,6 +501,9 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
                 }
                 let p = touchMode == .trackpad ? cursorPoint : point(at: location, clamp: dragging)
                 handleDrag(.changed, point: p)
+                if touchMode == .direct {
+                    updateDragRingPosition()
+                }
             case let .dragEnded(location):
                 let p = touchMode == .trackpad ? cursorPoint : point(at: location, clamp: dragging)
                 handleDrag(.ended, point: p)
@@ -530,6 +584,7 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         if dragging, let p = lastDragPoint { send(p, buttons: 0, action: "LeftUp") }
         dragging = false
         lastDragPoint = nil
+        setDragRingVisible(false, animated: true)
     }
     @objc private func mouseDrag(_ gesture: UILongPressGestureRecognizer) {
         handleDrag(gesture.state, point: point(gesture, clamp: dragging))
@@ -538,7 +593,12 @@ final class CanvasView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegat
         switch state {
         case .began:
             guard let p else { return }
-            dragging = true; lastDragPoint = p; send(p, buttons: 1, action: "LeftDown")
+            dragging = true; lastDragPoint = p
+            if touchMode == .direct {
+                send(p, buttons: 0, action: "Moved")
+            }
+            send(p, buttons: 1, action: "LeftDown")
+            setDragRingVisible(true, animated: true)
         case .changed:
             guard dragging, let p else { return }
             lastDragPoint = p; send(p, buttons: 1, action: "LeftDragged")

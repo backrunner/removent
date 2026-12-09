@@ -57,6 +57,8 @@ extension ControllerModel {
 
 struct NativeCredentialFields: View {
     @Binding var credentials: [NativeCredential]
+    var onFocusChange: (Bool) -> Void = { _ in }
+    @FocusState private var fieldFocused: Bool
     var body: some View {
         ForEach($credentials) { $credential in
             Section {
@@ -66,16 +68,22 @@ struct NativeCredentialFields: View {
                     if credential.mode == "system_account" {
                         TextField(L("System username", "系统用户名"), text: $credential.username)
                             .textInputAutocapitalization(.never).autocorrectionDisabled().textContentType(.username)
+                            .focused($fieldFocused)
                             .accessibilityIdentifier("nativeUsername")
                     }
                     SecureField(credential.mode == "system_account" ? L("Login password", "登录密码") : L("Access password", "访问口令"), text: $credential.password)
-                        .textContentType(.password).accessibilityIdentifier("nativePassword-\(credential.mode)")
+                        .textContentType(.password)
+                        .focused($fieldFocused)
+                        .accessibilityIdentifier("nativePassword-\(credential.mode)")
                 }
             } header: {
                 Text(credential.mode == "system_account" ? L("System account", "系统账户") : L("Access password", "访问口令"))
             } footer: {
                 Text(L("Changes apply when you save or connect. Credentials stay on this device.", "保存或连接后生效，凭据仅保存在此设备。"))
             }
+        }
+        .onChange(of: fieldFocused) { _, focused in
+            onFocusChange(focused)
         }
     }
 }

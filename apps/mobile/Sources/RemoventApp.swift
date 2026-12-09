@@ -201,138 +201,180 @@ struct ConnectionForm: View {
     var onConnect: (ConnectionDraft) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var failure: String?
     @State private var saveConnection = true
     @State private var connecting = false
     @State private var loadingCredentials = false
+    @State private var keyboardVisible = false
+    @State private var nativeCredentialFocused = false
     private enum Field: Hashable { case name, host, port, relayEndpoint, relayServerName, username, password, domain }
     @FocusState private var focused: Field?
 
     private var hasHost: Bool { !draft.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var editingField: Bool { focused != nil || nativeCredentialFocused || keyboardVisible }
+    private var compactKeyboardBar: Bool { verticalSizeClass == .compact && editingField }
     var body: some View {
         NavigationStack {
-            Form {
-                Section(L("Computer", "电脑")) {
-                    if typeSize.isAccessibilitySize {
-                        protocolPicker.pickerStyle(.menu)
-                    } else {
-                        protocolPicker.pickerStyle(.segmented)
-                    }
-                    ConnectionField(title: L("Name", "名称")) {
-                        TextField(L("Optional", "选填"), text: $draft.name)
-                            .accessibilityIdentifier("connectionName").focused($focused, equals: .name)
-                    }
-                    ConnectionField(title: draft.useRelay ? L("Room or connection code", "房间或连接码") : (draft.protocol == .removent ? L("Address or connection code", "地址或连接码") : L("Address", "地址"))) {
-                        TextField(draft.useRelay ? L("Room or code", "房间或连接码") : (draft.protocol == .removent ? L("IP, hostname or code", "IP、域名或连接码") : L("IP or hostname", "IP 或域名")), text: $draft.host)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                            .accessibilityIdentifier("connectionHost").focused($focused, equals: .host)
-                    }
-                    if !draft.useRelay && !draft.isPairingCode {
-                        ConnectionField(title: L("Port", "端口")) {
-                            TextField(L("Port", "端口"), text: $draft.port)
-                                .keyboardType(.numberPad)
-                                .accessibilityIdentifier("connectionPort").focused($focused, equals: .port)
+            VStack(spacing: 0) {
+                Form {
+                    Section(L("Computer", "电脑")) {
+                        if typeSize.isAccessibilitySize {
+                            protocolPicker.pickerStyle(.menu)
+                        } else {
+                            protocolPicker.pickerStyle(.segmented)
+                        }
+                        ConnectionField(title: L("Name", "名称")) {
+                            TextField(L("Optional", "选填"), text: $draft.name)
+                                .accessibilityIdentifier("connectionName").focused($focused, equals: .name)
+                        }
+                        ConnectionField(title: draft.useRelay ? L("Room or connection code", "房间或连接码") : (draft.protocol == .removent ? L("Address or connection code", "地址或连接码") : L("Address", "地址"))) {
+                            TextField(draft.useRelay ? L("Room or code", "房间或连接码") : (draft.protocol == .removent ? L("IP, hostname or code", "IP、域名或连接码") : L("IP or hostname", "IP 或域名")), text: $draft.host)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                                .accessibilityIdentifier("connectionHost").focused($focused, equals: .host)
+                        }
+                        if !draft.useRelay && !draft.isPairingCode {
+                            ConnectionField(title: L("Port", "端口")) {
+                                TextField(L("Port", "端口"), text: $draft.port)
+                                    .keyboardType(.numberPad)
+                                    .accessibilityIdentifier("connectionPort").focused($focused, equals: .port)
+                            }
                         }
                     }
-                }
-                if draft.protocol == .removent {
-                    Section {
-                        Picker(L("Quality ceiling", "画质上限"), selection: $draft.videoQuality) {
-                            ForEach(VideoQuality.allCases) { quality in
-                                Text(quality.title).tag(quality)
-                            }
-                        }.accessibilityIdentifier("videoQuality")
-                    }
-                    Section(L("Relay", "中继")) {
-                        Toggle(L("Connect through relay", "通过中继连接"), isOn: $draft.useRelay)
-                            .accessibilityIdentifier("useRelay")
-                        if draft.useRelay {
-                            ConnectionField(title: L("Relay address", "中继地址")) {
-                                TextField("removent://relay.example:443", text: $draft.relayEndpoint)
-                                    .focused($focused, equals: .relayEndpoint).accessibilityIdentifier("relayEndpoint")
-                                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                            }
-                            Picker(L("Transport", "传输方式"), selection: $draft.relayTransport) {
-                                Text("Cloudflare / HTTPS").tag("websocket")
-                                Text("VPS / QUIC").tag("quic")
-                            }.accessibilityIdentifier("relayTransport")
-                            ConnectionField(title: L("SNI (optional)", "SNI（选填）")) {
-                                TextField(L("Default: relay hostname", "默认使用中继域名"), text: $draft.relayServerName)
-                                    .focused($focused, equals: .relayServerName)
-                                    .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                                    .accessibilityIdentifier("relayServerName")
-                            }
-                            Toggle(L("Verify relay certificate", "验证中继证书"), isOn: $draft.verifyRelayCertificate)
-                                .accessibilityIdentifier("verifyRelayCertificate")
-                            if !draft.verifyRelayCertificate {
-                                Text(L("The connection is encrypted, but the relay's identity is not verified.", "连接仍然加密，但不验证中继的身份。"))
-                                    .font(.footnote).foregroundStyle(.secondary)
-                            }
+                    if draft.protocol == .removent {
+                        Section {
+                            Picker(L("Quality ceiling", "画质上限"), selection: $draft.videoQuality) {
+                                ForEach(VideoQuality.allCases) { quality in
+                                    Text(quality.title).tag(quality)
+                                }
+                            }.accessibilityIdentifier("videoQuality")
+                        }
+                        Section(L("Relay", "中继")) {
+                            Toggle(L("Connect through relay", "通过中继连接"), isOn: $draft.useRelay)
+                                .accessibilityIdentifier("useRelay")
+                            if draft.useRelay {
+                                ConnectionField(title: L("Relay address", "中继地址")) {
+                                    TextField("removent://relay.example:443", text: $draft.relayEndpoint)
+                                        .focused($focused, equals: .relayEndpoint).accessibilityIdentifier("relayEndpoint")
+                                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                                }
+                                Picker(L("Transport", "传输方式"), selection: $draft.relayTransport) {
+                                    Text("Cloudflare / HTTPS").tag("websocket")
+                                    Text("VPS / QUIC").tag("quic")
+                                }.accessibilityIdentifier("relayTransport")
+                                ConnectionField(title: L("SNI (optional)", "SNI（选填）")) {
+                                    TextField(L("Default: relay hostname", "默认使用中继域名"), text: $draft.relayServerName)
+                                        .focused($focused, equals: .relayServerName)
+                                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                                        .accessibilityIdentifier("relayServerName")
+                                }
+                                Toggle(L("Verify relay certificate", "验证中继证书"), isOn: $draft.verifyRelayCertificate)
+                                    .accessibilityIdentifier("verifyRelayCertificate")
+                                if !draft.verifyRelayCertificate {
+                                    Text(L("The connection is encrypted, but the relay's identity is not verified.", "连接仍然加密，但不验证中继的身份。"))
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                }
 
+                            }
                         }
                     }
-                }
-                if draft.protocol != .removent || draft.useRelay {
+                    if draft.protocol != .removent || draft.useRelay {
+                        Section {
+                            if draft.protocol != .removent {
+                                ConnectionField(title: L("Username", "用户名")) {
+                                    TextField(draft.protocol == .vnc ? L("Optional for VNC", "VNC 可选填") : L("Username", "用户名"), text: $draft.username)
+                                        .focused($focused, equals: .username)
+                                        .textInputAutocapitalization(.never).autocorrectionDisabled().textContentType(.username)
+                                }
+                            }
+                            if draft.hasSavedPassword {
+                                Toggle(L("Change saved password", "修改已保存的密码"), isOn: $draft.replaceSavedPassword)
+                                    .accessibilityIdentifier("replaceSavedPassword")
+                            }
+                            if !draft.hasSavedPassword || draft.replaceSavedPassword {
+                                ConnectionField(title: draft.useRelay ? L("Relay access password", "中继访问密码") : L("Password", "密码")) {
+                                    SecureField(draft.useRelay ? L("Optional", "选填") : L("Password", "密码"), text: $draft.password)
+                                        .focused($focused, equals: .password)
+                                        .textContentType(.password).accessibilityIdentifier("connectionPassword")
+                                }
+                            }
+                            if draft.protocol == .rdp {
+                                ConnectionField(title: L("Domain", "域")) {
+                                    TextField(L("Optional", "选填"), text: $draft.domain)
+                                        .focused($focused, equals: .domain)
+                                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                }
+                                Toggle(L("Allow untrusted certificate", "允许不受信任的证书"), isOn: $draft.allowUntrustedCertificate)
+                                    .accessibilityIdentifier("allowUntrustedCertificate")
+                            }
+                        } header: { Text(L("Authentication", "身份验证")) } footer: {
+                            Text(draft.hasSavedPassword && !draft.replaceSavedPassword
+                                ? L("The saved password is kept for this computer and account.", "将保留此电脑和账号已保存的密码。")
+                                : (draft.useRelay ? L("Provided by the relay administrator, if required.", "仅在中继要求时填写，由管理员提供。") : L("Saved credentials are stored in Keychain.", "保存的凭据存放在系统钥匙串中。")))
+                        }
+                    }
+                    NativeCredentialFields(credentials: $draft.nativeCredentials) {
+                        nativeCredentialFocused = $0
+                    }
                     Section {
-                        if draft.protocol != .removent {
-                            ConnectionField(title: L("Username", "用户名")) {
-                                TextField(draft.protocol == .vnc ? L("Optional for VNC", "VNC 可选填") : L("Username", "用户名"), text: $draft.username)
-                                    .focused($focused, equals: .username)
-                                    .textInputAutocapitalization(.never).autocorrectionDisabled().textContentType(.username)
-                            }
-                        }
-                        if draft.hasSavedPassword {
-                            Toggle(L("Change saved password", "修改已保存的密码"), isOn: $draft.replaceSavedPassword)
-                                .accessibilityIdentifier("replaceSavedPassword")
-                        }
-                        if !draft.hasSavedPassword || draft.replaceSavedPassword {
-                            ConnectionField(title: draft.useRelay ? L("Relay access password", "中继访问密码") : L("Password", "密码")) {
-                                SecureField(draft.useRelay ? L("Optional", "选填") : L("Password", "密码"), text: $draft.password)
-                                    .focused($focused, equals: .password)
-                                    .textContentType(.password).accessibilityIdentifier("connectionPassword")
-                            }
-                        }
-                        if draft.protocol == .rdp {
-                            ConnectionField(title: L("Domain", "域")) {
-                                TextField(L("Optional", "选填"), text: $draft.domain)
-                                    .focused($focused, equals: .domain)
-                                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                            }
-                            Toggle(L("Allow untrusted certificate", "允许不受信任的证书"), isOn: $draft.allowUntrustedCertificate)
-                                .accessibilityIdentifier("allowUntrustedCertificate")
-                        }
-                    } header: { Text(L("Authentication", "身份验证")) } footer: {
-                        Text(draft.hasSavedPassword && !draft.replaceSavedPassword
-                            ? L("The saved password is kept for this computer and account.", "将保留此电脑和账号已保存的密码。")
-                            : (draft.useRelay ? L("Provided by the relay administrator, if required.", "仅在中继要求时填写，由管理员提供。") : L("Saved credentials are stored in Keychain.", "保存的凭据存放在系统钥匙串中。")))
+                        Toggle(draft.isPairingCode ? L("Remember this computer", "记住此电脑") : L("Save connection", "保存连接"), isOn: $saveConnection)
+                            .accessibilityIdentifier("saveConnection")
                     }
                 }
-                NativeCredentialFields(credentials: $draft.nativeCredentials)
-                Section {
-                    Toggle(draft.isPairingCode ? L("Remember this computer", "记住此电脑") : L("Save connection", "保存连接"), isOn: $saveConnection)
-                        .accessibilityIdentifier("saveConnection")
+                .scrollDismissesKeyboard(.interactively)
+                .overlay(alignment: .bottom) {
+                    LinearGradient(
+                        colors: [
+                            Color(uiColor: .systemGroupedBackground).opacity(0),
+                            Color(uiColor: .systemGroupedBackground),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 12)
+                    .allowsHitTesting(false)
                 }
-            }
-            .modifier(MobileContentWidth())
-            .scrollDismissesKeyboard(.interactively)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+
                 VStack(spacing: 8) {
                     if let failure {
                         Label(failure, systemImage: "exclamationmark.circle")
                             .font(.footnote).foregroundStyle(.red).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
                             .accessibilityIdentifier("connectionError")
                     }
-                    Button(action: connect) {
-                        Text(L("Connect", "连接"))
-                            .frame(maxWidth: .infinity)
+                    HStack(spacing: 10) {
+                        Button(action: connect) {
+                            Text(L("Connect", "连接"))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(PrimaryActionStyle())
+                        .controlSize(compactKeyboardBar ? .regular : .large)
+                        .disabled(connecting || loadingCredentials || !hasHost)
+                        .accessibilityIdentifier("connectButton")
+                        if editingField {
+                            Button(action: dismissKeyboard) {
+                                Image(systemName: "keyboard.chevron.compact.down")
+                                    .font(.body.weight(.medium))
+                            }
+                            .buttonStyle(.glass)
+                            .controlSize(compactKeyboardBar ? .regular : .large)
+                            .accessibilityLabel(L("Done", "完成"))
+                            .accessibilityIdentifier("dismissKeyboard")
+                        }
                     }
-                    .buttonStyle(PrimaryActionStyle()).controlSize(.large)
-                    .disabled(connecting || loadingCredentials || !hasHost).accessibilityIdentifier("connectButton")
                 }
-                .padding(.horizontal, 20).padding(.vertical, 12)
-                .frame(maxWidth: 720).frame(maxWidth: .infinity)
-                .background(.bar)
+                .padding(.horizontal, 20)
+                .padding(.top, compactKeyboardBar ? 6 : 8)
+                .padding(.bottom, compactKeyboardBar ? 6 : 10)
+                .frame(maxWidth: .infinity)
+                .background(
+                    Color(uiColor: .systemGroupedBackground)
+                        .ignoresSafeArea(edges: .bottom)
+                )
             }
+            .modifier(MobileContentWidth())
             .navigationTitle(typeSize.isAccessibilitySize ? L("Connection", "连接") :
                 draft.bookmarkID == nil ? L("Add connection", "添加连接") : L("Edit connection", "编辑连接"))
             .navigationBarTitleDisplayMode(.inline)
@@ -340,12 +382,9 @@ struct ConnectionForm: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(L("Cancel", "取消"), systemImage: "xmark") { dismiss() }.labelStyle(.iconOnly)
                 }
-                ToolbarItem(placement: .keyboard) {
-                    Button(L("Done", "完成")) { focused = nil }.accessibilityIdentifier("dismissKeyboard")
-                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(L("Save", "保存"), systemImage: "checkmark") {
-                        connecting = true; focused = nil
+                        connecting = true; dismissKeyboard()
                         Task { @MainActor in
                             do {
                                 try model.validate(draft)
@@ -356,6 +395,12 @@ struct ConnectionForm: View {
                     }.labelStyle(.iconOnly).disabled(!hasHost || connecting || loadingCredentials || draft.isPairingCode)
                         .accessibilityIdentifier("saveConnectionButton")
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+                keyboardVisible = true
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                keyboardVisible = false
             }
             .onChange(of: draft.protocol) { _, proto in
                 draft.port = String(proto.port); draft.useRelay = false; draft.password = ""
@@ -393,8 +438,13 @@ struct ConnectionForm: View {
             ForEach(ConnectionProtocol.allCases) { Text($0.title).tag($0) }
         }.disabled(draft.bookmarkID != nil)
     }
+    private func dismissKeyboard() {
+        focused = nil
+        nativeCredentialFocused = false
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
     private func connect() {
-        connecting = true; focused = nil
+        connecting = true; dismissKeyboard()
         Task { @MainActor in
             do {
                 try model.validate(draft)

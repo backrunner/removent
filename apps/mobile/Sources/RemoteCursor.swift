@@ -64,10 +64,12 @@ enum RemoteCursorRenderer {
               ) else {
             return nil
         }
-        // Standard 100% DPI cursors are <= 32px; 200%/300% HiDPI cursors are 64/96px.
-        // Normalize display scale so cursors keep a consistent, natural point size across DPIs.
-        let maxDim = CGFloat(max(width, height))
-        let bitmapScale = max(1.0, maxDim <= 96 ? ceil(maxDim / 32.0) : maxDim / 32.0)
+        // Normalize both HiDPI slot dimensions (32/48/64/96px) and tightly-cropped Retina
+        // bitmaps whose visible glyph fills most of the frame without transparent padding.
+        let boxScale = max(1.0, CGFloat(max(width, height)) / 32.0)
+        let opaque = visibleExtent(width: width, height: height, rgba: rgba)
+        let visibleScale = max(1.0, CGFloat(max(opaque.width, opaque.height)) / 20.0)
+        let bitmapScale = max(boxScale, visibleScale)
         let image = UIImage(cgImage: cgImage, scale: bitmapScale, orientation: .up)
         let size = CGSize(width: CGFloat(width) / bitmapScale, height: CGFloat(height) / bitmapScale)
         let clampedX = min(max(0, hotspotX), width - 1)
@@ -76,23 +78,47 @@ enum RemoteCursorRenderer {
         return RemoteCursorAppearance(image: image, size: size, hotspot: hotspot)
     }
 
+    private static func visibleExtent(width: Int, height: Int, rgba: Data) -> (width: Int, height: Int) {
+        var minX = width
+        var minY = height
+        var maxX = -1
+        var maxY = -1
+        rgba.withUnsafeBytes { raw in
+            guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            for y in 0..<height {
+                let rowOffset = y * width * 4
+                for x in 0..<width {
+                    if bytes[rowOffset + x * 4 + 3] > 16 {
+                        if x < minX { minX = x }
+                        if x > maxX { maxX = x }
+                        if y < minY { minY = y }
+                        if y > maxY { maxY = y }
+                    }
+                }
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return (0, 0) }
+        return (maxX - minX + 1, maxY - minY + 1)
+    }
+
     private static func renderOSPointer(for os: RemoteHostOS) -> RemoteCursorAppearance {
         // Reserve clean margins for the outer stroke and drop shadow while keeping
-        // the pointer tip anchored at an exact integer hotspot.
-        let origin = CGPoint(x: 4, y: 3)
-        let canvasSize = CGSize(width: 24, height: 28)
+        // the outer visual pointer tip anchored at an exact integer hotspot.
+        let origin = CGPoint(x: 4, y: 4)
+        let canvasSize = CGSize(width: 20, height: 25)
 
         let format = UIGraphicsImageRendererFormat()
-        format.scale = max(UIScreen.main.scale, 3.0)
+        format.scale = max(UIScreen.main.scale, 4.0)
         format.opaque = false
 
         let image = UIGraphicsImageRenderer(size: canvasSize, format: format).image { ctx in
             let cg = ctx.cgContext
             cg.setAllowsAntialiasing(true)
             cg.setShouldAntialias(true)
-            cg.translateBy(x: origin.x, y: origin.y)
-
             let spec = pointerSpec(for: os)
+            // Shift the inner silhouette so the outer rim's top-left tip lands exactly on `origin`.
+            cg.translateBy(x: origin.x + spec.tipOffset.x, y: origin.y + spec.tipOffset.y)
+
             let path = spec.path
 
             // 1. Soft OS-native drop shadow + crisp outer border behind the fill
@@ -132,6 +158,7 @@ enum RemoteCursorRenderer {
 
     private struct PointerSpec {
         let path: CGPath
+        let tipOffset: CGPoint
         let fillColor: UIColor
         let strokeColor: UIColor
         let strokeWidth: CGFloat
@@ -146,91 +173,99 @@ enum RemoteCursorRenderer {
         let path = CGMutablePath()
         switch os {
         case .macOS:
-            // Classic Apple macOS pointer: black arrow with crisp white outline and angled stem.
+            // Classic Apple macOS pointer (~11.7x17.2 logical desktop px):
+            // black arrow with crisp 0.85px white outline, outer tip aligned at hotspot.
             path.move(to: CGPoint(x: 0.0, y: 0.0))
-            path.addLine(to: CGPoint(x: 0.0, y: 15.8))
-            path.addLine(to: CGPoint(x: 3.6, y: 12.4))
-            path.addLine(to: CGPoint(x: 6.4, y: 18.6))
-            path.addLine(to: CGPoint(x: 8.7, y: 17.5))
-            path.addLine(to: CGPoint(x: 6.0, y: 11.4))
-            path.addLine(to: CGPoint(x: 11.3, y: 11.4))
+            path.addLine(to: CGPoint(x: 0.0, y: 12.2))
+            path.addLine(to: CGPoint(x: 2.8, y: 9.5))
+            path.addLine(to: CGPoint(x: 5.0, y: 14.3))
+            path.addLine(to: CGPoint(x: 6.8, y: 13.5))
+            path.addLine(to: CGPoint(x: 4.7, y: 8.8))
+            path.addLine(to: CGPoint(x: 8.8, y: 8.8))
             path.closeSubpath()
             return PointerSpec(
                 path: path,
+                tipOffset: CGPoint(x: 0.85, y: 2.05),
                 fillColor: .black,
                 strokeColor: .white,
-                strokeWidth: 1.25,
+                strokeWidth: 0.85,
                 lineJoin: .miter,
                 miterLimit: 6,
-                shadowColor: UIColor.black.withAlphaComponent(0.34),
-                shadowOffset: CGSize(width: 0, height: 1.4),
-                shadowBlur: 2.0
-            )
-
-        case .windows:
-            // Classic Windows 10/11 Aero pointer: crisp white arrow with sharp black outline.
-            path.move(to: CGPoint(x: 0.0, y: 0.0))
-            path.addLine(to: CGPoint(x: 0.0, y: 16.8))
-            path.addLine(to: CGPoint(x: 3.8, y: 13.0))
-            path.addLine(to: CGPoint(x: 6.8, y: 19.4))
-            path.addLine(to: CGPoint(x: 8.9, y: 18.4))
-            path.addLine(to: CGPoint(x: 6.0, y: 12.1))
-            path.addLine(to: CGPoint(x: 11.9, y: 12.1))
-            path.closeSubpath()
-            return PointerSpec(
-                path: path,
-                fillColor: .white,
-                strokeColor: .black,
-                strokeWidth: 1.1,
-                lineJoin: .miter,
-                miterLimit: 8,
-                shadowColor: UIColor.black.withAlphaComponent(0.24),
-                shadowOffset: CGSize(width: 0.5, height: 1.4),
+                shadowColor: UIColor.black.withAlphaComponent(0.32),
+                shadowOffset: CGSize(width: 0, height: 1.0),
                 shadowBlur: 1.6
             )
 
-        case .linux:
-            // GNOME Adwaita pointer: dark arrow with slightly upturned wing and crisp white outline.
+        case .windows:
+            // Classic Windows 10/11 Aero pointer (~11.9x17.6 logical desktop px):
+            // crisp white arrow with sharp 0.8px black outline, outer tip aligned at hotspot.
             path.move(to: CGPoint(x: 0.0, y: 0.0))
-            path.addLine(to: CGPoint(x: 0.0, y: 16.5))
-            path.addLine(to: CGPoint(x: 4.3, y: 12.7))
-            path.addLine(to: CGPoint(x: 7.4, y: 18.9))
-            path.addLine(to: CGPoint(x: 9.8, y: 17.7))
-            path.addLine(to: CGPoint(x: 6.8, y: 11.7))
-            path.addLine(to: CGPoint(x: 12.3, y: 11.1))
+            path.addLine(to: CGPoint(x: 0.0, y: 12.8))
+            path.addLine(to: CGPoint(x: 2.9, y: 9.9))
+            path.addLine(to: CGPoint(x: 5.2, y: 14.8))
+            path.addLine(to: CGPoint(x: 6.8, y: 14.0))
+            path.addLine(to: CGPoint(x: 4.6, y: 9.2))
+            path.addLine(to: CGPoint(x: 9.1, y: 9.2))
             path.closeSubpath()
             return PointerSpec(
                 path: path,
-                fillColor: UIColor(white: 0.08, alpha: 1.0),
-                strokeColor: .white,
-                strokeWidth: 1.35,
-                lineJoin: .round,
-                miterLimit: 4,
-                shadowColor: UIColor.black.withAlphaComponent(0.30),
-                shadowOffset: CGSize(width: 0, height: 1.4),
-                shadowBlur: 1.8
+                tipOffset: CGPoint(x: 0.80, y: 1.95),
+                fillColor: .white,
+                strokeColor: .black,
+                strokeWidth: 0.80,
+                lineJoin: .miter,
+                miterLimit: 8,
+                shadowColor: UIColor.black.withAlphaComponent(0.24),
+                shadowOffset: CGSize(width: 0.4, height: 1.0),
+                shadowBlur: 1.4
             )
 
-        case .android:
-            // Modern Android pointer: compact black arrow with rounded white border.
+        case .linux:
+            // GNOME Adwaita pointer (~12.0x17.6 logical desktop px):
+            // dark arrow with slightly upturned wing and crisp white outline.
             path.move(to: CGPoint(x: 0.0, y: 0.0))
-            path.addLine(to: CGPoint(x: 0.0, y: 15.6))
-            path.addLine(to: CGPoint(x: 4.1, y: 11.9))
-            path.addLine(to: CGPoint(x: 7.0, y: 17.6))
-            path.addLine(to: CGPoint(x: 9.1, y: 16.6))
-            path.addLine(to: CGPoint(x: 6.3, y: 11.0))
-            path.addLine(to: CGPoint(x: 11.5, y: 10.8))
+            path.addLine(to: CGPoint(x: 0.0, y: 13.8))
+            path.addLine(to: CGPoint(x: 3.6, y: 10.6))
+            path.addLine(to: CGPoint(x: 6.2, y: 15.8))
+            path.addLine(to: CGPoint(x: 8.1, y: 14.8))
+            path.addLine(to: CGPoint(x: 5.6, y: 9.8))
+            path.addLine(to: CGPoint(x: 10.2, y: 9.3))
             path.closeSubpath()
             return PointerSpec(
                 path: path,
-                fillColor: .black,
+                tipOffset: CGPoint(x: 0.90, y: 0.90),
+                fillColor: UIColor(white: 0.08, alpha: 1.0),
                 strokeColor: .white,
-                strokeWidth: 1.4,
+                strokeWidth: 0.90,
                 lineJoin: .round,
                 miterLimit: 4,
                 shadowColor: UIColor.black.withAlphaComponent(0.28),
-                shadowOffset: CGSize(width: 0, height: 1.4),
-                shadowBlur: 1.8
+                shadowOffset: CGSize(width: 0, height: 1.0),
+                shadowBlur: 1.5
+            )
+
+        case .android:
+            // Modern Android pointer (~11.5x16.8 logical desktop px):
+            // compact black arrow with rounded white border.
+            path.move(to: CGPoint(x: 0.0, y: 0.0))
+            path.addLine(to: CGPoint(x: 0.0, y: 13.2))
+            path.addLine(to: CGPoint(x: 3.4, y: 10.1))
+            path.addLine(to: CGPoint(x: 5.9, y: 14.9))
+            path.addLine(to: CGPoint(x: 7.7, y: 14.0))
+            path.addLine(to: CGPoint(x: 5.3, y: 9.3))
+            path.addLine(to: CGPoint(x: 9.6, y: 9.1))
+            path.closeSubpath()
+            return PointerSpec(
+                path: path,
+                tipOffset: CGPoint(x: 0.95, y: 0.95),
+                fillColor: .black,
+                strokeColor: .white,
+                strokeWidth: 0.95,
+                lineJoin: .round,
+                miterLimit: 4,
+                shadowColor: UIColor.black.withAlphaComponent(0.26),
+                shadowOffset: CGSize(width: 0, height: 1.0),
+                shadowBlur: 1.5
             )
         }
     }

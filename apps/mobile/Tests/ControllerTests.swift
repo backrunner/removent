@@ -534,9 +534,10 @@ final class ControllerTests: XCTestCase {
         XCTAssertEqual(RemoteHostOS.resolve(nil, codec: "Hevc", isMobileHost: true), .android)
         XCTAssertEqual(RemoteHostOS.resolve(nil, codec: "Hevc", isMobileHost: false), .macOS)
 
-        // Render each OS default cursor and confirm valid geometry and OS-distinct fill color.
-        func sampleLuminance(_ appearance: RemoteCursorAppearance, atPoint pt: CGPoint) -> CGFloat {
-            guard let cg = appearance.image.cgImage else { return -1 }
+        // Render each OS default cursor and confirm valid geometry, exact tip alignment,
+        // and OS-distinct fill color.
+        func sampleRGBA(_ appearance: RemoteCursorAppearance, atPoint pt: CGPoint) -> (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) {
+            guard let cg = appearance.image.cgImage else { return (-1, -1, -1, -1) }
             let scale = appearance.image.scale
             let px = min(max(0, Int(round(pt.x * scale))), cg.width - 1)
             let py = min(max(0, Int(round(pt.y * scale))), cg.height - 1)
@@ -545,7 +546,27 @@ final class ControllerTests: XCTestCase {
                                 space: CGColorSpaceCreateDeviceRGB(),
                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
             ctx.draw(cg, in: CGRect(x: -px, y: -(cg.height - 1 - py), width: cg.width, height: cg.height))
-            return (0.299 * CGFloat(rgba[0]) + 0.587 * CGFloat(rgba[1]) + 0.114 * CGFloat(rgba[2])) / 255.0
+            return (CGFloat(rgba[0]) / 255.0, CGFloat(rgba[1]) / 255.0, CGFloat(rgba[2]) / 255.0, CGFloat(rgba[3]) / 255.0)
+        }
+        func sampleLuminance(_ appearance: RemoteCursorAppearance, atPoint pt: CGPoint) -> CGFloat {
+            let s = sampleRGBA(appearance, atPoint: pt)
+            return 0.299 * s.r + 0.587 * s.g + 0.114 * s.b
+        }
+        func makeCursorBitmap(width: Int, height: Int, glyphWidth: Int, glyphHeight: Int) -> Data {
+            var rgba = Data(repeating: 0, count: width * height * 4)
+            rgba.withUnsafeMutableBytes { raw in
+                guard let bytes = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                for y in 0..<min(height, glyphHeight) {
+                    for x in 0..<min(width, glyphWidth) {
+                        let offset = (y * width + x) * 4
+                        bytes[offset] = 255
+                        bytes[offset + 1] = 255
+                        bytes[offset + 2] = 255
+                        bytes[offset + 3] = 255
+                    }
+                }
+            }
+            return rgba
         }
 
         let macCursor = RemoteCursorRenderer.defaultCursor(for: .macOS)
@@ -554,11 +575,18 @@ final class ControllerTests: XCTestCase {
         let androidCursor = RemoteCursorRenderer.defaultCursor(for: .android)
         for cursor in [macCursor, winCursor, linuxCursor, androidCursor] {
             XCTAssertGreaterThan(cursor.size.width, 16)
+            XCTAssertLessThanOrEqual(cursor.size.width, 22)
             XCTAssertGreaterThan(cursor.size.height, 16)
+            XCTAssertLessThanOrEqual(cursor.size.height, 26)
             XCTAssertGreaterThan(cursor.hotspot.x, 0)
             XCTAssertGreaterThan(cursor.hotspot.y, 0)
             XCTAssertLessThan(cursor.hotspot.x, cursor.size.width / 2)
             XCTAssertLessThan(cursor.hotspot.y, cursor.size.height / 2)
+            // Outer tip must sit right at hotspot without an oversized miter shooting above it.
+            let aboveTip = sampleRGBA(cursor, atPoint: CGPoint(x: cursor.hotspot.x, y: cursor.hotspot.y - 1.5))
+            XCTAssertLessThan(aboveTip.a, 0.25, "Cursor tip must not protrude above hotspot")
+            let atTip = sampleRGBA(cursor, atPoint: CGPoint(x: cursor.hotspot.x + 0.6, y: cursor.hotspot.y + 1.0))
+            XCTAssertGreaterThan(atTip.a, 0.5, "Cursor tip must be visible at hotspot")
         }
         // Sample inside the arrow body (offset from top-left tip hotspot):
         // macOS arrow interior is black; Windows Aero arrow interior is white.
@@ -566,25 +594,78 @@ final class ControllerTests: XCTestCase {
         XCTAssertLessThan(sampleLuminance(macCursor, atPoint: bodySample), 0.15, "macOS pointer interior must be black")
         XCTAssertGreaterThan(sampleLuminance(winCursor, atPoint: bodySample), 0.85, "Windows pointer interior must be white")
 
-        // Verify dynamic RGBA cursor bitmap scaling (1x 32px and 2x 64px HiDPI).
-        let small = try XCTUnwrap(RemoteCursorRenderer.bitmapCursor(
-            width: 32, height: 32, hotspotX: 4, hotspotY: 6, rgba: Data(repeating: 255, count: 32 * 32 * 4)
+        // Verify dynamic RGBA cursor bitmap scaling across 100%, 150%, and 200% DPI slots.
+        let dpi100 = try XCTUnwrap(RemoteCursorRenderer.bitmapCursor(
+            width: 32, height: 32, hotspotX: 4, hotspotY: 6,
+            rgba: makeCursorBitmap(width: 32, height: 32, glyphWidth: 12, glyphHeight: 19)
         ))
-        XCTAssertEqual(small.size, CGSize(width: 32, height: 32))
-        XCTAssertEqual(small.hotspot, CGPoint(x: 4, y: 6))
+        XCTAssertEqual(dpi100.size, CGSize(width: 32, height: 32))
+        XCTAssertEqual(dpi100.hotspot, CGPoint(x: 4, y: 6))
 
-        let hidpi = try XCTUnwrap(RemoteCursorRenderer.bitmapCursor(
-            width: 64, height: 64, hotspotX: 8, hotspotY: 12, rgba: Data(repeating: 255, count: 64 * 64 * 4)
+        let dpi150 = try XCTUnwrap(RemoteCursorRenderer.bitmapCursor(
+            width: 48, height: 48, hotspotX: 6, hotspotY: 9,
+            rgba: makeCursorBitmap(width: 48, height: 48, glyphWidth: 18, glyphHeight: 28)
         ))
-        XCTAssertEqual(hidpi.size, CGSize(width: 32, height: 32))
-        XCTAssertEqual(hidpi.hotspot, CGPoint(x: 4, y: 6))
+        XCTAssertEqual(dpi150.size.width, 32, accuracy: 0.01)
+        XCTAssertEqual(dpi150.size.height, 32, accuracy: 0.01)
+        XCTAssertEqual(dpi150.hotspot.x, 4, accuracy: 0.01)
+        XCTAssertEqual(dpi150.hotspot.y, 6, accuracy: 0.01)
 
-        // Verify CanvasView switches OS cursor and applies dynamic bitmap/default updates.
-        let canvas = CanvasView()
+        let dpi200 = try XCTUnwrap(RemoteCursorRenderer.bitmapCursor(
+            width: 64, height: 64, hotspotX: 8, hotspotY: 12,
+            rgba: makeCursorBitmap(width: 64, height: 64, glyphWidth: 24, glyphHeight: 38)
+        ))
+        XCTAssertEqual(dpi200.size, CGSize(width: 32, height: 32))
+        XCTAssertEqual(dpi200.hotspot, CGPoint(x: 4, y: 6))
+
+        // Tightly-cropped 2x Retina bitmaps (e.g. 24x34 macOS VNC) normalize their visible glyph
+        // down to standard desktop pointer scale instead of rendering 2x oversized.
+        let retinaCropped = try XCTUnwrap(RemoteCursorRenderer.bitmapCursor(
+            width: 24, height: 34, hotspotX: 0, hotspotY: 0,
+            rgba: Data(repeating: 255, count: 24 * 34 * 4)
+        ))
+        XCTAssertEqual(retinaCropped.size.height, 20, accuracy: 0.1)
+        XCTAssertLessThan(retinaCropped.size.width, 16)
+
+        // Small 1x cursors keep their natural size without upscaling.
+        let tiny = try XCTUnwrap(RemoteCursorRenderer.bitmapCursor(
+            width: 16, height: 16, hotspotX: 8, hotspotY: 8,
+            rgba: makeCursorBitmap(width: 16, height: 16, glyphWidth: 12, glyphHeight: 12)
+        ))
+        XCTAssertEqual(tiny.size, CGSize(width: 16, height: 16))
+        XCTAssertEqual(tiny.hotspot, CGPoint(x: 8, y: 8))
+
+        // Verify viewport-proportional cursor display scaling across phones, tablets, and zoom.
+        XCTAssertEqual(CanvasView.cursorDisplayScale(imageSize: .zero), 1.0)
+        let phonePortraitScale = CanvasView.cursorDisplayScale(imageSize: CGSize(width: 402, height: 226))
+        let phoneLandscapeScale = CanvasView.cursorDisplayScale(imageSize: CGSize(width: 715, height: 402))
+        let portraitHostScale = CanvasView.cursorDisplayScale(imageSize: CGSize(width: 402, height: 715))
+        let tabletScale = CanvasView.cursorDisplayScale(imageSize: CGSize(width: 1180, height: 664))
+        let zoomedScale = CanvasView.cursorDisplayScale(imageSize: CGSize(width: 2860, height: 1608))
+        XCTAssertEqual(phonePortraitScale, 0.58, accuracy: 0.01)
+        XCTAssertGreaterThan(phoneLandscapeScale, phonePortraitScale)
+        XCTAssertLessThan(phoneLandscapeScale, 0.75)
+        XCTAssertEqual(portraitHostScale, phoneLandscapeScale, accuracy: 0.001)
+        XCTAssertEqual(tabletScale, 1.0, accuracy: 0.001)
+        XCTAssertEqual(zoomedScale, 1.0, accuracy: 0.001)
+
+        // Verify CanvasView switches OS cursor, scales it to the rendered phone viewport,
+        // keeps the hotspot centered, and applies dynamic bitmap/default updates.
+        let canvas = CanvasView(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+        let remoteFrame = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 1920, height: 1080)).image { _ in }.cgImage)
+        canvas.touchMode = .trackpad
+        canvas.setConnected(true)
+        canvas.show(remoteFrame)
+        canvas.layoutIfNeeded()
+        XCTAssertEqual(canvas.renderedCursorFrame.width, macCursor.size.width * phonePortraitScale, accuracy: 0.2)
+        XCTAssertEqual(canvas.renderedCursorFrame.height, macCursor.size.height * phonePortraitScale, accuracy: 0.2)
+        XCTAssertEqual(canvas.renderedCursorFrame.minX + macCursor.hotspot.x * phonePortraitScale, 201, accuracy: 1)
+        XCTAssertEqual(canvas.renderedCursorFrame.minY + macCursor.hotspot.y * phonePortraitScale, 437, accuracy: 1)
+
         canvas.hostOS = .windows
         XCTAssertGreaterThan(sampleLuminance(canvas.cursorAppearance, atPoint: bodySample), 0.85)
-        canvas.applyCursor(.bitmap(width: 24, height: 24, hotspotX: 12, hotspotY: 12, rgba: Data(repeating: 255, count: 24 * 24 * 4)))
-        XCTAssertEqual(canvas.cursorAppearance.hotspot, CGPoint(x: 12, y: 12))
+        canvas.applyCursor(.bitmap(width: 16, height: 16, hotspotX: 8, hotspotY: 8, rgba: makeCursorBitmap(width: 16, height: 16, glyphWidth: 12, glyphHeight: 12)))
+        XCTAssertEqual(canvas.cursorAppearance.hotspot, CGPoint(x: 8, y: 8))
         canvas.applyCursor(.default)
         XCTAssertEqual(canvas.cursorAppearance.hotspot, winCursor.hotspot)
     }
@@ -795,6 +876,155 @@ final class ControllerTests: XCTestCase {
         )
         XCTAssertEqual(arbiter.phase, .twoScroll)
         XCTAssertTrue(scrollAtMinZoom.contains { if case .scrollBegan = $0 { return true }; return false })
+    }
+
+    func testSingleClickDragSupportsJitterImmunityTapDragAndFingerHandoff() {
+        final class Token {}
+        let tokens = [Token(), Token()]
+        let f1 = ObjectIdentifier(tokens[0]), f2 = ObjectIdentifier(tokens[1])
+        defer { _ = tokens }
+
+        // 1. 120Hz micro-jitter stays undecided even after >16pt cumulative travel, and long-press anchors at singleStart.
+        var arbiter = RemoteTouchArbiter()
+        arbiter.allowsTapDrag = true
+        arbiter.allowsDragHandoff = true
+        let start = CGPoint(x: 100, y: 200)
+        XCTAssertTrue(arbiter.touchesBegan(active: [TouchPointSample(id: f1, location: start)], at: 0).isEmpty)
+        for i in 1...12 {
+            let jitter = CGPoint(x: start.x + (i.isMultiple(of: 2) ? 2.0 : -1.5), y: start.y + (i.isMultiple(of: 2) ? -1.0 : 1.0))
+            XCTAssertTrue(arbiter.touchesMoved(active: [TouchPointSample(id: f1, location: jitter)], at: Double(i) * 0.015, zoomScale: 1.0).isEmpty)
+            XCTAssertEqual(arbiter.phase, .singleUndecided)
+        }
+        XCTAssertEqual(arbiter.longPressFired(), [.dragBegan(location: start)])
+        XCTAssertEqual(arbiter.phase, .singleDrag)
+        // First move computes delta from latest resting point (zero jump) and skips zero-delta updates.
+        let resting = CGPoint(x: start.x + 2.0, y: start.y - 1.0)
+        XCTAssertTrue(arbiter.touchesMoved(active: [TouchPointSample(id: f1, location: resting)], at: 0.25, zoomScale: 1.0).isEmpty)
+        XCTAssertEqual(
+            arbiter.touchesMoved(active: [TouchPointSample(id: f1, location: CGPoint(x: resting.x + 12, y: resting.y + 4))], at: 0.27, zoomScale: 1.0),
+            [.dragChanged(delta: CGPoint(x: 12, y: 4), location: CGPoint(x: resting.x + 12, y: resting.y + 4))]
+        )
+
+        // 2. Trackpad 2-finger drag assist, no 2x speed spike when both slide, and seamless finger relay handoff.
+        let f1Hold = CGPoint(x: resting.x + 12, y: resting.y + 4)
+        let f2Start = CGPoint(x: 240, y: 220)
+        XCTAssertTrue(arbiter.touchesBegan(
+            active: [TouchPointSample(id: f1, location: f1Hold), TouchPointSample(id: f2, location: f2Start)],
+            at: 0.30
+        ).isEmpty)
+        let f2Move1 = CGPoint(x: 265, y: 230)
+        XCTAssertEqual(
+            arbiter.touchesMoved(
+                active: [TouchPointSample(id: f1, location: f1Hold), TouchPointSample(id: f2, location: f2Move1)],
+                at: 0.32, zoomScale: 1.0
+            ),
+            [.dragChanged(delta: CGPoint(x: 25, y: 10), location: f1Hold)]
+        )
+        // Both fingers moving together use dominant delta (not summed 2x jump).
+        let f1Overlap = CGPoint(x: f1Hold.x + 6, y: f1Hold.y)
+        let f2Overlap = CGPoint(x: f2Move1.x + 10, y: f2Move1.y)
+        XCTAssertEqual(
+            arbiter.touchesMoved(
+                active: [TouchPointSample(id: f1, location: f1Overlap), TouchPointSample(id: f2, location: f2Overlap)],
+                at: 0.34, zoomScale: 1.0
+            ),
+            [.dragChanged(delta: CGPoint(x: 10, y: 0), location: f1Overlap)]
+        )
+        // Lift finger 1 while finger 2 remains: stays dragging and hands off cleanly with zero jump.
+        XCTAssertTrue(arbiter.touchesEnded(remaining: [TouchPointSample(id: f2, location: f2Overlap)], at: 0.36).isEmpty)
+        XCTAssertEqual(arbiter.phase, .singleDrag)
+        let f2AfterHandoff = CGPoint(x: f2Overlap.x + 14, y: f2Overlap.y - 6)
+        XCTAssertEqual(
+            arbiter.touchesMoved(active: [TouchPointSample(id: f2, location: f2AfterHandoff)], at: 0.38, zoomScale: 1.0),
+            [.dragChanged(delta: CGPoint(x: 14, y: -6), location: f2AfterHandoff)]
+        )
+        XCTAssertEqual(arbiter.touchesEnded(remaining: [], at: 0.40), [.dragEnded(location: f2AfterHandoff)])
+        XCTAssertEqual(arbiter.phase, .idle)
+
+        // 3. Trackpad tap-and-drag: Tap 1 defers cleanly, Tap 2 + slide cancels Tap 1 and emits a single clean drag.
+        XCTAssertTrue(arbiter.touchesBegan(active: [TouchPointSample(id: f1, location: CGPoint(x: 150, y: 150))], at: 1.0).isEmpty)
+        XCTAssertTrue(arbiter.touchesEnded(remaining: [], at: 1.06).isEmpty)
+        XCTAssertNotNil(arbiter.pendingTapDelay)
+        arbiter.reset() // Simulates UIKit reset between touches
+        XCTAssertNotNil(arbiter.pendingTapDelay)
+
+        let tap2Start = CGPoint(x: 154, y: 152)
+        XCTAssertTrue(arbiter.touchesBegan(active: [TouchPointSample(id: f1, location: tap2Start)], at: 1.15).isEmpty)
+        XCTAssertEqual(arbiter.phase, .tapDragPending)
+        XCTAssertNil(arbiter.pendingTapDelay)
+        let tap2Slide = CGPoint(x: 162, y: 152)
+        XCTAssertEqual(
+            arbiter.touchesMoved(active: [TouchPointSample(id: f1, location: tap2Slide)], at: 1.17, zoomScale: 1.0),
+            [.dragBegan(location: tap2Start), .dragChanged(delta: CGPoint(x: 8, y: 0), location: tap2Slide)]
+        )
+        XCTAssertEqual(arbiter.phase, .singleDrag)
+        XCTAssertEqual(arbiter.touchesEnded(remaining: [], at: 1.25), [.dragEnded(location: tap2Slide)])
+        XCTAssertNil(arbiter.pendingTapDelay)
+
+        // 4. Standalone tap commits on pendingTapFired; double-tap & triple-tap emit immediately on lift.
+        XCTAssertTrue(arbiter.touchesBegan(active: [TouchPointSample(id: f1, location: CGPoint(x: 80, y: 80))], at: 2.0).isEmpty)
+        XCTAssertTrue(arbiter.touchesEnded(remaining: [], at: 2.05).isEmpty)
+        arbiter.reset()
+        XCTAssertEqual(arbiter.pendingTapFired(at: 2.23), [.tap(location: CGPoint(x: 80, y: 80))])
+        XCTAssertNil(arbiter.pendingTapDelay)
+
+        // Double-click + triple-click
+        XCTAssertTrue(arbiter.touchesBegan(active: [TouchPointSample(id: f1, location: CGPoint(x: 120, y: 120))], at: 3.0).isEmpty)
+        XCTAssertTrue(arbiter.touchesEnded(remaining: [], at: 3.05).isEmpty)
+        arbiter.reset()
+        XCTAssertTrue(arbiter.touchesBegan(active: [TouchPointSample(id: f1, location: CGPoint(x: 122, y: 121))], at: 3.13).isEmpty)
+        XCTAssertEqual(
+            arbiter.touchesEnded(remaining: [], at: 3.18),
+            [.tap(location: CGPoint(x: 120, y: 120)), .tap(location: CGPoint(x: 122, y: 121))]
+        )
+        arbiter.reset()
+        XCTAssertTrue(arbiter.touchesBegan(active: [TouchPointSample(id: f1, location: CGPoint(x: 121, y: 120))], at: 3.26).isEmpty)
+        XCTAssertEqual(arbiter.touchesEnded(remaining: [], at: 3.31), [.tap(location: CGPoint(x: 121, y: 120))])
+        XCTAssertNil(arbiter.pendingTapDelay)
+
+        // 5. Distant touch or 2-finger gesture immediately flushes pending tap and does not falsely drag.
+        XCTAssertTrue(arbiter.touchesBegan(active: [TouchPointSample(id: f1, location: CGPoint(x: 100, y: 100))], at: 4.0).isEmpty)
+        XCTAssertTrue(arbiter.touchesEnded(remaining: [], at: 4.05).isEmpty)
+        arbiter.reset()
+        XCTAssertEqual(
+            arbiter.touchesBegan(active: [TouchPointSample(id: f1, location: CGPoint(x: 200, y: 100))], at: 4.12),
+            [.tap(location: CGPoint(x: 100, y: 100))]
+        )
+        XCTAssertEqual(arbiter.phase, .singleUndecided)
+        let panMove = arbiter.touchesMoved(active: [TouchPointSample(id: f1, location: CGPoint(x: 220, y: 100))], at: 4.15, zoomScale: 1.0)
+        XCTAssertEqual(arbiter.phase, .singlePan(committed: false))
+        XCTAssertTrue(panMove.contains(.cursorPanBegan))
+        _ = arbiter.touchesEnded(remaining: [], at: 4.20)
+
+        // 6. Tap-and-hold enters drag without phantom pre-click.
+        XCTAssertTrue(arbiter.touchesBegan(active: [TouchPointSample(id: f1, location: CGPoint(x: 160, y: 160))], at: 5.0).isEmpty)
+        XCTAssertTrue(arbiter.touchesEnded(remaining: [], at: 5.05).isEmpty)
+        arbiter.reset()
+        XCTAssertTrue(arbiter.touchesBegan(active: [TouchPointSample(id: f1, location: CGPoint(x: 162, y: 160))], at: 5.14).isEmpty)
+        XCTAssertEqual(arbiter.longPressFired(), [.dragBegan(location: CGPoint(x: 162, y: 160))])
+        XCTAssertEqual(arbiter.touchesEnded(remaining: [], at: 5.30), [.dragEnded(location: CGPoint(x: 162, y: 160))])
+
+        // 7. Direct touch mode keeps 0ms tap, tap-then-pan, and clean drag end when primary lifts.
+        var direct = RemoteTouchArbiter()
+        direct.allowsTapDrag = false
+        direct.allowsDragHandoff = false
+        XCTAssertTrue(direct.touchesBegan(active: [TouchPointSample(id: f1, location: CGPoint(x: 100, y: 100))], at: 0).isEmpty)
+        XCTAssertEqual(direct.touchesEnded(remaining: [], at: 0.05), [.tap(location: CGPoint(x: 100, y: 100))])
+        XCTAssertNil(direct.pendingTapDelay)
+        direct.reset()
+        XCTAssertTrue(direct.touchesBegan(active: [TouchPointSample(id: f1, location: CGPoint(x: 100, y: 100))], at: 0.12).isEmpty)
+        XCTAssertEqual(direct.phase, .singleUndecided)
+        _ = direct.touchesMoved(active: [TouchPointSample(id: f1, location: CGPoint(x: 120, y: 100))], at: 0.15, zoomScale: 2.0)
+        XCTAssertEqual(direct.phase, .singlePan(committed: false))
+        _ = direct.touchesEnded(remaining: [], at: 0.20)
+        direct.reset()
+        XCTAssertTrue(direct.touchesBegan(active: [TouchPointSample(id: f1, location: CGPoint(x: 50, y: 50))], at: 1.0).isEmpty)
+        XCTAssertEqual(direct.longPressFired(), [.dragBegan(location: CGPoint(x: 50, y: 50))])
+        XCTAssertEqual(
+            direct.touchesEnded(remaining: [TouchPointSample(id: f2, location: CGPoint(x: 200, y: 200))], at: 1.3),
+            [.dragEnded(location: CGPoint(x: 50, y: 50))]
+        )
+        XCTAssertEqual(direct.phase, .absorbingLift)
     }
 
     func testBidirectionalClipboardSyncAvoidsEchoAndHandlesBackgroundConflicts() async {

@@ -8,7 +8,7 @@ struct RemoteCanvas: UIViewRepresentable {
     var touchMode: TouchMode = .direct
     var fitRequest = 0
     var typingViewport: CGRect?
-    var keyboardFocusAllowed = true
+    var inputAllowed = true
     var onWindowSizeChange: (CGSize) -> Void = { _ in }
     var onKeyboardFrameChange: (CGRect) -> Void = { _ in }
     func makeUIView(context: Context) -> CanvasView {
@@ -21,13 +21,14 @@ struct RemoteCanvas: UIViewRepresentable {
         view.hostOS = model.hostOS
         view.modifiers = modifiers
         view.touchMode = touchMode
+        view.setInputAllowed(inputAllowed && model.ready)
         view.fitRequest = fitRequest
         view.typingViewport = typingViewport
         view.onWindowSizeChange = onWindowSizeChange
         view.onKeyboardFrameChange = onKeyboardFrameChange
         view.keyboard.additionalModifiers = modifiers
         view.keyboard.dismiss = { keyboard = false }
-        view.keyboard.wantsKeyboard = keyboard && model.ready && keyboardFocusAllowed
+        view.keyboard.wantsKeyboard = keyboard && model.ready && inputAllowed
         if view.keyboard.wantsKeyboard && !view.keyboard.isFirstResponder && view.window?.isKeyWindow == true {
             view.keyboard.becomeFirstResponder()
         }
@@ -37,6 +38,7 @@ struct RemoteCanvas: UIViewRepresentable {
         model.onCursor = { [weak view] update in view?.applyCursor(update) }
     }
     static func dismantleUIView(_ uiView: CanvasView, coordinator: ()) {
+        uiView.setInputAllowed(false)
         uiView.onWindowSizeChange = nil
         uiView.onKeyboardFrameChange = nil
         _ = uiView.keyboard.resignFirstResponder()

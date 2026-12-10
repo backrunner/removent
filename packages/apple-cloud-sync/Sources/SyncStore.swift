@@ -43,18 +43,6 @@ struct CloudSyncConnection: Decodable {
     let domain: String
     let `protocol`: String
     let relay: Relay?
-    func summary(relayLabel: String, relayIDLabel: String, hostIDLabel: String) -> String {
-        let address = port == 0 ? host : "\(host.contains(":") ? "[\(host)]" : host):\(port)"
-        var parts = ["\(name.isEmpty ? host : name) · \(`protocol`.uppercased()) · \(address)"]
-        if !username.isEmpty { parts.append(domain.isEmpty ? username : domain + "/" + username) }
-        if let relay {
-            parts.append("\(relayLabel): \(relay.endpoint) · \(relay.transport.uppercased())")
-            func short(_ value: String) -> String { value.count > 24 ? String(value.prefix(12)) + "…" + String(value.suffix(8)) : value }
-            if !relay.server_fingerprint.isEmpty { parts.append("\(relayIDLabel): \(short(relay.server_fingerprint))") }
-            parts.append("\(hostIDLabel): \(short(relay.host_fingerprint))")
-        }
-        return parts.joined(separator: "\n")
-    }
 }
 
 @MainActor

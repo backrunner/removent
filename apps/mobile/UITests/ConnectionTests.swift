@@ -30,7 +30,7 @@ final class ConnectionTests: XCTestCase {
         let password = app.secureTextFields["connectionPassword"]
         for _ in 0..<4 where !password.isHittable { app.swipeUp() }
         XCTAssertTrue(password.isHittable)
-        XCTAssertTrue(app.staticTexts["Relay access password"].exists)
+        XCTAssertEqual(password.label, "Relay access password")
         XCTAssertFalse(app.staticTexts["Controller token"].exists)
         XCTAssertFalse(app.textFields["hostFingerprint"].exists)
         capture(app, "Relay SNI and access password without fingerprints")
@@ -169,7 +169,7 @@ final class ConnectionTests: XCTestCase {
         capture.name = "iCloud settings with configuration status"; capture.lifetime = .keepAlways; add(capture)
         toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "cloudSyncStatus", "Off")).firstMatch.waitForExistence(timeout: 5))
-        app.navigationBars.buttons.element(boundBy: 0).tap()
+        app.navigationBars["iCloud"].buttons.element(boundBy: 0).tap()
         app.buttons["Done"].tap()
         XCTAssertTrue(app.buttons["addConnection"].waitForExistence(timeout: 5))
     }
@@ -189,10 +189,8 @@ final class ConnectionTests: XCTestCase {
         app.buttons["Settings"].tap()
         app.buttons["touchModePicker"].tap()
         app.buttons["Direct touch"].tap()
-        app.buttons["Done"].tap()
-        app.buttons["addConnection"].tap()
+        openConnectionAfterSettings(app, doneTitle: "Done")
         app.buttons[proto].tap()
-        app.switches["saveConnection"].coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
         let host = app.textFields["connectionHost"]; host.tap(); host.typeText("127.0.0.1")
         let portField = app.textFields["connectionPort"]
         portField.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.5)).tap()
@@ -241,8 +239,17 @@ final class ConnectionTests: XCTestCase {
             canvas.images["remotePicture"].twoFingerTap()
             let right = try await pointerEvents()
             XCTAssertEqual(right.suffix(2).map { $0[0] }, [4, 0])
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                let target = canvas.images["remotePicture"].coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5))
+                target.hover()
+                target.scroll(byDeltaX: 0, deltaY: 70)
+                let scrolled = try await pointerEvents()
+                let wheel = try XCTUnwrap(scrolled.last(where: { $0[0] & 24 != 0 }))
+                XCTAssertEqual(wheel[1], 256, accuracy: 3)
+                XCTAssertEqual(wheel[2], 180, accuracy: 3)
+            }
 
-            canvas.images["remotePicture"].pinch(withScale: 2, velocity: 2)
+            zoomIn(on: canvas.images["remotePicture"])
             let target = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.72, dy: 0.5))
             center.tap()
             let zoomed = try await pointerEvents()
@@ -297,7 +304,13 @@ final class ConnectionTests: XCTestCase {
             XCTAssertEqual(moved.last?[0], 0)
             XCTAssertGreaterThan(try XCTUnwrap(moved.last)[1], 330)
             start.tap()
-            let clicked = try await pointerEvents()
+            // Trackpad taps wait briefly for a possible tap-and-drag.
+            var clicked = try await pointerEvents()
+            let deadline = ContinuousClock.now + .seconds(2)
+            while clicked.suffix(2).map({ $0[0] }) != [1, 0] && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(30))
+                clicked = try await pointerEvents()
+            }
             XCTAssertEqual(clicked.suffix(2).map { $0[0] }, [1, 0])
             XCTAssertEqual(clicked.last, moved.last)
             showControls(app)
@@ -335,6 +348,51 @@ final class ConnectionTests: XCTestCase {
         // Cancel is available at every stage of the connection form.
         app.buttons["Cancel"].tap()
         XCTAssertTrue(app.buttons["addConnection"].waitForExistence(timeout:5))
+    }
+
+    func testDisabledDiscoveryCanBeConfiguredFromHome() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(en)"]
+        app.launch()
+        app.buttons["Settings"].tap()
+        app.buttons["LAN discovery"].tap()
+        for name in ["Removent", "VNC", "RDP"] {
+            let toggle = app.switches[name]
+            if toggle.value as? String == "1" {
+                toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+            }
+        }
+        app.navigationBars["LAN discovery"].buttons.element(boundBy: 0).tap()
+        app.buttons["Done"].tap()
+        app.buttons["Configure discovery"].tap()
+        let vnc = app.switches["VNC"]
+        XCTAssertEqual(vnc.value as? String, "0")
+        vnc.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+        XCTAssertEqual(vnc.value as? String, "1")
+        app.navigationBars["LAN discovery"].buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.buttons["addConnection"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["Configure discovery"].exists)
+    }
+
+    func testSaveAndRemoveIPv6ConnectionUsingRowTouchTargets() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(en)"]
+        app.launch()
+        app.buttons["addConnection"].tap()
+        let host = app.textFields["connectionHost"]
+        XCTAssertEqual(host.label, "Address or connection code")
+        let row = app.cells.containing(.textField, identifier: "connectionHost").firstMatch
+        row.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.25)).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        host.typeText("2001:db8::42")
+        app.buttons["saveConnectionButton"].tap()
+        let saved = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'savedConnection-'")).firstMatch
+        XCTAssertTrue(saved.waitForExistence(timeout: 5))
+        XCTAssertTrue(saved.label.contains("[2001:db8::42]:48688"))
+        saved.swipeLeft()
+        app.buttons["Delete"].tap()
+        XCTAssertTrue(saved.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["emptyAddConnection"].isHittable)
     }
 
     func testRVPVideoAndInput() async throws {
@@ -388,7 +446,8 @@ final class ConnectionTests: XCTestCase {
         let trust = app.buttons["Trust and connect"]
         XCTAssertTrue(trust.waitForExistence(timeout: 8)); trust.tap()
         let pinField = app.textFields["pairingPIN"]
-        if pinField.waitForExistence(timeout:12) {
+        if initial["auth_mode"] as? String == "pairing_code" {
+            XCTAssertTrue(pinField.waitForExistence(timeout:12))
             let (data,_) = try await URLSession.shared.data(from:url)
             let status = try JSONSerialization.jsonObject(with:data) as! [String:Any]
             let pin = try XCTUnwrap(status["pin"] as? String)
@@ -410,7 +469,7 @@ final class ConnectionTests: XCTestCase {
         let letterStatus = try JSONSerialization.jsonObject(with: letterData) as! [String: Any]
         XCTAssertEqual(letterStatus["typed_text"] as? String, (initial["typed_text"] as? String ?? "") + "t", "The first letter reaches the host before any word is committed")
         for letter in ["e", "s", "t"] { app.keys[letter].tap() }
-        app.buttons["Return"].tap()
+        app.keyboards.firstMatch.buttons["Return"].tap()
         app.buttons["remoteKeyboard"].tap()
         let capture = XCTAttachment(screenshot:XCUIScreen.main.screenshot()); capture.name = "RVP mobile connected"
         capture.lifetime = .keepAlways; add(capture)
@@ -433,17 +492,18 @@ final class ConnectionTests: XCTestCase {
         XCTAssertTrue(reveal.waitForExistence(timeout: 6), "Session controls fade after idle")
         XCTAssertFalse(app.buttons["remoteKeyboard"].isHittable)
         let picture = canvas.images["remotePicture"]
-        let fittedFrame = picture.frame
-        picture.pinch(withScale: 2, velocity: 2)
+        zoomIn(on: picture)
         let zoomedFrame = picture.frame
-        XCTAssertTrue(zoomedFrame.width > fittedFrame.width + 1 || zoomedFrame.height > fittedFrame.height + 1, "Zoom should enlarge the visible picture from \(fittedFrame) to \(zoomedFrame)")
         // A field below the center would otherwise disappear behind the keyboard.
         let field = canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.74))
         field.tap()
         if reveal.exists { reveal.tap() }
         XCTAssertLessThan(app.buttons["remoteKeyboard"].frame.width, 80, "Keyboard accessibility target must cover its own button")
         XCTAssertGreaterThan(app.buttons["remoteKeyboard"].frame.minX, app.frame.midX, "Keyboard toggle must be placed on the right side")
-        app.buttons["remoteFnKeys"].tap()
+        let fn = app.buttons["remoteFnKeys"]
+        XCTAssertGreaterThanOrEqual(fn.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(fn.frame.height, 44)
+        fn.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.08)).tap()
         XCTAssertTrue(app.buttons["F1"].waitForExistence(timeout: 5))
         app.buttons["F1"].tap()
         app.buttons["remoteFnKeys"].tap()
@@ -576,7 +636,7 @@ final class ConnectionTests: XCTestCase {
             let field = app.secureTextFields["authenticationPassword"]
             XCTAssertTrue(field.waitForExistence(timeout: 10)); field.tap(); field.typeText("fixture-password")
             self.capture(app, "Password authentication prompt")
-            app.buttons["Connect"].tap()
+            field.typeText("\n")
         } else if mode == "otp" {
             let field = app.textFields["authenticationOTP"]
             XCTAssertTrue(field.waitForExistence(timeout: 10))
@@ -594,6 +654,9 @@ final class ConnectionTests: XCTestCase {
         await fulfillment(of: [expectation(for: NSPredicate { _, _ in (Int(canvas.value as? String ?? "0") ?? 0) > 5 }, evaluatedWith: canvas)], timeout: 15)
         XCTAssertFalse(app.secureTextFields["authenticationPassword"].exists)
         XCTAssertFalse(app.textFields["pairingPIN"].exists)
+        if initial["mobile_host"] as? Bool == true {
+            try await verifyNativeTouch(app, canvas: canvas, statusURL: url)
+        }
         canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         showControls(app)
         app.buttons["Esc"].tap()
@@ -603,6 +666,36 @@ final class ConnectionTests: XCTestCase {
         XCTAssertGreaterThan(final["inputs"] as? Int ?? 0, before)
         self.capture(app, "\(mode) connected through \(relay ? "relay" : "direct connection")")
         app.buttons["disconnectButton"].tap()
+    }
+
+    private func verifyNativeTouch(_ app: XCUIApplication, canvas: XCUIElement, statusURL: URL) async throws {
+        let picture = canvas.images["remotePicture"]
+        let fittedFrame = picture.frame
+        picture.tap()
+        let (tapData, _) = try await URLSession.shared.data(from: statusURL)
+        let tap = try XCTUnwrap(JSONSerialization.jsonObject(with: tapData) as? [String: Any])
+        let events = try XCTUnwrap(tap["touches"] as? [[String: Any]])
+        XCTAssertEqual(events.suffix(2).compactMap { $0["phase"] as? String }, ["down", "up"])
+        let point = try XCTUnwrap((events.last?["points"] as? [[String: Int]])?.first)
+        XCTAssertEqual(point["x_norm"] ?? 0, 32768, accuracy: 512)
+        XCTAssertEqual(point["y_norm"] ?? 0, 32768, accuracy: 512)
+        picture.pinch(withScale: 1.5, velocity: 2)
+        XCTAssertEqual(picture.frame, fittedFrame)
+        showControls(app)
+        let home = app.buttons["mobileAction_home"]
+        XCTAssertGreaterThanOrEqual(home.frame.height, 44)
+        home.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.1)).tap()
+        let (gestureData, _) = try await URLSession.shared.data(from: statusURL)
+        let result = try XCTUnwrap(JSONSerialization.jsonObject(with: gestureData) as? [String: Any])
+        let touches = try XCTUnwrap(result["touches"] as? [[String: Any]])
+        XCTAssertTrue(touches.dropFirst(events.count).contains { ($0["points"] as? [[String: Int]])?.count == 2 })
+        XCTAssertEqual((result["system_actions"] as? [String])?.last, "home")
+        app.buttons["sessionMenu"].tap()
+        app.buttons["Touch gestures"].tap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Tap, swipe or pinch'")).firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["Right-click"].exists)
+        capture(app, "Native touch gesture guide")
+        app.buttons["Done"].tap()
     }
 
     func testInvalidPortKeepsFormOpen() {
@@ -622,6 +715,30 @@ final class ConnectionTests: XCTestCase {
         app.buttons["Cancel"].tap()
     }
 
+    func testReselectingInputModeClosesMenu() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        app.buttons["Settings"].tap()
+        let picker = app.buttons["touchModePicker"]
+        let current = picker.label.contains("Trackpad") || picker.value as? String == "Trackpad" ? "Trackpad" : "Direct touch"
+        picker.tap()
+        app.buttons[current].tap()
+        openConnectionAfterSettings(app, doneTitle: "Done")
+    }
+
+    func testCoreScreenAccessibility() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launch()
+        let checks: XCUIAccessibilityAuditType = [.hitRegion, .sufficientElementDescription, .textClipped, .trait]
+        try app.performAccessibilityAudit(for: checks)
+        app.buttons["Settings"].tap()
+        try app.performAccessibilityAudit(for: checks)
+        openConnectionAfterSettings(app, doneTitle: "Done")
+        try app.performAccessibilityAudit(for: checks)
+    }
+
     func testLayoutsAndDynamicType() {
         let app = XCUIApplication()
         app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
@@ -637,9 +754,9 @@ final class ConnectionTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(add.frame.height, 44)
         app.buttons["Settings"].tap()
         capture(app, "Settings portrait")
-        app.buttons["Done"].tap()
-        app.buttons["addConnection"].tap()
+        openConnectionAfterSettings(app, doneTitle: "Done")
         capture(app, "Connection portrait")
+        let standardFieldHeight = app.textFields["connectionHost"].frame.height
         XCUIDevice.shared.orientation = .landscapeLeft
         Thread.sleep(forTimeInterval: 1)
         capture(app, "Connection landscape")
@@ -650,6 +767,7 @@ final class ConnectionTests: XCTestCase {
         app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
         app.launch(); app.buttons["addConnection"].tap()
         capture(app, "Connection accessibility text")
+        XCTAssertGreaterThan(app.textFields["connectionHost"].frame.height, standardFieldHeight * 1.25)
         XCTAssertTrue(app.buttons["Cancel"].isHittable)
         XCTAssertTrue(app.buttons["connectButton"].exists)
         app.buttons["Cancel"].tap()
@@ -663,10 +781,24 @@ final class ConnectionTests: XCTestCase {
         app.buttons["touchModePicker"].tap()
         app.buttons["触控板"].tap()
         XCTAssertTrue(app.buttons["touchModePicker"].label.contains("触控板") || app.buttons["touchModePicker"].value as? String == "触控板")
-        app.buttons["完成"].tap()
-        app.buttons["addConnection"].tap()
+        openConnectionAfterSettings(app, doneTitle: "完成")
         capture(app, "Connection Chinese")
         XCTAssertTrue(app.buttons["取消"].isHittable)
+    }
+
+    private func openConnectionAfterSettings(_ app: XCUIApplication, doneTitle: String) {
+        let done = app.navigationBars.buttons[doneTitle]
+        guard done.wait(for: \.isHittable, toEqual: true, timeout: 5) else {
+            capture(app, "Settings after selecting input mode")
+            XCTFail("The Settings toolbar remained unavailable")
+            return
+        }
+        done.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 5))
+        let addConnection = app.buttons["addConnection"]
+        XCTAssertTrue(addConnection.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        addConnection.tap()
+        XCTAssertTrue(app.textFields["connectionHost"].waitForExistence(timeout: 5))
     }
 
     func testConnectionFormKeyboardKeepsConnectButtonAlignedAndUnobstructed() {
@@ -688,6 +820,9 @@ final class ConnectionTests: XCTestCase {
             XCTAssertTrue(dismiss.isHittable)
             let connectFrame = connect.frame
             let dismissFrame = dismiss.frame
+            XCTAssertGreaterThanOrEqual(connectFrame.height, 44)
+            XCTAssertGreaterThanOrEqual(dismissFrame.width, 44)
+            XCTAssertGreaterThanOrEqual(dismissFrame.height, 44)
             XCTAssertEqual(connectFrame.midY, dismissFrame.midY, accuracy: 4, "Connect and dismiss buttons must align on one row")
             XCTAssertTrue(connectFrame.intersection(dismissFrame).isEmpty, "Dismiss button must not overlap Connect button")
             XCTAssertLessThan(connectFrame.maxX, dismissFrame.minX, "Dismiss button must sit to the right of Connect")
@@ -717,6 +852,14 @@ final class ConnectionTests: XCTestCase {
     private func showControls(_ app: XCUIApplication) {
         let reveal = app.buttons["showSessionControls"]
         if reveal.exists { reveal.tap() }
+    }
+
+    private func zoomIn(on picture: XCUIElement) {
+        // XCTest can start its two contacts only 6 pt apart on iPad. Travel far
+        // enough to distinguish a deliberate pinch from a stationary two-finger tap.
+        let width = picture.frame.width
+        picture.pinch(withScale: 4, velocity: 3)
+        XCTAssertGreaterThan(picture.frame.width, width + 1)
     }
 
     private func capture(_ app: XCUIApplication, _ name: String) {

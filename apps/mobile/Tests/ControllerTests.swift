@@ -3,6 +3,35 @@ import XCTest
 
 @MainActor
 final class ControllerTests: XCTestCase {
+    func testActionAndSecondaryTextContrastInBothAppearances() {
+        func luminance(_ color: UIColor, traits: UITraitCollection) -> CGFloat {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            XCTAssertTrue(color.resolvedColor(with: traits).getRed(&r, green: &g, blue: &b, alpha: &a))
+            func linear(_ channel: CGFloat) -> CGFloat {
+                channel <= 0.04045 ? channel / 12.92 : pow((channel + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+        for appearance in [UIUserInterfaceStyle.light, .dark] {
+            for contrast in [UIAccessibilityContrast.normal, .high] {
+                let traits = UITraitCollection {
+                    $0.userInterfaceStyle = appearance
+                    $0.accessibilityContrast = contrast
+                }
+                func check(_ foreground: UIColor, on background: UIColor) {
+                    let text = luminance(foreground, traits: traits)
+                    let surface = luminance(background, traits: traits)
+                    XCTAssertGreaterThanOrEqual((max(text, surface) + 0.05) / (min(text, surface) + 0.05), 4.5)
+                }
+                check(.white, on: UIColor(resource: .mobilePrimaryAction))
+                for background in [UIColor.systemGroupedBackground, .secondarySystemGroupedBackground] {
+                    check(UIColor(resource: .mobileSecondaryText), on: background)
+                    check(UIColor(resource: .mobileLink), on: background)
+                }
+            }
+        }
+    }
+
     func testNativeCredentialEditingAndScopeNeverEnterConnectionPayload() throws {
         var credential = NativeCredential(host:Array(repeating:1, count:32), mode:"system_account",
             value:#"{"username":"owner","password":"old"}"#, remember:true)
@@ -811,6 +840,70 @@ final class ControllerTests: XCTestCase {
         XCTAssertTrue(pinchOut.contains { if case let .zoomChanged(scale, _) = $0 { return scale < 1.0 }; return false })
         XCTAssertFalse(pinchOut.contains { if case .scrollBegan = $0 { return true }; return false })
         XCTAssertEqual(arbiter.touchesEnded(remaining: [], at: 1.10), [.zoomEnded])
+    }
+
+    func testAnchoredPinchAtEachLimitStaysLocalUntilLift() {
+        let fingers = [NSObject(), NSObject()]
+        func points(_ x: CGFloat) -> [TouchPointSample] {
+            [TouchPointSample(id: ObjectIdentifier(fingers[0]), location: CGPoint(x: 100, y: 100)),
+             TouchPointSample(id: ObjectIdentifier(fingers[1]), location: CGPoint(x: x, y: 100))]
+        }
+        for (limit, direction): (CGFloat, CGFloat) in [(1, -1), (4, 1)] {
+            var arbiter = RemoteTouchArbiter()
+            _ = arbiter.touchesBegan(active: points(200), at: 0)
+            for step in 1...6 {
+                let actions = arbiter.touchesMoved(active: points(200 + direction * CGFloat(step * 5)),
+                                                   at: Double(step) / 120, zoomScale: limit)
+                XCTAssertFalse(actions.contains { if case .scrollBegan = $0 { return true }; return false })
+            }
+            XCTAssertEqual(arbiter.phase, .twoZoom)
+            XCTAssertEqual(arbiter.touchesEnded(remaining: [], at: 0.1), [.zoomEnded])
+        }
+    }
+
+    func testTwoFingerTapRequiresTheSameTwoRestingFingers() {
+        let fingers = [NSObject(), NSObject(), NSObject()]
+        func finger(_ id: Int, _ x: CGFloat) -> TouchPointSample {
+            TouchPointSample(id: ObjectIdentifier(fingers[id]), location: CGPoint(x: x, y: 100))
+        }
+        let start = [finger(0, 40), finger(1, 80)]
+        var arbiter = RemoteTouchArbiter()
+        for replacement in [false, true] {
+            _ = arbiter.touchesBegan(active: start, at: 0)
+            _ = arbiter.touchesEnded(remaining: [start[0]], at: 0.05)
+            if replacement {
+                _ = arbiter.touchesBegan(active: [start[0], finger(2, 80)], at: 0.09)
+            } else {
+                _ = arbiter.touchesMoved(active: [finger(0, 75)], at: 0.09, zoomScale: 1)
+            }
+            XCTAssertTrue(arbiter.touchesEnded(remaining: [], at: 0.13).isEmpty)
+        }
+        _ = arbiter.touchesBegan(active: start, at: 1)
+        _ = arbiter.touchesEnded(remaining: [start[0]], at: 1.05)
+        XCTAssertEqual(arbiter.touchesEnded(remaining: [], at: 1.08), [.rightTap(location: CGPoint(x: 60, y: 100))])
+    }
+
+    func testNativeTouchModeFitsTheFullScreenAndUsesOnlyTheVisibleViewport() throws {
+        let canvas = CanvasView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let scroll = try XCTUnwrap(canvas.subviews.compactMap { $0 as? UIScrollView }.first)
+        let overlay = try XCTUnwrap(canvas.subviews.compactMap { $0 as? NativeTouchOverlay }.first)
+        let picture = try XCTUnwrap(canvas.viewForZooming(in: scroll))
+        canvas.setConnected(true)
+        canvas.layoutIfNeeded()
+        canvas.show(try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 160, height: 90)).image { _ in }.cgImage))
+        scroll.setZoomScale(3, animated: false)
+        canvas.touchMode = .nativeTouch
+        XCTAssertEqual(scroll.zoomScale, 1)
+        XCTAssertFalse(overlay.isHidden)
+        canvas.typingViewport = CGRect(x: 12, y: 36, width: 366, height: 310)
+        canvas.layoutIfNeeded()
+        XCTAssertEqual(overlay.frame, canvas.typingViewport)
+        XCTAssertTrue(overlay.bounds.insetBy(dx: -1, dy: -1).contains(picture.convert(picture.bounds, to: overlay)))
+        canvas.setInputAllowed(false)
+        XCTAssertFalse(overlay.isUserInteractionEnabled)
+        canvas.setInputAllowed(true)
+        canvas.touchMode = .direct
+        XCTAssertTrue(overlay.isHidden)
     }
 
     func testStaggeredTwoFingerAndThreeFingerHandoffsAvoidCursorConflicts() {

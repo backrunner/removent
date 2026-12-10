@@ -17,6 +17,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let identity = removent_core::identity::load_or_create(&paths, "Mobile Test Computer")?;
     let proactive = std::env::var("REMOVENT_FIXTURE_INVITATION").as_deref() == Ok("1");
+    let mobile_host = std::env::var("REMOVENT_FIXTURE_MOBILE_HOST").as_deref() == Ok("1");
     // Optional isolated review content goes through the normal encoder/transport.
     let width: usize = std::env::var("REMOVENT_FIXTURE_WIDTH")
         .unwrap_or_else(|_| "640".into())
@@ -174,7 +175,23 @@ async fn main() -> anyhow::Result<()> {
                     _ => None,
                 }
             }).collect();
+            let (touches, system_actions) = {
+                let events = status_input.events.lock().unwrap();
+                let mut touches = Vec::new();
+                let mut actions = Vec::new();
+                for event in events.iter() {
+                    match event {
+                        removent_host::RecordedInput::Touch { phase, points } => {
+                            touches.push(serde_json::json!({"phase": phase, "points": points}));
+                        }
+                        removent_host::RecordedInput::SystemAction(action) => actions.push(*action),
+                        _ => {}
+                    }
+                }
+                (touches, actions)
+            };
             let body = serde_json::json!({"relay":std::env::var("REMOVENT_FIXTURE_RELAY").as_deref() == Ok("1"), "auth_mode":auth_mode, "otp":auth.totp().unwrap().generate(now).to_string(), "pin":*status_pin.lock().unwrap(),
+                "mobile_host":mobile_host, "touches":touches, "system_actions":system_actions,
                 "pin_generation":status_generation.load(std::sync::atomic::Ordering::SeqCst),
                 "inputs":status_input.events.lock().unwrap().len(),
                 "typed_text":typed_text,
@@ -232,7 +249,7 @@ async fn main() -> anyhow::Result<()> {
             video_fps: 30,
             input_sink: Some(recorder.clone()),
             local_clip: Some(clipboard.clone()),
-            mobile_host: false,
+            mobile_host,
         };
         let result = removent_host::serve_connection(
             conn.clone(),

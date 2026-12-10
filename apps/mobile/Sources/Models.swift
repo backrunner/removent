@@ -1,6 +1,12 @@
 import Foundation
 import Darwin
 
+func displayAddress(_ host: String, port: Int) -> String {
+    guard port > 0 else { return host }
+    let address = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+    return "\(address):\(port)"
+}
+
 // Normalize only local strings supplied by bookmarks or Bonjour, never resolve
 // arbitrary hosts or open discovery connections.
 private func endpointHostKey(_ value: String) -> String {

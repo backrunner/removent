@@ -22,10 +22,12 @@ struct SessionView: View {
     private enum PendingSheet { case clipboard, gestures }
     @State private var pendingSheet: PendingSheet?
     @State private var controlsVisible = true
+    @State private var scrollingShortcuts = false
     @State private var activity = UUID()
     @State private var shortcutsHeight: CGFloat = 0
     @State private var keyboardFrame = CGRect.zero
     @State private var windowSize = CGSize.zero
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @FocusState private var pinFocused: Bool
@@ -53,7 +55,8 @@ struct SessionView: View {
                     ZStack(alignment: .topLeading) {
                         RemoteCanvas(model: model, keyboard: $keyboard, modifiers: $modifiers,
                                      touchMode: effectiveTouchMode, fitRequest: fitRequest, typingViewport: typingViewport,
-                                     keyboardFocusAllowed: !actions && !actionsPresented && !clipboard && !gestures && pendingSheet == nil,
+                                     inputAllowed: scenePhase == .active && !model.recovering && !model.networkOverlay
+                                         && !actions && !actionsPresented && !clipboard && !gestures && pendingSheet == nil,
                                      onWindowSizeChange: { windowSize = $0 },
                                      onKeyboardFrameChange: { keyboardFrame = $0 })
                             .frame(width: viewport.width, height: viewport.height)
@@ -77,8 +80,9 @@ struct SessionView: View {
                                 if let error = model.error {
                                     HStack(alignment: .top) {
                                         Label(error, systemImage: "exclamationmark.circle").font(.footnote)
-                                        Button(L("Dismiss", "关闭提示"), systemImage: "xmark") { model.error = nil }
-                                            .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+                                        Button { model.error = nil } label: {
+                                            Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
+                                        }.accessibilityLabel(L("Dismiss", "关闭提示"))
                                     }
                                 }
                             }
@@ -92,6 +96,7 @@ struct SessionView: View {
                                 VStack(spacing: 8) {
                                     if model.isMobileHost && !keyboard {
                                         MobileHostControls(model: model, onAction: revealControls)
+                                            .onScrollPhaseChange(shortcutScrollChanged)
                                     }
                                     if fnKeys {
                                         functionKeyControls
@@ -105,9 +110,9 @@ struct SessionView: View {
                             .padding(.top, safeGeometry.safeAreaInsets.top + 8)
                             .padding(.bottom, bottomPadding)
                             .opacity(controlsVisible ? 1 : 0)
-                            .allowsHitTesting(controlsVisible)
-                            .accessibilityHidden(!controlsVisible)
-                            if !controlsVisible {
+                            .allowsHitTesting(controlsVisible && !model.networkOverlay)
+                            .accessibilityHidden(!controlsVisible || model.networkOverlay)
+                            if !controlsVisible && !model.networkOverlay {
                                 Button(action: revealControls) {
                                     Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
                                 }
@@ -173,6 +178,7 @@ struct SessionView: View {
         .ignoresSafeArea(.keyboard, edges: model.ready ? .all : [])
         .onChange(of: model.ready) { _, ready in
             if !ready {
+                scrollingShortcuts = false
                 sessionTouchMode = nil
                 keyboard = false; fnKeys = false; modifiers = 0; keyboardFrame = .zero
                 clipboard = false; gestures = false; actions = false; actionsPresented = false
@@ -186,8 +192,8 @@ struct SessionView: View {
                 clipboard = false; gestures = false; actions = false; actionsPresented = false; pendingSheet = nil
             }
         }
-        .onChange(of: keyboard) { _, _ in revealControls() }
-        .onChange(of: fnKeys) { _, _ in revealControls() }
+        .onChange(of: keyboard) { _, _ in scrollingShortcuts = false; revealControls() }
+        .onChange(of: fnKeys) { _, _ in scrollingShortcuts = false; revealControls() }
         .onChange(of: actions) { _, value in
             if value { actionsPresented = true }
             revealControls()
@@ -195,10 +201,11 @@ struct SessionView: View {
         .onChange(of: clipboard) { _, _ in revealControls() }
         .onChange(of: gestures) { _, _ in revealControls() }
         .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.voiceOverStatusDidChangeNotification)) { _ in revealControls() }
+        .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.switchControlStatusDidChangeNotification)) { _ in revealControls() }
         .task(id: activity) {
-            guard model.ready, !keyboard, !actions, !actionsPresented, !clipboard, !gestures, !UIAccessibility.isVoiceOverRunning else { return }
+            guard canHideControls else { return }
             do { try await Task.sleep(for: .seconds(4)) } catch { return }
-            guard !Task.isCancelled, model.ready, !keyboard, !actions, !actionsPresented, !clipboard, !gestures, !UIAccessibility.isVoiceOverRunning else { return }
+            guard !Task.isCancelled, canHideControls else { return }
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) { controlsVisible = false }
         }
         // Focus the rendered native field so system OTP providers can offer a code.
@@ -238,26 +245,6 @@ struct SessionView: View {
         .preferredColorScheme(.dark)
     }
 
-    static func viewportSize(available: CGSize, window: CGSize, ready: Bool) -> CGSize {
-        let fallback = CGSize(width: available.width.isFinite ? max(1, available.width) : 1,
-                              height: available.height.isFinite ? max(1, available.height) : 1)
-        guard ready, abs(window.width - available.width) < 1, window.width > 0, window.height > 0 else { return fallback }
-        return window
-    }
-
-    // A floating keyboard can leave more usable space beside it than above it.
-    static func uncoveredArea(in area: CGRect, avoiding keyboard: CGRect) -> CGRect {
-        let cut = area.intersection(keyboard)
-        guard !cut.isEmpty else { return area }
-        let candidates = [
-            CGRect(x: area.minX, y: area.minY, width: area.width, height: cut.minY - area.minY),
-            CGRect(x: area.minX, y: cut.maxY, width: area.width, height: area.maxY - cut.maxY),
-            CGRect(x: area.minX, y: area.minY, width: cut.minX - area.minX, height: area.height),
-            CGRect(x: cut.maxX, y: area.minY, width: area.maxX - cut.maxX, height: area.height)
-        ]
-        return candidates.max { $0.width * $0.height < $1.width * $1.height } ?? area
-    }
-
     private var effectiveTouchMode: TouchMode {
         sessionTouchMode ?? (model.isMobileHost ? .nativeTouch : touchMode)
     }
@@ -277,6 +264,14 @@ struct SessionView: View {
     private func revealControls() {
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { controlsVisible = true }
         activity = UUID()
+    }
+    private var canHideControls: Bool {
+        model.ready && !keyboard && !actions && !actionsPresented && !clipboard && !gestures && !scrollingShortcuts
+            && !UIAccessibility.isVoiceOverRunning && !UIAccessibility.isSwitchControlRunning
+    }
+    private func shortcutScrollChanged(_ previous: ScrollPhase, _ current: ScrollPhase) {
+        scrollingShortcuts = current != .idle
+        revealControls()
     }
     private func finishSessionAction() {
         actionsPresented = false
@@ -335,11 +330,13 @@ struct SessionView: View {
                                 .accessibilityIdentifier("authenticationUsername")
                             SecureField(L("Login password", "登录密码"), text: $pin)
                                 .textContentType(.password).focused($pinFocused)
+                                .submitLabel(.go).onSubmit(submitAuthentication)
                                 .padding(12).background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
                                 .accessibilityIdentifier("authenticationSystemPassword")
                         } else if model.authenticationMode == "password" {
                             SecureField(L("Access password", "访问口令"), text: $pin)
                                 .textContentType(.password).focused($pinFocused)
+                                .submitLabel(.go).onSubmit(submitAuthentication)
                                 .padding(12).background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
                                 .accessibilityIdentifier("authenticationPassword")
                         } else {
@@ -364,16 +361,10 @@ struct SessionView: View {
                             Toggle(L("Remember credentials in Keychain", "记住凭据并存入钥匙串"), isOn: $rememberCredentials)
                                 .accessibilityIdentifier("rememberNativeCredentials")
                         }
-                        Button {
-                            pinFocused = false
-                            if model.authenticationMode == "system_account" {
-                                model.submitSystemAccount(username: systemUsername, password: pin, remember: rememberCredentials)
-                            } else { model.submitPIN(pin, remember: rememberCredentials) }
-                            pin = ""; systemUsername = ""; rememberCredentials = false
-                        } label: {
+                        Button(action: submitAuthentication) {
                             Text(L("Connect", "连接")).frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(PrimaryActionStyle()).controlSize(.large).disabled(model.authenticationMode == "system_account" ? systemUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || systemUsername.utf8.count > 256 || pin.isEmpty || pin.utf8.count > 1024 : model.authenticationMode == "password" ? pin.isEmpty || pin.utf8.count > 1024 : pin.count != 6)
+                        .buttonStyle(PrimaryActionStyle()).controlSize(.large).disabled(!canSubmitAuthentication)
                         .accessibilityIdentifier("pairingConnect")
                     } else if model.certificateDestination != nil {
                         Image(systemName: "checkmark.shield").font(.system(size: 32)).foregroundStyle(.tint)
@@ -404,6 +395,29 @@ struct SessionView: View {
         }
     }
 
+    private var canSubmitAuthentication: Bool {
+        let hasPassword = !pin.isEmpty && pin.utf8.count <= 1024
+        switch model.authenticationMode {
+        case "system_account":
+            return hasPassword && !systemUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && systemUsername.utf8.count <= 256
+        case "password": return hasPassword
+        default: return pin.count == 6
+        }
+    }
+
+    private func submitAuthentication() {
+        guard model.needsPIN, canSubmitAuthentication else { return }
+        pinFocused = false
+        systemUsernameFocused = false
+        if model.authenticationMode == "system_account" {
+            model.submitSystemAccount(username: systemUsername, password: pin, remember: rememberCredentials)
+        } else {
+            model.submitPIN(pin, remember: rememberCredentials)
+        }
+        pin = ""; systemUsername = ""; rememberCredentials = false
+    }
+
     static let functionKeys: [(title: String, code: Int)] = [
         ("F1", 122), ("F2", 120), ("F3", 99), ("F4", 118),
         ("F5", 96), ("F6", 97), ("F7", 98), ("F8", 100),
@@ -424,6 +438,7 @@ struct SessionView: View {
         .frame(maxWidth: 780)
         .accessibilityIdentifier("remoteFunctionKeys")
         .accessibilityElement(children: .contain)
+        .onScrollPhaseChange(shortcutScrollChanged)
     }
 
     private var controls: some View {
@@ -453,6 +468,7 @@ struct SessionView: View {
             }
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier("remoteKeys")
+            .onScrollPhaseChange(shortcutScrollChanged)
             Divider().frame(height: 24)
             Button { keyboard.toggle() } label: {
                 Image(systemName: keyboard ? "keyboard.chevron.compact.down" : "keyboard")
@@ -468,8 +484,7 @@ struct SessionView: View {
         .accessibilityElement(children: .contain)
     }
     private func toggleButton(_ title: String, name: String, selected: Bool, id: String? = nil, action: @escaping () -> Void) -> some View {
-        Button(title, action: action)
-            .padding(.horizontal, 8).frame(minWidth: 44, minHeight: 44)
+        Button(action: action) { shortcutLabel(title) }
             .background(selected ? Color.accentColor.opacity(0.22) : .clear, in: RoundedRectangle(cornerRadius: 12))
             .overlay(alignment: .bottom) {
                 if selected { Circle().fill(Color.accentColor).frame(width: 4, height: 4).padding(.bottom, 3) }
@@ -484,9 +499,12 @@ struct SessionView: View {
         }
     }
     private func key(_ title: String, name: String, code: Int) -> some View {
-        Button(title) { model.key(code, modifiers: modifiers); revealControls() }
-            .padding(.horizontal, 8).frame(minWidth: 44, minHeight: 44)
+        Button { model.key(code, modifiers: modifiers); revealControls() } label: { shortcutLabel(title) }
             .accessibilityLabel(name).accessibilityIdentifier(title)
+    }
+    private func shortcutLabel(_ title: String) -> some View {
+        Text(title).padding(.horizontal, 8).frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
     }
 
     private var clipboardSheet: some View {
@@ -581,26 +599,35 @@ struct SessionView: View {
     private var gestureSheet: some View {
         NavigationStack {
             List {
-                if effectiveTouchMode == .trackpad {
-                    LabeledContent(L("Move pointer", "移动指针"), value: L("Slide one finger", "单指滑动"))
+                if effectiveTouchMode == .nativeTouch {
+                    Text(L("Tap, swipe or pinch on the remote screen just as you would on the device itself.",
+                           "在远端屏幕上轻点、滑动或双指捏合，操作方式与直接使用该设备相同。"))
+                } else {
+                    desktopGestureGuide
                 }
-                LabeledContent(L("Click", "单击"), value: L("Tap", "轻点"))
-                LabeledContent(L("Right-click", "右键"), value: L("Two-finger tap", "双指轻点"))
-                LabeledContent(
-                    L("Drag", "拖动"),
-                    value: effectiveTouchMode == .trackpad
-                        ? L("Touch and hold, or tap twice and drag", "长按后移动，或轻点两次按住拖动")
-                        : L("Touch and hold, then move", "长按后移动")
-                )
-                LabeledContent(L("Scroll computer", "滚动电脑页面"), value: L("Two-finger swipe", "双指滑动"))
-                LabeledContent(L("Zoom", "缩放"), value: L("Pinch", "双指捏合"))
-                LabeledContent(L("Pan zoomed picture", "平移放大画面"), value: effectiveTouchMode == .direct ? L("One-finger swipe", "单指滑动") : L("Three-finger swipe", "三指滑动"))
             }
             .modifier(SessionContentWidth())
             .navigationTitle(L("Touch gestures", "触控手势")).navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L("Done", "完成")) { gestures = false } } }
         }
         .dynamicTypeSize(dynamicTypeSize)
+    }
+
+    @ViewBuilder private var desktopGestureGuide: some View {
+        if effectiveTouchMode == .trackpad {
+            LabeledContent(L("Move pointer", "移动指针"), value: L("Slide one finger", "单指滑动"))
+        }
+        LabeledContent(L("Click", "单击"), value: L("Tap", "轻点"))
+        LabeledContent(L("Right-click", "右键"), value: L("Two-finger tap", "双指轻点"))
+        LabeledContent(
+            L("Drag", "拖动"),
+            value: effectiveTouchMode == .trackpad
+                ? L("Touch and hold, or tap twice and drag", "长按后移动，或轻点两次按住拖动")
+                : L("Touch and hold, then move", "长按后移动")
+        )
+        LabeledContent(L("Scroll computer", "滚动电脑页面"), value: L("Two-finger swipe", "双指滑动"))
+        LabeledContent(L("Zoom", "缩放"), value: L("Pinch", "双指捏合"))
+        LabeledContent(L("Pan zoomed picture", "平移放大画面"), value: effectiveTouchMode == .direct ? L("One-finger swipe", "单指滑动") : L("Three-finger swipe", "三指滑动"))
     }
 }
 

@@ -37,9 +37,9 @@ keyboard; forms and sheets retain full Dynamic Type, and key labels fit their ro
 Connected sessions show the desktop behind floating controls, which fade after
 four idle seconds. Use the corner button to reveal them. Controls stay visible while typing or using a session action. Both orientations initially fit the entire desktop. Pinch to zoom, or choose Fit to screen in Session actions to reset. In Direct touch, tap a target or slide one finger to pan the zoomed picture. In Trackpad, slide to move the pointer and tap anywhere to click at its position. Three fingers pan the zoomed picture in either mode. A two-finger tap right-clicks, a two-finger swipe scrolls the computer, and a long press followed by movement drags. Choose the input mode in Settings or Session actions.
 Opening the keyboard keeps the current picture scale and brings the last clicked point into the space above the shortcut row. When no field has been clicked, the fitted desktop stays entirely visible so an already-focused field can be found. A manually zoomed view keeps its center. The desktop can still be panned at its fitted scale while typing. Closing the keyboard restores the previous view center. The viewport updates with the current window size, including during rotation or folding.
-The session keyboard has a fixed English layout with ASCII numbers and symbols,
-no language switch, dictation or candidate area. Every character goes directly
-to the computer. Hardware keyboards use US key positions and retain remote
+The session uses the system keyboard. Ordinary characters go directly to the
+computer, and input methods such as Pinyin forward text when it is committed.
+Hardware keyboards use US key positions and retain remote
 shortcuts, arrows and other special keys. Connection credentials and the
 clipboard editor keep their normal system keyboards.
 See the [full-screen and direct-input validation](../../docs/validation/mobile-session-2026-10-02.md)
@@ -83,6 +83,9 @@ terminal. By default both listen only on loopback; `REMOVENT_FIXTURE_INVITATION=
 RVP fixture advertise a one-time code over Bonjour and listen on IPv4 interfaces. The VNC fixture exercises raw RFB frames
 and records input without controlling the computer. The RVP test additionally
 types through the software keyboard and reconnects after backgrounding.
+Set `REMOVENT_FIXTURE_MOBILE_HOST=1` and `REMOVENT_FIXTURE_AUTH=otp` to run
+`testUnattendedAuthenticationVideoAndInput` with native multi-touch. The fixture
+records touch coordinates, contact counts and system actions.
 
 The suite also captures portrait, landscape, Chinese, and maximum Dynamic Type
 layouts. Repeat on an iPad simulator with dark appearance for tablet coverage.

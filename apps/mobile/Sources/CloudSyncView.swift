@@ -19,10 +19,6 @@ final class MobileAppDelegate: NSObject, UIApplicationDelegate {
 
 struct MobileCloudSyncSection: View {
     @ObservedObject var sync: ConnectionSyncService
-    private func describe(_ connection: CloudSyncConnection?) -> String {
-        connection?.summary(relayLabel: L("Relay", "中继"), relayIDLabel: L("Relay fingerprint", "中继指纹"),
-                            hostIDLabel: L("Host fingerprint", "主机指纹")) ?? L("Deleted", "已删除")
-    }
     private var statusText: String {
         switch sync.status.code {
         case "off": return L("Off", "已关闭")
@@ -56,20 +52,50 @@ struct MobileCloudSyncSection: View {
                 }
                 Button(L("Sync now", "立即同步"), systemImage: "arrow.triangle.2.circlepath") { sync.retry() }
                     .disabled(sync.status.code == "syncing")
-                ForEach(sync.status.conflicts) { conflict in
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text(L("Conflicting changes", "更改冲突")).font(.headline)
-                        Text(L("This device: ", "本机：") + describe(conflict.local))
-                        Text(L("iCloud: ", "iCloud：") + describe(conflict.remote))
-                        Button(L("Keep this device's version", "保留本机版本")) { sync.resolve(conflict.id, keepLocal: true) }
-                        Button(L("Use iCloud version", "使用 iCloud 版本")) { sync.resolve(conflict.id, keepLocal: false) }
-                    }.font(.subheadline).padding(.vertical, 6)
-                }
             }
             if let error = sync.localError { Text(error).foregroundStyle(.red).font(.footnote).textSelection(.enabled) }
         } header: { Text("iCloud") } footer: {
             Text(L("Share saved connections with Removent on your other devices using the same iCloud account. Passwords and device pairing stay on each device. Turning sync off keeps local connections.",
                    "通过同一 iCloud 账户，与其他设备上的 Removent 共享已保存的连接。密码和设备配对保留在各自设备上。关闭同步会保留本机连接。"))
         }
+        if sync.status.enabled {
+            ForEach(sync.status.conflicts) { conflict in
+                Section(L("Conflicting changes", "更改冲突")) {
+                    conflictVersion(L("This device", "本机"), connection: conflict.local)
+                    Button(L("Keep this device's version", "保留本机版本")) { sync.resolve(conflict.id, keepLocal: true) }
+                    conflictVersion("iCloud", connection: conflict.remote)
+                    Button(L("Use iCloud version", "使用 iCloud 版本")) { sync.resolve(conflict.id, keepLocal: false) }
+                }
+            }
+        }
+    }
+
+    private func conflictVersion(_ source: String, connection: CloudSyncConnection?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(source).font(.headline)
+            if let connection {
+                if !connection.name.isEmpty { Text(connection.name) }
+                Text(ConnectionProtocol(rawValue: connection.protocol)?.title ?? connection.protocol)
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 8).padding(.vertical, 3).background(.quaternary, in: Capsule())
+                LabeledContent(L("Address", "地址"), value: displayAddress(connection.host, port: connection.port))
+                if !connection.username.isEmpty {
+                    LabeledContent(L("Username", "用户名"), value: connection.domain.isEmpty ? connection.username : connection.domain + "/" + connection.username)
+                }
+                if let relay = connection.relay {
+                    LabeledContent(L("Relay", "中继"), value: relay.endpoint)
+                    LabeledContent(L("Transport", "传输方式"), value: relay.transport.uppercased())
+                    if !relay.server_fingerprint.isEmpty {
+                        LabeledContent(L("Relay fingerprint", "中继指纹"), value: relay.server_fingerprint)
+                    }
+                    if !relay.host_fingerprint.isEmpty {
+                        LabeledContent(L("Host fingerprint", "主机指纹"), value: relay.host_fingerprint)
+                    }
+                }
+            } else {
+                Text(L("Deleted", "已删除")).foregroundStyle(.secondary)
+            }
+        }
+        .font(.subheadline).padding(.vertical, 4)
     }
 }

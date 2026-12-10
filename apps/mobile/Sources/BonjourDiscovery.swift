@@ -45,7 +45,9 @@ final class BonjourDiscovery: NSObject, ObservableObject, @preconcurrency NetSer
         let id = key(service); services.removeValue(forKey:id)?.stop(); devices.removeAll { $0.id == id }
     }
     func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch errorDict: [String:NSNumber]) {
-        error = L("Allow Local Network access in Settings to discover computers.", "请在系统设置中允许访问本地网络，以发现附近电脑。")
+        guard browsers.contains(where: { $0 === browser }) else { return }
+        error = L("Could not search the local network. Check Local Network access in Settings, or add a computer by address.",
+                  "暂时无法搜索本地网络。可在系统设置中检查本地网络权限，或手动添加电脑地址。")
     }
     func netServiceDidResolveAddress(_ service: NetService) {
         guard services[key(service)] === service, service.port > 0 else { return }

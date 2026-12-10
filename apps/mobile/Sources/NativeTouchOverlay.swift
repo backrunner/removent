@@ -19,11 +19,9 @@ final class NativeTouchOverlay: UIView {
 
     func cancelActiveTouches() {
         guard !activeIDs.isEmpty else { return }
-        let points = activeIDs.values.sorted().map { id in
-            ["id": Int(id), "x_norm": 0, "y_norm": 0, "pressure": 0]
-        }
         activeIDs.removeAll()
-        model?.sendTouch(phase: "cancel", points: points)
+        // Cancel the entire contact stream at the host's last known positions.
+        model?.sendTouch(phase: "cancel", points: [])
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -72,17 +70,7 @@ final class NativeTouchOverlay: UIView {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        let cancelled = touches.compactMap { touch -> [String: Any]? in
-            let key = ObjectIdentifier(touch)
-            guard activeIDs[key] != nil else { return nil }
-            return pointPayload(touch, clamp: true, pressure: 0)
-        }
-        for touch in touches {
-            activeIDs.removeValue(forKey: ObjectIdentifier(touch))
-        }
-        if !cancelled.isEmpty {
-            model?.sendTouch(phase: "cancel", points: cancelled)
-        }
+        cancelActiveTouches()
     }
 
     private func allocateID() -> UInt32 {

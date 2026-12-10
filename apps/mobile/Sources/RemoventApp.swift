@@ -42,16 +42,17 @@ struct HomeView: View {
                     }
                 }
                 if !model.bookmarks.isEmpty {
-                    Section(L("Saved computers", "已保存的电脑")) {
+                    Section {
                         ForEach(model.bookmarks) { bookmark in
                             Button {
                                 if bookmark.credentials_review_required { draft = ConnectionDraft(bookmark) }
                                 else { model.connect(bookmark) }
                             } label: {
-                                ComputerRow(name:bookmark.title, detail:bookmark.relay == nil ? "\(bookmark.host):\(bookmark.port)" : bookmark.host, protocolName:bookmark.protocol.title)
+                                ComputerRow(name:bookmark.title, detail:bookmark.relay == nil ? displayAddress(bookmark.host, port: bookmark.port) : bookmark.host, protocolName:bookmark.protocol.title)
                             }
                             .accessibilityIdentifier("savedConnection-\(bookmark.id)")
                             .buttonStyle(.plain)
+                            .accessibilityHint(bookmark.credentials_review_required ? L("Review connection details", "检查连接信息") : L("Connect to this computer", "连接到此电脑"))
                             .contextMenu {
                                 Button(L("Edit", "编辑"), systemImage:"pencil") { draft = ConnectionDraft(bookmark) }
                                 Button(L("Delete", "删除"), systemImage:"trash", role:.destructive) { model.delete(bookmark) }
@@ -61,27 +62,47 @@ struct HomeView: View {
                                 Button(L("Edit", "编辑")) { draft = ConnectionDraft(bookmark) }.tint(.blue)
                             }
                         }
-                    }
+                    } header: { sectionHeading(L("Saved computers", "已保存的电脑")) }
                 }
                 Section {
                     ForEach(nearby) { device in
                         Button { draft = ConnectionDraft(device) } label: {
-                            ComputerRow(name:device.name, detail:"\(device.host):\(device.port)", protocolName:device.protocol.title)
+                            ComputerRow(name:device.name, detail:displayAddress(device.host, port: device.port), protocolName:device.protocol.title)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityHint(L("Review connection details", "检查连接信息"))
                     }
-                    if nearby.isEmpty {
-                        Label(L("No computers found", "未发现电脑"), systemImage: "wifi")
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 4)
+                    if !discoveryEnabled {
+                        NavigationLink { DiscoverySettings(model: model) } label: {
+                            Label(L("Configure discovery", "设置设备发现"), systemImage: "wifi.slash")
+                        }
+                    } else if let error = discovery.error {
+                        Text(error).font(.footnote).foregroundStyle(Color(.mobileSecondaryText))
+                        Button(L("Try again", "重试")) { model.startDiscovery() }
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            Link(L("Open system settings", "打开系统设置"), destination: url)
+                        }
+                    } else if nearby.isEmpty {
+                        HStack {
+                            Image(systemName: "wifi").accessibilityHidden(true)
+                            Text(L("No computers found", "未发现电脑"))
+                                .font(.body)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .foregroundStyle(Color(.mobileSecondaryText))
+                        .padding(.vertical, 4)
                     }
-                    if let error = discovery.error { Text(error).font(.footnote).foregroundStyle(.secondary) }
                 } header: {
-                    Text(L("Nearby computers", "附近的电脑"))
+                    sectionHeading(L("Nearby computers", "附近的电脑"))
                 } footer: {
-                    if nearby.isEmpty {
+                    if !discoveryEnabled {
+                        Text(L("Discovery is off. Choose which protocols to look for on your network.", "发现已关闭。可选择要在本地网络中发现的协议。"))
+                            .font(.footnote).foregroundStyle(Color(.mobileSecondaryText))
+                    } else if nearby.isEmpty && discovery.error == nil {
                         Text(L("Keep your computer on the same network with service broadcasting enabled, or add its address manually.",
                                "让电脑连接同一网络并开启服务广播，或手动添加地址。"))
+                            .font(.footnote).foregroundStyle(Color(.mobileSecondaryText))
                     }
                 }
             }
@@ -107,6 +128,7 @@ struct HomeView: View {
             .fullScreenCover(isPresented:$model.presentingSession) { SessionView(model:model) }
         }
     }
+    private var discoveryEnabled: Bool { model.discoverRemovent || model.discoverVNC || model.discoverRDP }
     private var welcome: some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(alignment: .top, spacing: 12) {
@@ -116,8 +138,9 @@ struct HomeView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(L("Connect to your computer", "连接到你的电脑"))
                         .font(.headline).foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
                     Text(L("Add an address, or choose a computer nearby.", "添加电脑地址，或选择附近的电脑。"))
-                        .font(.subheadline).foregroundStyle(.secondary)
+                        .font(.subheadline).foregroundStyle(Color(.mobileSecondaryText))
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -144,7 +167,7 @@ struct ComputerRow: View {
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             Image(systemName: "desktopcomputer")
-                .font(.title3).foregroundStyle(.secondary)
+                .font(.title3).foregroundStyle(Color(.mobileSecondaryText))
                 .frame(width: 28).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(name).foregroundStyle(.primary).font(.body.weight(.medium))
@@ -160,16 +183,15 @@ struct ComputerRow: View {
         .frame(minHeight: 44)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
-        .accessibilityHint(L("Connect to this computer", "连接到此电脑"))
     }
     private var protocolTag: some View {
         Text(protocolName).font(.caption.weight(.medium))
             .padding(.horizontal, 8).padding(.vertical, 3)
-            .foregroundStyle(.secondary).background(.quaternary, in: Capsule())
+            .foregroundStyle(Color(.mobileSecondaryText)).background(.quaternary, in: Capsule())
             .fixedSize()
     }
     private var address: some View {
-        Text(detail).font(.subheadline).foregroundStyle(.secondary)
+        Text(detail).font(.subheadline).foregroundStyle(Color(.mobileSecondaryText))
             .lineLimit(typeSize.isAccessibilitySize ? nil : 1).truncationMode(.middle)
     }
 }
@@ -179,19 +201,6 @@ struct MobileContentWidth: ViewModifier {
     func body(content: Content) -> some View {
         content.frame(maxWidth: 720).frame(maxWidth: .infinity)
             .background(Color(uiColor: .systemGroupedBackground))
-    }
-}
-
-/// Labels, controls and text fields follow the same adaptive form alignment.
-struct ConnectionField<Content: View>: View {
-    let title: String
-    @ViewBuilder var content: Content
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.subheadline).foregroundStyle(.secondary)
-            content.frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.vertical, 4)
     }
 }
 
@@ -218,29 +227,29 @@ struct ConnectionForm: View {
         NavigationStack {
             VStack(spacing: 0) {
                 Form {
-                    Section(L("Computer", "电脑")) {
+                    Section {
                         if typeSize.isAccessibilitySize {
                             protocolPicker.pickerStyle(.menu)
                         } else {
                             protocolPicker.pickerStyle(.segmented)
                         }
-                        ConnectionField(title: L("Name", "名称")) {
+                        connectionField(L("Name", "名称"), field: .name) {
                             TextField(L("Optional", "选填"), text: $draft.name)
-                                .accessibilityIdentifier("connectionName").focused($focused, equals: .name)
+                                .accessibilityIdentifier("connectionName")
                         }
-                        ConnectionField(title: draft.useRelay ? L("Room or connection code", "房间或连接码") : (draft.protocol == .removent ? L("Address or connection code", "地址或连接码") : L("Address", "地址"))) {
-                            TextField(draft.useRelay ? L("Room or code", "房间或连接码") : (draft.protocol == .removent ? L("IP, hostname or code", "IP、域名或连接码") : L("IP or hostname", "IP 或域名")), text: $draft.host)
+                        connectionField(draft.useRelay ? L("Room or connection code", "房间或连接码") : (draft.protocol == .removent ? L("Address or connection code", "地址或连接码") : L("Address", "地址")), field: .host) {
+                            TextField(draft.useRelay ? "studio" : "mac.local", text: $draft.host)
                                 .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                                .accessibilityIdentifier("connectionHost").focused($focused, equals: .host)
+                                .accessibilityIdentifier("connectionHost")
                         }
                         if !draft.useRelay && !draft.isPairingCode {
-                            ConnectionField(title: L("Port", "端口")) {
+                            connectionField(L("Port", "端口"), field: .port) {
                                 TextField(L("Port", "端口"), text: $draft.port)
                                     .keyboardType(.numberPad)
-                                    .accessibilityIdentifier("connectionPort").focused($focused, equals: .port)
+                                    .accessibilityIdentifier("connectionPort")
                             }
                         }
-                    }
+                    } header: { sectionHeading(L("Computer", "电脑")) }
                     if draft.protocol == .removent {
                         Section {
                             Picker(L("Quality ceiling", "画质上限"), selection: $draft.videoQuality) {
@@ -249,22 +258,21 @@ struct ConnectionForm: View {
                                 }
                             }.accessibilityIdentifier("videoQuality")
                         }
-                        Section(L("Relay", "中继")) {
+                        Section {
                             Toggle(L("Connect through relay", "通过中继连接"), isOn: $draft.useRelay)
                                 .accessibilityIdentifier("useRelay")
                             if draft.useRelay {
-                                ConnectionField(title: L("Relay address", "中继地址")) {
+                                connectionField(L("Relay address", "中继地址"), field: .relayEndpoint) {
                                     TextField("removent://relay.example:443", text: $draft.relayEndpoint)
-                                        .focused($focused, equals: .relayEndpoint).accessibilityIdentifier("relayEndpoint")
                                         .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                                        .accessibilityIdentifier("relayEndpoint")
                                 }
                                 Picker(L("Transport", "传输方式"), selection: $draft.relayTransport) {
                                     Text("Cloudflare / HTTPS").tag("websocket")
                                     Text("VPS / QUIC").tag("quic")
                                 }.accessibilityIdentifier("relayTransport")
-                                ConnectionField(title: L("SNI (optional)", "SNI（选填）")) {
+                                connectionField(L("SNI (optional)", "SNI（选填）"), field: .relayServerName) {
                                     TextField(L("Default: relay hostname", "默认使用中继域名"), text: $draft.relayServerName)
-                                        .focused($focused, equals: .relayServerName)
                                         .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
                                         .accessibilityIdentifier("relayServerName")
                                 }
@@ -272,18 +280,17 @@ struct ConnectionForm: View {
                                     .accessibilityIdentifier("verifyRelayCertificate")
                                 if !draft.verifyRelayCertificate {
                                     Text(L("The connection is encrypted, but the relay's identity is not verified.", "连接仍然加密，但不验证中继的身份。"))
-                                        .font(.footnote).foregroundStyle(.secondary)
+                                        .font(.footnote).foregroundStyle(Color(.mobileSecondaryText))
                                 }
 
                             }
-                        }
+                        } header: { sectionHeading(L("Relay", "中继")) }
                     }
                     if draft.protocol != .removent || draft.useRelay {
                         Section {
                             if draft.protocol != .removent {
-                                ConnectionField(title: L("Username", "用户名")) {
+                                connectionField(L("Username", "用户名"), field: .username) {
                                     TextField(draft.protocol == .vnc ? L("Optional for VNC", "VNC 可选填") : L("Username", "用户名"), text: $draft.username)
-                                        .focused($focused, equals: .username)
                                         .textInputAutocapitalization(.never).autocorrectionDisabled().textContentType(.username)
                                 }
                             }
@@ -292,25 +299,24 @@ struct ConnectionForm: View {
                                     .accessibilityIdentifier("replaceSavedPassword")
                             }
                             if !draft.hasSavedPassword || draft.replaceSavedPassword {
-                                ConnectionField(title: draft.useRelay ? L("Relay access password", "中继访问密码") : L("Password", "密码")) {
+                                connectionField(draft.useRelay ? L("Relay access password", "中继访问密码") : L("Password", "密码"), field: .password) {
                                     SecureField(draft.useRelay ? L("Optional", "选填") : L("Password", "密码"), text: $draft.password)
-                                        .focused($focused, equals: .password)
                                         .textContentType(.password).accessibilityIdentifier("connectionPassword")
                                 }
                             }
                             if draft.protocol == .rdp {
-                                ConnectionField(title: L("Domain", "域")) {
+                                connectionField(L("Domain", "域"), field: .domain) {
                                     TextField(L("Optional", "选填"), text: $draft.domain)
-                                        .focused($focused, equals: .domain)
                                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                                 }
                                 Toggle(L("Allow untrusted certificate", "允许不受信任的证书"), isOn: $draft.allowUntrustedCertificate)
                                     .accessibilityIdentifier("allowUntrustedCertificate")
                             }
-                        } header: { Text(L("Authentication", "身份验证")) } footer: {
+                        } header: { sectionHeading(L("Authentication", "身份验证")) } footer: {
                             Text(draft.hasSavedPassword && !draft.replaceSavedPassword
                                 ? L("The saved password is kept for this computer and account.", "将保留此电脑和账号已保存的密码。")
                                 : (draft.useRelay ? L("Provided by the relay administrator, if required.", "仅在中继要求时填写，由管理员提供。") : L("Saved credentials are stored in Keychain.", "保存的凭据存放在系统钥匙串中。")))
+                                .font(.footnote).foregroundStyle(Color(.mobileSecondaryText))
                         }
                     }
                     NativeCredentialFields(credentials: $draft.nativeCredentials) {
@@ -322,18 +328,6 @@ struct ConnectionForm: View {
                     }
                 }
                 .scrollDismissesKeyboard(.interactively)
-                .overlay(alignment: .bottom) {
-                    LinearGradient(
-                        colors: [
-                            Color(uiColor: .systemGroupedBackground).opacity(0),
-                            Color(uiColor: .systemGroupedBackground),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: 12)
-                    .allowsHitTesting(false)
-                }
 
                 VStack(spacing: 8) {
                     if let failure {
@@ -347,6 +341,8 @@ struct ConnectionForm: View {
                     HStack(spacing: 10) {
                         Button(action: connect) {
                             Text(L("Connect", "连接"))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(PrimaryActionStyle())
@@ -356,9 +352,11 @@ struct ConnectionForm: View {
                         if editingField {
                             Button(action: dismissKeyboard) {
                                 Image(systemName: "keyboard.chevron.compact.down")
-                                    .font(.body.weight(.medium))
+                                    .font(.system(size: 20, weight: .medium))
+                                    .frame(minWidth: 32, minHeight: 32)
                             }
                             .buttonStyle(.glass)
+                            .buttonBorderShape(.circle)
                             .controlSize(compactKeyboardBar ? .regular : .large)
                             .accessibilityLabel(L("Done", "完成"))
                             .accessibilityIdentifier("dismissKeyboard")
@@ -433,6 +431,17 @@ struct ConnectionForm: View {
         }
         .interactiveDismissDisabled(connecting)
     }
+    private func connectionField<Content: View>(_ title: String, field: Field, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.subheadline).foregroundStyle(Color(.mobileSecondaryText)).accessibilityHidden(true)
+            content().focused($focused, equals: field).accessibilityLabel(title)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture().onEnded { focused = field })
+    }
+
     private var protocolPicker: some View {
         Picker(L("Protocol", "协议"), selection: $draft.protocol) {
             ForEach(ConnectionProtocol.allCases) { Text($0.title).tag($0) }
@@ -468,6 +477,7 @@ struct TouchModePicker: View {
         } label: {
             Label(L("Input mode", "输入方式"), systemImage: "hand.point.up.left")
         }
+        .menuActionDismissBehavior(.enabled)
         .accessibilityIdentifier("touchModePicker")
     }
 }
@@ -497,7 +507,7 @@ struct SettingsView: View {
                                 .background(.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 13))
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(UIDevice.current.name).font(.headline)
-                                Text(L("Device identity", "本机身份")).font(.subheadline).foregroundStyle(.secondary)
+                                Text(L("Device identity", "本机身份")).font(.subheadline).foregroundStyle(Color(.mobileSecondaryText))
                             }
                         }.padding(.vertical, 6)
                     }
@@ -506,34 +516,38 @@ struct SettingsView: View {
                     TouchModePicker(mode: $touchMode)
                     Toggle(isOn: $model.audioEnabled) { Label(L("Remote audio", "远程音频"), systemImage: "speaker.wave.2") }
                     Toggle(isOn: $model.clipboardEnabled) { Label(L("Text clipboard", "文本剪贴板"), systemImage: "doc.on.clipboard") }
-                } header: { Text(L("Remote session", "远程会话")) } footer: {
+                } header: { sectionHeading(L("Remote session", "远程会话")) } footer: {
                     Text(L("Audio and clipboard changes apply to the next connection.", "音频与剪贴板设置在下次连接时生效。"))
+                        .font(.footnote).foregroundStyle(Color(.mobileSecondaryText))
                 }
-                Section(L("Connections", "连接")) {
+                Section {
                     NavigationLink {
-                        Form {
-                            Section(L("Discover nearby computers", "发现附近电脑")) {
-                                Toggle("Removent", isOn: $model.discoverRemovent)
-                                Toggle("VNC", isOn: $model.discoverVNC)
-                                Toggle("RDP", isOn: $model.discoverRDP)
-                            }
-                        }.navigationTitle(L("LAN discovery", "局域网发现"))
+                        DiscoverySettings(model: model)
                     } label: { Label(L("LAN discovery", "局域网发现"), systemImage: "network") }
                     if let sync = model.cloudSync {
                         NavigationLink {
                             Form { MobileCloudSyncSection(sync: sync) }
                                 .navigationTitle("iCloud")
-                        } label: { Label("iCloud", systemImage: "icloud") }
+                        } label: {
+                            HStack {
+                                Image(systemName: "icloud").foregroundStyle(.tint)
+                                    .frame(minWidth: 24).accessibilityHidden(true)
+                                Text("iCloud")
+                                    .font(.body)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
                         .accessibilityIdentifier("cloudSettings")
                     }
-                }
+                } header: { sectionHeading(L("Connections", "连接")) }
                 Section {
                     Link(destination: URL(string: L("https://removent.pwp.sh/privacy/", "https://removent.pwp.sh/zh/privacy/"))!) {
                         Label(L("Privacy policy", "隐私政策"), systemImage: "hand.raised")
-                    }.accessibilityIdentifier("privacyPolicyLink")
+                    }.tint(Color(.mobileLink)).accessibilityIdentifier("privacyPolicyLink")
                     Link(destination: URL(string: L("https://removent.pwp.sh/support/", "https://removent.pwp.sh/zh/support/"))!) {
                         Label(L("Support", "支持与反馈"), systemImage: "questionmark.circle")
-                    }.accessibilityIdentifier("supportLink")
+                    }.tint(Color(.mobileLink)).accessibilityIdentifier("supportLink")
                     NavigationLink {
                         LicenseNoticesView()
                             .navigationTitle(L("Open-source licenses", "开源许可"))
@@ -541,9 +555,9 @@ struct SettingsView: View {
                     } label: {
                         Label(L("Open-source licenses", "开源许可"), systemImage: "doc.text")
                     }.accessibilityIdentifier("licenseNoticesButton")
-                } header: { Text(L("About", "关于")) } footer: {
+                } header: { sectionHeading(L("About", "关于")) } footer: {
                     if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
-                        Text("Removent \(version)").monospacedDigit()
+                        Text("Removent \(version)").font(.footnote).monospacedDigit().foregroundStyle(Color(.mobileSecondaryText))
                     }
                 }
             }
@@ -554,6 +568,22 @@ struct SettingsView: View {
                 Button(L("Done", "完成"), systemImage: "checkmark") { dismiss() }.labelStyle(.iconOnly)
             } }
         }
+    }
+}
+
+private struct DiscoverySettings: View {
+    @ObservedObject var model: ControllerModel
+
+    var body: some View {
+        Form {
+            Section(L("Discover nearby computers", "发现附近电脑")) {
+                Toggle("Removent", isOn: $model.discoverRemovent)
+                Toggle("VNC", isOn: $model.discoverVNC)
+                Toggle("RDP", isOn: $model.discoverRDP)
+            }
+        }
+        .modifier(MobileContentWidth())
+        .navigationTitle(L("LAN discovery", "局域网发现"))
     }
 }
 
@@ -577,9 +607,12 @@ struct LicenseNoticesView: UIViewRepresentable {
     func updateUIView(_ view: UITextView, context: Context) {}
 }
 
-/// System styles inherit Liquid Glass and the user's accessibility preferences.
+private func sectionHeading(_ title: String) -> some View {
+    Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(Color(.mobileSecondaryText))
+}
+
 struct PrimaryActionStyle: PrimitiveButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        Button(configuration).buttonStyle(.glassProminent)
+        Button(configuration).buttonStyle(.glassProminent).tint(Color(.mobilePrimaryAction))
     }
 }

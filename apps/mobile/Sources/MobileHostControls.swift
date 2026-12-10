@@ -20,8 +20,8 @@ struct MobileHostControls: View {
                                 .lineLimit(1)
                         }
                         .padding(.horizontal, 10)
-                        .frame(minWidth: 44, minHeight: 38)
-                        .contentShape(Capsule())
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.primary)

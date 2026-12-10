@@ -191,6 +191,10 @@ struct RemoteTouchArbiter {
             return []
         case .twoUndecided:
             if active.count >= 3 { beginThreePan(active) }
+            else if active.contains(where: { $0.id != twoIDA && $0.id != twoIDB }) {
+                // One finger lifted and was replaced before the other lifted.
+                phase = .absorbingLift
+            }
             return []
         case .twoScroll:
             if active.count >= 3 { beginThreePan(active); return [.scrollEnded] }
@@ -283,6 +287,13 @@ struct RemoteTouchArbiter {
             dragTouchLocations = [sample.id: sample.location]
             return delta == .zero ? [] : [.dragChanged(delta: delta, location: sample.location)]
         case .twoUndecided:
+            if active.count == 1, let sample = active.first {
+                let start = sample.id == twoIDA ? twoStartA : twoStartB
+                if Self.distance(sample.location, start) >= Self.twoTapMaxPan {
+                    phase = .absorbingLift
+                }
+                return []
+            }
             guard active.count == 2, let (a, b) = matchTwoTouches(in: active) else { return [] }
             return evaluateTwoFingerUndecided(a: a, b: b, zoomScale: zoomScale, minZoom: minZoom, maxZoom: maxZoom)
         case .twoScroll:
@@ -494,11 +505,11 @@ struct RemoteTouchArbiter {
         let canZoomInDir = (spanDelta > 0 && zoomScale < maxZoom - 0.01)
             || (spanDelta < 0 && zoomScale > minZoom + 0.01)
 
-        let shouldZoom = canZoomInDir && (
-            (fingersOpposing && absSpanDelta >= 12 && scaleDelta >= 0.10)
+        // A pinch at either zoom limit is still a local gesture. The canvas
+        // clamps its scale and can follow a reversal within the same gesture.
+        let shouldZoom = (fingersOpposing && absSpanDelta >= 12 && scaleDelta >= 0.10)
             || (!fingersParallel && absSpanDelta >= 16 && scaleDelta >= 0.14 && absSpanDelta >= panDist * 1.05)
             || (absSpanDelta >= 28 && scaleDelta >= 0.22 && absSpanDelta >= panDist * 1.25)
-        )
         if shouldZoom {
             phase = .twoZoom
             let deadzone = min(10, absSpanDelta * 0.7)
@@ -510,14 +521,12 @@ struct RemoteTouchArbiter {
 
         let shouldScroll = panDist >= 10 && (
             (fingersParallel && (!canZoomInDir || panDist >= absSpanDelta * 0.9 || scaleDelta < 0.18))
-            || !canZoomInDir
             || (panDist >= 14 && panDist >= absSpanDelta * 1.35 && scaleDelta < 0.16)
         )
         if shouldScroll {
             phase = .twoScroll
-            let step = CGPoint(x: c.x - twoLastCentroid.x, y: c.y - twoLastCentroid.y)
             twoLastCentroid = c
-            return [.scrollBegan(anchor: twoStartCentroid, delta: step == .zero ? panVec : step)]
+            return [.scrollBegan(anchor: twoStartCentroid, delta: panVec)]
         }
 
         twoLastCentroid = c

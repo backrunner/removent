@@ -56,8 +56,12 @@ final class NativeCredentialsTests: XCTestCase {
 
         edit(app, bookmark)
         let keep = app.switches["nativeRemember-password"]
-        for _ in 0..<5 where !keep.isHittable { app.swipeUp() }
+        for _ in 0..<5 {
+            if keep.isHittable && keep.frame.maxY < app.buttons["connectButton"].frame.minY { break }
+            app.swipeUp()
+        }
         keep.coordinate(withNormalizedOffset:CGVector(dx:0.9, dy:0.5)).tap()
+        XCTAssertEqual(keep.value as? String, "0")
         app.buttons["saveConnectionButton"].tap()
         XCTAssertTrue(bookmark.waitForExistence(timeout:5)); bookmark.tap()
         XCTAssertTrue(password.waitForExistence(timeout:10))

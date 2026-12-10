@@ -729,12 +729,16 @@ final class ConnectionTests: XCTestCase {
 
     func testCoreScreenAccessibility() throws {
         let app = XCUIApplication()
-        app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
-        app.launch()
+        let arguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         let checks: XCUIAccessibilityAuditType = [.hitRegion, .sufficientElementDescription, .textClipped, .trait]
-        try app.performAccessibilityAudit(for: checks)
-        app.buttons["Settings"].tap()
-        try app.performAccessibilityAudit(for: checks)
+        for (mode, title) in [("direct", "Direct touch"), ("trackpad", "Trackpad")] {
+            app.launchArguments = arguments + ["-touchMode", mode]
+            app.launch()
+            if mode == "direct" { try app.performAccessibilityAudit(for: checks) }
+            app.buttons["Settings"].tap()
+            XCTAssertEqual(app.buttons["touchModePicker"].value as? String, title)
+            try app.performAccessibilityAudit(for: checks)
+        }
         openConnectionAfterSettings(app, doneTitle: "Done")
         try app.performAccessibilityAudit(for: checks)
     }
@@ -771,6 +775,15 @@ final class ConnectionTests: XCTestCase {
         XCTAssertTrue(app.buttons["Cancel"].isHittable)
         XCTAssertTrue(app.buttons["connectButton"].exists)
         app.buttons["Cancel"].tap()
+        app.buttons["Settings"].tap()
+        let inputMode = app.buttons["touchModePicker"]
+        for _ in 0..<4 where !inputMode.isHittable { app.swipeUp() }
+        XCTAssertTrue(inputMode.isHittable)
+        inputMode.tap()
+        app.buttons["Direct touch"].tap()
+        XCTAssertTrue(app.navigationBars.buttons["Done"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(inputMode.value as? String, "Direct touch")
+        capture(app, "Input mode at largest text size")
         app.terminate()
         app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
         app.launchArguments += ["-AppleInterfaceStyle", "Dark"]

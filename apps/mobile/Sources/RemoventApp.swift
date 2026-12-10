@@ -472,12 +472,42 @@ struct TouchModePicker: View {
     var modes: [TouchMode] = TouchMode.desktopCases
 
     var body: some View {
-        Picker(selection: $mode) {
-            ForEach(modes, id: \.self) { Text($0.title).tag($0) }
+        let title = L("Input mode", "输入方式")
+        Menu {
+            ForEach(modes, id: \.self) { option in
+                Button {
+                    mode = option
+                } label: {
+                    if option == mode {
+                        Label(option.title, systemImage: "checkmark")
+                    } else {
+                        Text(option.title)
+                    }
+                }
+                .accessibilityAddTraits(option == mode ? .isSelected : [])
+            }
         } label: {
-            Label(L("Input mode", "输入方式"), systemImage: "hand.point.up.left")
+            LabeledContent {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(mode.title)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .accessibilityHidden(true)
+                }
+                .foregroundStyle(.secondary)
+            } label: {
+                Label {
+                    Text(title).foregroundStyle(.primary)
+                } icon: {
+                    Image(systemName: "hand.point.up.left").foregroundStyle(.tint)
+                }
+            }
+            .contentShape(Rectangle())
         }
         .menuActionDismissBehavior(.enabled)
+        .accessibilityLabel(Text(title))
+        .accessibilityValue(Text(mode.title))
         .accessibilityIdentifier("touchModePicker")
     }
 }

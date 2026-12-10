@@ -1,4 +1,4 @@
-Removent 0.2.1 (1), com.alkinum.removent.mobile
+Removent 0.2.1 (2), com.alkinum.removent.mobile
 Removent is a free iPhone and iPad controller for computers the user owns or has permission to use. It mirrors the computer's desktop, including applications already running there. The app has no Removent account, paid content or in-app purchases.
 
 Try the native connection on a local network

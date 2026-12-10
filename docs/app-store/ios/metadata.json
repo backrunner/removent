@@ -1,7 +1,7 @@
 {
   "bundle_id": "com.alkinum.removent.mobile",
   "version": "0.2.1",
-  "build": "1",
+  "build": "2",
   "primary_language_suggestion": "en-US",
   "sku_suggestion_for_new_record": "removent-ios",
   "operator": "Alkinum",

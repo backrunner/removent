@@ -29,7 +29,7 @@ targets:
         UIBackgroundModes: [remote-notification]
         CFBundleDisplayName: Removent
         CFBundleShortVersionString: "0.2.1"
-        CFBundleVersion: "1"
+        CFBundleVersion: "2"
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true

@@ -209,3 +209,88 @@ jobs:
             "${RELAY_ASSETS[@]}" \
             --verify-tag --title "Removent Relay v${VERSION}" \
             "${NOTES_FLAGS[@]}" "${RELEASE_FLAGS[@]}"
+      - name: Generate Formula/removent-relay.rb
+        if: steps.meta.outputs.channel != 'beta'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          SEMVER_TAG: ${{ steps.meta.outputs.semver_tag }}
+        run: |
+          set -euo pipefail
+          MACOS_SHA="$(awk '{print $1}' "dist/relay/removent-relay-${SEMVER_TAG}-macos-universal.tar.gz.sha256")"
+          LINUX_ARM64_SHA="$(awk '{print $1}' "dist/relay/removent-relay-${SEMVER_TAG}-linux-aarch64.tar.gz.sha256")"
+          LINUX_X64_SHA="$(awk '{print $1}' "dist/relay/removent-relay-${SEMVER_TAG}-linux-x86_64.tar.gz.sha256")"
+          mkdir -p tap-out/Formula
+          cat <<EOF > tap-out/Formula/removent-relay.rb
+          # frozen_string_literal: true
+
+          class RemoventRelay < Formula
+            desc "Self-hosted relay server for Removent remote desktop"
+            homepage "https://github.com/backrunner/removent"
+            version "${VERSION}"
+            license "Apache-2.0"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/backrunner/removent/releases/download/${TAG}/removent-relay-${SEMVER_TAG}-macos-universal.tar.gz"
+                sha256 "${MACOS_SHA}"
+              end
+
+              on_intel do
+                url "https://github.com/backrunner/removent/releases/download/${TAG}/removent-relay-${SEMVER_TAG}-macos-universal.tar.gz"
+                sha256 "${MACOS_SHA}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/backrunner/removent/releases/download/${TAG}/removent-relay-${SEMVER_TAG}-linux-aarch64.tar.gz"
+                sha256 "${LINUX_ARM64_SHA}"
+              end
+
+              on_intel do
+                url "https://github.com/backrunner/removent/releases/download/${TAG}/removent-relay-${SEMVER_TAG}-linux-x86_64.tar.gz"
+                sha256 "${LINUX_X64_SHA}"
+              end
+            end
+
+            def install
+              bin.install "removent-relay"
+            end
+
+            test do
+              assert_match "removent-relay #{version}", shell_output("#{bin}/removent-relay --version")
+            end
+          end
+          EOF
+      - uses: actions/upload-artifact@v4
+        if: steps.meta.outputs.channel != 'beta'
+        with:
+          name: homebrew-formula-relay
+          path: tap-out/Formula/removent-relay.rb
+      - name: Push Formula/removent-relay.rb to personal Homebrew tap
+        if: steps.meta.outputs.channel != 'beta'
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'backrunner/homebrew-tap' }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning title=Homebrew tap push skipped::Set HOMEBREW_TAP_TOKEN secret (PAT with contents:write on ${TAP_REPO}) to auto-update Formula/removent-relay.rb."
+            exit 0
+          fi
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap-repo
+          mkdir -p tap-repo/Formula
+          cp tap-out/Formula/removent-relay.rb tap-repo/Formula/removent-relay.rb
+          cd tap-repo
+          if git diff --quiet -- Formula/removent-relay.rb && [ -z "$(git ls-files --others --exclude-standard Formula/removent-relay.rb)" ]; then
+            echo "Homebrew formula in ${TAP_REPO} is already up to date."
+            exit 0
+          fi
+          git config user.name "BackRunner"
+          git config user.email "dev@backrunner.top"
+          git config commit.gpgsign false
+          git add Formula/removent-relay.rb
+          git commit -m "chore(removent-relay): update formula to v${VERSION}"
+          git push origin HEAD

@@ -293,3 +293,138 @@ jobs:
           trap 'rm -f "$UPDATE_SIGNING_KEY_FILE"' EXIT
           printf '%s\n' "$UPDATE_SIGNING_KEY" > "$UPDATE_SIGNING_KEY_FILE"
           bash scripts/release/publish_release.sh
+
+  update-homebrew-tap:
+    name: Update Homebrew tap
+    needs: [resolve, release]
+    if: ${{ !contains(needs.resolve.outputs.version, '-') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-release
+          path: dist
+      - uses: actions/download-artifact@v4
+        if: ${{ needs.resolve.outputs.include_relay == '1' }}
+        with:
+          pattern: relay-linux-*
+          path: dist/relay
+          merge-multiple: true
+      - name: Generate Homebrew tap files
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SEMVER_TAG: ${{ needs.resolve.outputs.semver_tag }}
+          INCLUDE_RELAY: ${{ needs.resolve.outputs.include_relay }}
+        run: |
+          set -euo pipefail
+          DMG_SHA="$(sha256sum "dist/Removent-${VERSION}-macos-arm64.dmg" | awk '{print $1}')"
+          mkdir -p tap-out/Casks
+          cat <<EOF > tap-out/Casks/removent.rb
+          cask "removent" do
+            version "${VERSION}"
+            sha256 "${DMG_SHA}"
+
+            url "https://github.com/backrunner/removent/releases/download/${TAG}/Removent-#{version}-macos-arm64.dmg"
+            name "Removent"
+            desc "Remote desktop host with mobile controllers over LAN or self-hosted relay"
+            homepage "https://github.com/backrunner/removent"
+
+            livecheck do
+              url :url
+              strategy :github_latest
+            end
+
+            auto_updates true
+            depends_on arch: :arm64
+            depends_on :macos
+
+            app "Removent.app"
+          end
+          EOF
+
+          if [ "$INCLUDE_RELAY" = "1" ]; then
+            MACOS_SHA="$(sha256sum "dist/removent-relay-${SEMVER_TAG}-macos-universal.tar.gz" 2>/dev/null || sha256sum "dist/relay/removent-relay-${SEMVER_TAG}-macos-universal.tar.gz")"
+            MACOS_SHA="$(echo "$MACOS_SHA" | awk '{print $1}')"
+            LINUX_ARM64_SHA="$(sha256sum "dist/relay/removent-relay-${SEMVER_TAG}-linux-aarch64.tar.gz" | awk '{print $1}')"
+            LINUX_X64_SHA="$(sha256sum "dist/relay/removent-relay-${SEMVER_TAG}-linux-x86_64.tar.gz" | awk '{print $1}')"
+            mkdir -p tap-out/Formula
+            cat <<EOF > tap-out/Formula/removent-relay.rb
+          # frozen_string_literal: true
+
+          class RemoventRelay < Formula
+            desc "Self-hosted relay server for Removent remote desktop"
+            homepage "https://github.com/backrunner/removent"
+            version "${VERSION}"
+            license "Apache-2.0"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/backrunner/removent/releases/download/${TAG}/removent-relay-${SEMVER_TAG}-macos-universal.tar.gz"
+                sha256 "${MACOS_SHA}"
+              end
+
+              on_intel do
+                url "https://github.com/backrunner/removent/releases/download/${TAG}/removent-relay-${SEMVER_TAG}-macos-universal.tar.gz"
+                sha256 "${MACOS_SHA}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/backrunner/removent/releases/download/${TAG}/removent-relay-${SEMVER_TAG}-linux-aarch64.tar.gz"
+                sha256 "${LINUX_ARM64_SHA}"
+              end
+
+              on_intel do
+                url "https://github.com/backrunner/removent/releases/download/${TAG}/removent-relay-${SEMVER_TAG}-linux-x86_64.tar.gz"
+                sha256 "${LINUX_X64_SHA}"
+              end
+            end
+
+            def install
+              bin.install "removent-relay"
+            end
+
+            test do
+              assert_match "removent-relay #{version}", shell_output("#{bin}/removent-relay --version")
+            end
+          end
+          EOF
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-tap-files
+          path: tap-out/
+      - name: Push updates to personal Homebrew tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'backrunner/homebrew-tap' }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning title=Homebrew tap push skipped::Set HOMEBREW_TAP_TOKEN secret (PAT with contents:write on ${TAP_REPO}) to auto-update Removent tap entries."
+            exit 0
+          fi
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap-repo
+          mkdir -p tap-repo/Casks tap-repo/Formula
+          cp tap-out/Casks/removent.rb tap-repo/Casks/removent.rb
+          paths=(Casks/removent.rb)
+          if [ -f tap-out/Formula/removent-relay.rb ]; then
+            cp tap-out/Formula/removent-relay.rb tap-repo/Formula/removent-relay.rb
+            paths+=(Formula/removent-relay.rb)
+          fi
+          cd tap-repo
+          if git diff --quiet -- "${paths[@]}" && [ -z "$(git ls-files --others --exclude-standard "${paths[@]}")" ]; then
+            echo "Homebrew tap entries in ${TAP_REPO} are already up to date."
+            exit 0
+          fi
+          git config user.name "BackRunner"
+          git config user.email "dev@backrunner.top"
+          git config commit.gpgsign false
+          git add "${paths[@]}"
+          git commit -m "chore(removent): update homebrew tap to v${VERSION}"
+          git push origin HEAD

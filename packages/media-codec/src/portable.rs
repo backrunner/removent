@@ -1,4 +1,7 @@
-//! CPU H.264/AV1 implementation for Windows and Linux.
+//! H.264 and AV1 software codecs, with optional Windows DXVA decoding.
+#[cfg(windows)]
+#[path = "windows/mod.rs"]
+mod dxva;
 use crate::av1::{Av1Decoder, Av1Encoder};
 use removent_proto::CodecId;
 use std::sync::{Arc, Mutex, mpsc};
@@ -18,6 +21,9 @@ pub fn av1_hardware_support() -> Av1HardwareSupport {
     }
 }
 pub fn hevc_hardware_support() -> (bool, bool) {
+    #[cfg(windows)]
+    return (dxva::hevc_probe(), false);
+    #[cfg(not(windows))]
     (false, false)
 }
 #[derive(Debug, thiserror::Error)]
@@ -88,7 +94,12 @@ impl VideoEncoder {
         bitrate: u32,
         fps: u8,
     ) -> Result<Self, VideoError> {
-        if width == 0 || height == 0 || fps == 0 || width % 2 != 0 || height % 2 != 0 {
+        if width == 0
+            || height == 0
+            || fps == 0
+            || !width.is_multiple_of(2)
+            || !height.is_multiple_of(2)
+        {
             return Err(VideoError::Surface("invalid video geometry".into()));
         }
         let (h264, av1) = match codec {
@@ -288,7 +299,18 @@ impl VideoEncoder {
         match *buffer {}
     }
 }
+fn software_h264(params: &[Vec<u8>]) -> Result<Decoder, VideoError> {
+    let mut d = openh264::decoder::Decoder::new()?;
+    for p in params {
+        let mut bytes = vec![0, 0, 0, 1];
+        bytes.extend(p);
+        d.decode(&bytes)?;
+    }
+    Ok(Decoder::H264(d))
+}
 enum Decoder {
+    #[cfg(windows)]
+    Direct3D(dxva::Worker, CodecId),
     H264(openh264::decoder::Decoder),
     Av1(Av1Decoder),
 }
@@ -330,17 +352,33 @@ impl VideoDecoder {
         _native: bool,
         output: impl Fn(DecodedBgra) + Send + Sync + 'static,
     ) -> Result<Self, VideoError> {
+        Self::with_backend(codec, width, height, params, true, output)
+    }
+    /// Keep a failed Windows H.264 backend disabled across IDR rebuilds.
+    pub fn with_backend(
+        codec: CodecId,
+        width: usize,
+        height: usize,
+        params: &[Vec<u8>],
+        _hardware: bool,
+        output: impl Fn(DecodedBgra) + Send + Sync + 'static,
+    ) -> Result<Self, VideoError> {
         let decoder = match codec {
-            CodecId::H264 => {
-                let mut d = openh264::decoder::Decoder::new()?;
-                for p in params {
-                    let mut bytes = vec![0, 0, 0, 1];
-                    bytes.extend(p);
-                    d.decode(&bytes)?;
+            #[cfg(windows)]
+            CodecId::H264 if !_hardware => software_h264(params)?,
+            #[cfg(windows)]
+            CodecId::H264 | CodecId::Hevc => match dxva::Worker::start(codec, width, height) {
+                Ok(worker) => Decoder::Direct3D(worker, codec),
+                Err(e) if codec == CodecId::H264 => {
+                    tracing::debug!(%e,"DXVA unavailable, using OpenH264");
+                    software_h264(params)?
                 }
-                Decoder::H264(d)
-            }
+                Err(e) => return Err(e),
+            },
+            #[cfg(not(windows))]
+            CodecId::H264 => software_h264(params)?,
             CodecId::Av1 => Decoder::Av1(Av1Decoder::new(width, height)?),
+            #[cfg(not(windows))]
             _ => return Err(VideoError::Unsupported),
         };
         Ok(Self {
@@ -351,6 +389,10 @@ impl VideoDecoder {
             rx: Mutex::new(mpsc::channel().1),
         })
     }
+    #[cfg(windows)]
+    pub fn using_dxva(&self) -> bool {
+        matches!(*self.decoder.lock().unwrap(), Decoder::Direct3D(..))
+    }
     pub fn dimensions(&self) -> (usize, usize) {
         (self.width, self.height)
     }
@@ -359,7 +401,24 @@ impl VideoDecoder {
     }
     pub fn decode_annexb(&self, bytes: &[u8], pts_us: i64) -> Result<(), VideoError> {
         use openh264::formats::YUVSource;
-        match &mut *self.decoder.lock().unwrap() {
+        let mut decoder = self.decoder.lock().unwrap();
+        #[cfg(windows)]
+        if let Decoder::Direct3D(worker, codec) = &*decoder {
+            match worker.decode(bytes, pts_us) {
+                Ok(frame) => {
+                    (self.output)(frame);
+                    return Ok(());
+                }
+                Err(e) if *codec == CodecId::H264 && annexb_has_idr(bytes, false) => {
+                    tracing::warn!(%e,"DXVA rejected keyframe, using OpenH264");
+                    *decoder = software_h264(&extract_param_sets(bytes, false))?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        match &mut *decoder {
+            #[cfg(windows)]
+            Decoder::Direct3D(..) => unreachable!(),
             Decoder::Av1(d) => {
                 for frame in d.decode(bytes, pts_us)? {
                     (self.output)(frame);
@@ -372,14 +431,31 @@ impl VideoDecoder {
                             "decoded dimensions differ from negotiated frame".into(),
                         ));
                     }
-                    let mut rgba = vec![0; self.width * self.height * 4];
-                    yuv.write_rgba8(&mut rgba);
-                    for p in rgba.chunks_exact_mut(4) {
-                        p.swap(0, 2);
-                    }
+                    // Both desktop encoders signal BT.709. Convert straight
+                    // into the viewer format, avoiding a second 32 MiB pass
+                    // to swap red and blue for every 4K software frame.
+                    let (ys, us, vs) = yuv.strides();
+                    let mut data = vec![0; self.width * self.height * 4];
+                    yuv::yuv420_to_bgra(
+                        &yuv::YuvPlanarImage {
+                            y_plane: yuv.y(),
+                            y_stride: ys as u32,
+                            u_plane: yuv.u(),
+                            u_stride: us as u32,
+                            v_plane: yuv.v(),
+                            v_stride: vs as u32,
+                            width: self.width as u32,
+                            height: self.height as u32,
+                        },
+                        &mut data,
+                        self.width as u32 * 4,
+                        yuv::YuvRange::Limited,
+                        yuv::YuvStandardMatrix::Bt709,
+                    )
+                    .map_err(|e| VideoError::Surface(e.to_string()))?;
                     (self.output)(DecodedBgra {
                         surface: None,
-                        data: rgba,
+                        data,
                         pts_us,
                     });
                 }

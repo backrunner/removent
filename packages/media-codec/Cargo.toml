@@ -20,6 +20,7 @@ objc = "0.2"
 
 [target.'cfg(not(target_vendor = "apple"))'.dependencies]
 openh264 = "0.9"
+yuv = "0.8"
 image = { version = "0.25", default-features = false }
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -28,3 +29,10 @@ ndk-sys = { version = "0.6", features = ["media"] }
 [dev-dependencies]
 flate2 = "1"
 png = "0.18"
+
+[target.'cfg(windows)'.dependencies]
+libloading = "0.8"
+windows = { version = "0.62", features = [
+    "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common", "Win32_Media_MediaFoundation", "Win32_System_Com",
+] }

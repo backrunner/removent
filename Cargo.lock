@@ -8881,6 +8881,7 @@ dependencies = [
  "apple-cf",
  "flate2",
  "image",
+ "libloading 0.8.9",
  "metal",
  "ndk-sys",
  "objc",
@@ -8893,6 +8894,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "videotoolbox",
+ "windows 0.62.2",
+ "yuv",
 ]
 
 [[package]]

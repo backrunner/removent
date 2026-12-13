@@ -1,3 +1,4 @@
+import { readdirSync } from 'node:fs';
 import { test, expect, type Page } from '@playwright/test';
 
 async function ready(page: Page, path: string) {
@@ -147,11 +148,22 @@ test('download stays usable when the release lookup fails', async ({ page }, tes
   await ready(page, '/download');
   await expect(page.locator('.rv-release-meta')).toContainText('Live version lookup is unavailable.');
   await expect(page.locator('.rv-release .rv-primary')).toHaveAttribute('href', 'https://github.com/backrunner/removent/releases');
-  await expect(page.getByRole('link', { name: /v0\.2\.0 release/ })).toHaveAttribute('href', /\/tag\/v0\.2\.0$/);
-  await expect(page.getByRole('link', { name: /Windows x86-64 ZIP/ })).toHaveAttribute('href', /Removent-windows-x86_64\.zip$/);
+  // A prerelease must not replace the stable downloads when the API is unavailable.
+  const tag = readdirSync(new URL('../../../docs/releases/', import.meta.url))
+    .filter(file => /^v\d+\.\d+\.\d+\.md$/.test(file))
+    .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))[0].slice(0, -3);
+  const releases = 'https://github.com/backrunner/removent/releases';
+  const checkLinks = async (releaseName: string) => {
+    await expect(page.getByRole('link', { name: releaseName, exact: true })).toHaveAttribute('href', `${releases}/tag/${tag}`);
+    await expect(page.getByRole('link', { name: /Windows x86-64/ })).toHaveAttribute('href', `${releases}/download/${tag}/Removent-windows-x86_64.zip`);
+    await expect(page.getByRole('link', { name: /Linux x86-64/ })).toHaveAttribute('href', `${releases}/download/${tag}/Removent-linux-x86_64.tar.gz`);
+  };
+  await checkLinks(`${tag} release page`);
   await expect(page.getByRole('heading', { name: 'iPhone and iPad' })).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({ path: testInfo.outputPath('download-mobile.png'), fullPage: true });
+  await ready(page, '/zh/download');
+  await checkLinks(`${tag} 发布页`);
 });
 
 test('static metadata, markdown, sitemap, assets, and download destinations are usable', async ({ page, request }) => {

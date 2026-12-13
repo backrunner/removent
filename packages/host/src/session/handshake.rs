@@ -100,6 +100,8 @@ where
     // vice versa).
     let resume_verdict: std::sync::Mutex<Option<(NegotiateAck, Caps, bool)>> =
         std::sync::Mutex::new(None);
+    let host_features =
+        super::negotiation::server_feature_bits(cfg.mobile_host, automation_supported);
     let (hello, mut sink, mut source) = conn
         .accept_handshake(|hello| {
             let verdict = hello
@@ -126,10 +128,7 @@ where
             *resume_verdict.lock().unwrap() = verdict;
             HandshakeServer {
                 proto_version: PROTO_VERSION,
-                feature_bits: super::negotiation::server_feature_bits(
-                    cfg.mobile_host,
-                    automation_supported,
-                ),
+                feature_bits: host_features,
                 device_name: cfg.device_name.clone(),
                 // Honest resume verdict (§7.4): Some(true) only when the presented token
                 // validated; Some(false) tells the client to fall back to full
@@ -179,6 +178,8 @@ where
         None
     };
 
+    let allow_hevc_fallback =
+        hello.feature_bits & host_features & removent_proto::feature_bits::HEVC_WITH_FALLBACK != 0;
     // Quick-resume path: skips pairing/admission and reuses the last negotiation
     // parameters; the old token is single-use and rotated after consumption (§7.4).
     if let Some(token) = hello.hello.resume_token
@@ -193,6 +194,15 @@ where
             super::negotiation::video_limits(cfg, &main_display, video_quality);
         ack.video.max_fps = ack.video.max_fps.clamp(1, max_fps);
         ack.video.max_bitrate_kbps = ack.video.max_bitrate_kbps.clamp(1, max_bitrate);
+        if ack.video.codec == CodecId::Hevc
+            && !super::negotiation::accepts_hevc(hello.feature_bits, cfg.mobile_host)
+        {
+            ack.video.codec = CodecId::H264;
+        }
+        let (cap_w, cap_h) = video_quality
+            .unwrap_or_default()
+            .fit_dimensions(main_display.w_px, main_display.h_px);
+        ack.video.limit_h264(cap_w, cap_h);
         ack.video.initial_scale = 1.;
         ack.audio.enabled &= peer_caps.audio;
         ack.resume_token = Some(new_token);
@@ -210,9 +220,6 @@ where
         })
         .await?;
         let cancel = CancellationToken::new();
-        let (cap_w, cap_h) = video_quality
-            .unwrap_or_default()
-            .fit_dimensions(main_display.w_px, main_display.h_px);
         let (cmd_tx, cmd_rx, controller, kf_tx, kf_rx, quality_tx, quality_rx) =
             build_session_channels(
                 ack.video.max_bitrate_kbps,
@@ -228,6 +235,7 @@ where
             .map(|clip| spawn_clip_poller(clip, cmd_tx.clone(), &cancel));
         return Ok((
             EstablishedSession {
+                allow_hevc_fallback,
                 video_quality,
                 peer_name: hello.hello.device_name.clone(),
                 peer_fp_hex: peer_fp,
@@ -407,12 +415,13 @@ where
     let selected = displays[0].id;
     let codec = preferred_video_codec(
         hello.feature_bits,
+        cfg.mobile_host,
         capture_w,
         capture_h,
         max_bitrate,
         max_fps,
     );
-    let negotiate = Negotiate {
+    let mut negotiate = Negotiate {
         displays,
         selected_display: selected,
         video: VideoParams {
@@ -426,6 +435,7 @@ where
             ..Default::default()
         },
     };
+    negotiate.video.limit_h264(capture_w, capture_h);
     sink.send(ControlMsg::NegotiateOffer {
         n: Box::new(negotiate.clone()),
     })
@@ -480,6 +490,7 @@ where
         .map(|clip| spawn_clip_poller(clip, cmd_tx.clone(), &cancel));
     Ok((
         EstablishedSession {
+            allow_hevc_fallback,
             video_quality,
             peer_name: hello.hello.device_name.clone(),
             peer_fp_hex: peer_fp,

@@ -14,6 +14,7 @@ pub mod recovery;
 pub mod saved;
 pub mod session;
 mod video_feedback;
+pub use video_feedback::{VideoDiagnostics, VideoSnapshot};
 pub mod vnc;
 pub mod wake_on_lan;
 

@@ -368,6 +368,8 @@ pub enum ControlMsg {
         /// Client-detected congestion/bufferbloat pressure.
         congested: bool,
     },
+    /// Request a one-way HEVC to H.264 switch at the next keyframe.
+    RequestH264,
 }
 
 /// Client network path profile reported via [`ControlMsg::NetworkHint`].

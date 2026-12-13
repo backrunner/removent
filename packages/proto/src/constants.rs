@@ -60,7 +60,7 @@ impl CodecId {
 }
 
 pub mod feature_bits {
-    /// Decoder accepts H264/AV1 but not HEVC; hosts must choose H264 by default.
+    /// Default to H.264 unless both sides also support HEVC_WITH_FALLBACK.
     pub const H264_ONLY: u64 = 1 << 12;
     /// Authenticated, separately authorized Computer Use RPC streams.
     pub const AUTOMATION: u64 = 1 << 10;
@@ -92,4 +92,7 @@ pub mod feature_bits {
     pub const MEDIA_PAUSE: u64 = 1 << 19;
     /// Peer supports client-reported network path/congestion negotiation (`ControlMsg::NetworkHint`).
     pub const NETWORK_HINT: u64 = 1 << 20;
+    /// A viewer may advertise H264_ONLY for old hosts plus this bit to
+    /// accept HEVC when the sender supports an in-stream H.264 fallback.
+    pub const HEVC_WITH_FALLBACK: u64 = 1 << 21;
 }

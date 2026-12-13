@@ -7,12 +7,33 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+/// Measurements for the most recent receiver report. No renderer timing is
+/// inferred from decoded frames, and an idle screen has no decode sample.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct VideoSnapshot {
+    pub codec: Option<removent_proto::CodecId>,
+    pub dxva: Option<bool>,
+    pub rtt_ms: f32,
+    pub recv_kbps: u32,
+    pub decode_peak_ms: Option<f32>,
+}
+
+#[derive(Clone)]
+pub struct VideoDiagnostics(pub(crate) Arc<Mutex<ClientNetworkState>>);
+impl VideoDiagnostics {
+    pub fn snapshot(&self) -> VideoSnapshot {
+        self.0.lock().unwrap().video
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct ClientNetworkState {
     pub profile: removent_proto::NetworkProfile,
     pub max_bitrate_kbps: u32,
     pub supports_network_hint: bool,
+    pub hevc_fallback: bool,
     pub paused: bool,
+    pub video: VideoSnapshot,
 }
 
 #[derive(Default)]
@@ -20,12 +41,17 @@ pub(crate) struct VideoFeedback(Mutex<Window>);
 
 #[derive(Default)]
 struct Window {
+    codec: Option<removent_proto::CodecId>,
+    dxva: Option<bool>,
     bytes: u64,
     partial_since: Option<Instant>,
     previous: Option<(i64, Instant)>,
     jitter_ms: f32,
     jitter_observed: bool,
     decode_ms: f32,
+    sync_work_ms: f32,
+    decode_lag_ms: f32,
+    busy_frames: u8,
     pending: VecDeque<(i64, Instant)>,
     min_rtt_ms: Option<f32>,
     min_rtt_at: Option<Instant>,
@@ -36,27 +62,69 @@ struct Window {
 }
 
 impl VideoFeedback {
+    pub(crate) fn backend(&self, codec: removent_proto::CodecId, dxva: Option<bool>) {
+        let mut window = self.0.lock().unwrap();
+        window.codec = Some(codec);
+        window.dxva = dxva;
+    }
+
+    fn snapshot(&self, rtt_ms: f32, report: Option<&ControlMsg>) -> VideoSnapshot {
+        let window = self.0.lock().unwrap();
+        let (recv_kbps, decode_peak_ms) = match report {
+            Some(ControlMsg::StatsReport {
+                recv_kbps,
+                decode_ms,
+                ..
+            }) => (*recv_kbps, (*decode_ms > 0.).then_some(*decode_ms)),
+            _ => (0, None),
+        };
+        VideoSnapshot {
+            codec: window.codec,
+            dxva: window.dxva,
+            rtt_ms,
+            recv_kbps,
+            decode_peak_ms,
+        }
+    }
+
     pub(crate) fn begin_frame(&self) {
         self.0.lock().unwrap().partial_since = Some(Instant::now());
     }
 
-    pub(crate) fn received(&self, pts: i64, bytes: usize) {
-        self.received_at(pts, bytes, Instant::now());
+    pub(crate) fn decode_returned(&self, elapsed: Duration) {
+        self.0.lock().unwrap().sync_work_ms = elapsed.as_secs_f32() * 1000.;
     }
 
-    fn received_at(&self, pts: i64, bytes: usize, now: Instant) {
+    pub(crate) fn received(&self, pts: i64, bytes: usize) -> bool {
+        self.received_at(pts, bytes, Instant::now())
+    }
+
+    fn received_at(&self, pts: i64, bytes: usize, now: Instant) -> bool {
         let mut w = self.0.lock().unwrap();
         w.bytes = w.bytes.saturating_add(bytes as u64);
         w.partial_since = None;
+        let work = std::mem::take(&mut w.sync_work_ms);
         if let Some((previous_pts, at)) = w.previous.replace((pts, now)) {
             let source_us = pts.saturating_sub(previous_pts);
             // Cached-screen refreshes use monotonic PTS (+1us), not a new
             // capture timestamp. Neither those nor long idle gaps are jitter.
-            if (5_000..=500_000).contains(&source_us)
+            if (4_000..=500_000).contains(&source_us)
                 && now.duration_since(at) < Duration::from_secs(2)
             {
                 let arrival_ms = now.duration_since(at).as_secs_f32() * 1000.;
-                let variation = (arrival_ms - source_us as f32 / 1000.).abs();
+                let frame_ms = source_us as f32 / 1000.;
+                // Only count synchronous decoder work that prevented reading
+                // the next packet. Network stalls and idle gaps reset the run.
+                // Using deltas avoids comparing clocks across two machines.
+                let busy = work > 0. && arrival_ms - work < 3. && frame_ms <= 100.;
+                if busy {
+                    w.decode_lag_ms = (w.decode_lag_ms + work - frame_ms).clamp(0., 1000.);
+                    w.busy_frames = w.busy_frames.saturating_add(1);
+                } else {
+                    w.decode_lag_ms = 0.;
+                    w.busy_frames = 0;
+                }
+                let variation = (arrival_ms - frame_ms.max(work)).abs();
                 // Smooth interarrival variation across frames. A window maximum
                 // mistakes a single scheduler/keyframe burst for sustained
                 // congestion, repeatedly reducing even a healthy wired LAN.
@@ -65,8 +133,11 @@ impl VideoFeedback {
             } else {
                 // Capture restarts and static refreshes break the timing series.
                 w.jitter_ms = 0.;
+                w.decode_lag_ms = 0.;
+                w.busy_frames = 0;
             }
         }
+        w.busy_frames >= 4 && w.decode_lag_ms >= 180.
     }
 
     pub(crate) fn decoding(&self, pts: i64) {
@@ -96,6 +167,9 @@ impl VideoFeedback {
         w.bytes = 0;
         w.partial_since = None;
         w.previous = None;
+        w.sync_work_ms = 0.;
+        w.decode_lag_ms = 0.;
+        w.busy_frames = 0;
         w.jitter_ms = 0.;
         w.jitter_observed = false;
         w.decode_ms = 0.;
@@ -261,13 +335,16 @@ pub(crate) async fn report_loop(
                 // measures its own downstream losses and blocked writes.
                 let loss = if sent == 0 { 0. } else { (lost as f32 * 100. / sent as f32).min(100.) };
                 let network = *network_state.lock().unwrap();
+                let rtt_ms = conn.inner().rtt().as_secs_f32() * 1000.;
                 let (report, hint) = feedback.report_with_network(
                     now.duration_since(last),
-                    conn.inner().rtt().as_secs_f32() * 1000.,
+                    rtt_ms,
                     loss,
                     now,
                     network,
                 );
+                let snapshot = feedback.snapshot(rtt_ms, report.as_ref());
+                network_state.lock().unwrap().video = snapshot;
                 previous = path;
                 last = now;
                 if let Some(hint) = hint {
@@ -285,6 +362,52 @@ pub(crate) async fn report_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn synchronous_decoder_backlog_is_distinct_from_network_wait() {
+        let f = VideoFeedback::default();
+        let mut t = Instant::now();
+        f.received_at(0, 100, t);
+        for i in 1..=12 {
+            f.decode_returned(Duration::from_millis(1));
+            t += Duration::from_millis(50);
+            assert!(!f.received_at(i * 16_000, 100, t));
+        }
+        for i in 13..=18 {
+            f.decode_returned(Duration::from_millis(49));
+            t += Duration::from_millis(50);
+            assert_eq!(f.received_at(i * 16_000, 100, t), i == 18);
+        }
+        // An idle refresh cannot trigger another catch-up.
+        assert!(!f.received_at(288001, 100, t + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn snapshots_follow_fallback_and_clear_idle_rates() {
+        use removent_proto::CodecId;
+        let f = VideoFeedback::default();
+        f.backend(CodecId::Hevc, Some(true));
+        let active = f.snapshot(
+            3.,
+            Some(&ControlMsg::StatsReport {
+                rtt_ms: 3.,
+                recv_kbps: 18_000,
+                decode_ms: 12.,
+                jitter_ms: 0.,
+                loss_pct: 0.,
+                render_fps: 0.,
+            }),
+        );
+        assert_eq!(active.codec, Some(CodecId::Hevc));
+        assert_eq!(active.dxva, Some(true));
+        assert_eq!(active.decode_peak_ms, Some(12.));
+        assert_eq!(active.recv_kbps, 18000);
+        f.backend(CodecId::H264, Some(false));
+        let idle = f.snapshot(2., None);
+        assert_eq!(idle.codec, Some(CodecId::H264));
+        assert_eq!(idle.dxva, Some(false));
+        assert_eq!(idle.decode_peak_ms, None);
+        assert_eq!(idle.recv_kbps, 0);
+    }
     #[test]
     fn static_probes_are_not_jitter_and_idle_is_not_bandwidth_evidence() {
         let f = VideoFeedback::default();
@@ -453,7 +576,7 @@ mod tests {
             profile: removent_proto::NetworkProfile::Cellular,
             max_bitrate_kbps: 0,
             supports_network_hint: true,
-            paused: false,
+            ..Default::default()
         };
         let t = Instant::now();
         // Establish a steady 35ms baseline RTT: no hint emitted.

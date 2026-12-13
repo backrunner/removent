@@ -186,7 +186,7 @@ WSS 容器冷启动时，仅允许凭据唯一定位一个离线房间的控制�
 Hello{ app_version, device_name, os_ver, caps[] }
 HelloAck{ proto_version, caps[], resume_token_opt }
 ```
-- `feature_bits`：按位声明扩展（bit0=file-transfer, bit1=two-way-audio, bit2=hdr, bit5=software AV1 temporal units, bit9=dynamic video profiles, bit10=automation RPC, bit11=automation handover, bit12=H264_ONLY（无 HEVC 解码器）, bit13=automation driver（桌面 Cua Driver 窗口与浏览器桥接）, bit14=mobile host（移动触控被控端）, bit15=trackpad gestures（触控板手势转发）, …）。
+- `feature_bits`：按位声明扩展（bit0=file-transfer, bit1=two-way-audio, bit2=hdr, bit5=software AV1 temporal units, bit9=dynamic video profiles, bit10=automation RPC, bit11=automation handover, bit12=H264_ONLY（兼容模式下使用 H.264）, bit13=automation driver（桌面 Cua Driver 窗口与浏览器桥接）, bit14=mobile host（移动触控被控端）, bit15=trackpad gestures（触控板手势转发）, bit21=HEVC_WITH_FALLBACK（可切回 H.264））。
 - 版本不兼容且无公共特性集 → `Error{code=VersionMismatch}` 后关流。
 
 ### 5.2 会话协商
@@ -223,8 +223,10 @@ offset  size  字段
 - 一帧一次 `write_all`；接收端按头解析后整段读取，零拷贝切分。
 - 参数集变化必须随关键帧内联，客户端据此热重置解码器（支持运行中改分辨率）。
 - host 对完整 BGRA 内容做逐字节去重：首帧、像素有变化的帧和强制关键帧必须编码发送；与最近一次**成功写入**完全相同的普通帧直接跳过。去重状态在编码失败、SendGate 丢帧或分辨率重建时不提交/重置，避免把接收端落后的画面误认为已同步。关键帧请求可复用最近缓存帧，因此静止画面也能立即恢复。
+- Windows 控制端始终声明 `H264_ONLY`。在本地成功解码 HEVC 探测帧后，同时声明 `HEVC_WITH_FALLBACK`。仅当双方均支持该扩展时，macOS 桌面主机才可覆盖该兼容声明，选择 HEVC。已有 Apple 控制端沿用原有协商规则。
+- HEVC 解码失败后，支持该扩展的 Windows 控制端在可靠控制流发送 `RequestH264`（枚举索引 33）。主机收到首次请求，或本地 HEVC 编码器无法启动、连续编码失败时，改用 H.264。原视频流用 `KEYFRAME | CONFIG_CHANGED` 和内联参数集重启，静止画面复用最近一次采集。同一次会话内只允许单向切换，接收端以实际帧头为准。
 - H.264/HEVC 的帧间预测已经压缩了未变化区域；RVP/1 不额外传 raw pixel delta，避免破坏硬件编码器的全局预测和 QUIC 有序流语义。
-- `codec_id=0x03` 使用完整 rav1e temporal-unit OBU payload。关键 temporal unit 自带 sequence-header OBU，不发送单独 `av1C`；只有双方握手都声明 `feature_bits::SOFTWARE_AV1` 时才可选择。AV1 默认 opt-in（`REMOVENT_VIDEO_CODEC=av1`）；协商前的软件 encoder 探测失败时回退平台默认编码（Apple 默认为 HEVC，非 Apple 或对端声明 H264_ONLY 时为 H.264），已建立会话中的不可恢复编码错误按 `InternalError` 结束会话。
+- `codec_id=0x03` 使用完整 rav1e temporal-unit OBU payload。关键 temporal unit 自带 sequence-header OBU，不发送单独 `av1C`；只有双方握手都声明 `feature_bits::SOFTWARE_AV1` 时才可选择。AV1 默认 opt-in（`REMOVENT_VIDEO_CODEC=av1`）；协商前的软件 encoder 探测失败时回退平台默认编码（Apple 默认为 HEVC，Windows 和 Linux 主机以及仍需兼容模式的连接使用 H.264），已建立会话中的不可恢复编码错误按 `InternalError` 结束会话。
 
 ### 6.2 音频包（uni-stream）
 
@@ -311,7 +313,9 @@ Command+V（含 Command+Option+Shift+V）时强制捕获当前文本，即使内
 - 每个连接可选低（480–720p）、标准（540–1080p）、高（540–1440p，2560×1440）、超高（540–2160p，3840×2160）。默认标准。档位约束上限，不固定实际分辨率；保持宽高比、适配纵向画面，小尺寸源不放大。此显示偏好保存在本机连接书签中，同步连接资料不覆盖本机偏好。
 - 采集上限随档位设置，帧率跟随显示模式刷新率，协议与采集支持最高 240 fps；未知/可变刷新率模式以 120 fps 作为采集上限。实际性能受源更新、编码、传输、解码与显示能力限制，不保证任意设备达到上限。
 - 接收端每 500ms 回报实际吞吐、平滑到帧抖动、未完成帧等待与解码耗时；无媒体活动时不制造健康样本。发送端每 250ms 合并 750ms 内的反馈、本地写入压力、编码耗时和 QUIC 丢包。
-- 丢包 >2%、平滑抖动 >20ms、解码耗时超过 `max(40ms, 帧间隔)`、持续编码超预算或发送阻塞，连续 1s 后降档；调档间隔至少 2s。先降低码率，在档位范围内减少像素并保持目标帧率，到最低分辨率后才进一步降低帧率。旧端保持原来的清晰度优先策略。
+- H.264 在双方协商、恢复、切换显示模式及编码回退时，按 Level 5.2 每秒 2,073,600 个宏块的预算限制帧率。宽高分别向上取整到 16 像素，3840×2160 最高 60 fps，2560×1440 最高 144 fps。客户端也在回复中约束旧主机的高刷提议。
+- 动态档位下，编码持续超预算或解码耗时超过 `max(8ms, 1.5 × 帧间隔)` 时，先把帧率上限降到当前的 70%，降至 15 fps 后仍过载才逐级降低分辨率。仅有编解码压力时保留码率预算。持续丢包、平滑抖动、发送阻塞或接收端拥塞提示则另行限制网络预算。通常累计 1s 压力后调整，两次调档至少间隔 2s，持续写阻塞可提前触发首次降档。
+- 接收端按相邻帧时间戳差估计同步解码阻塞。在连续至少四帧且累计落后 180ms 后，成功排入关键帧请求才跳过依赖旧参考帧的视频，直到下一张关键帧。每次主动追帧至少间隔 2s。静态刷新、采集重启与网络等待会中断累计。
 - H.264/HEVC 支持时设置 `MaxAllowedFrameQP=28`，AV1 quantizer 上限 100。量化上限导致的持续跳帧计入压力。
 - 连续 5s 丢包 <0.5%、抖动 <10ms 且解码/发送健康后，码率 ×1.25，逐步恢复帧率与分辨率。无新证据、失效样本或调度长暂停中断健康/压力累计。高 RTT 或静态画面低吞吐不单独触发降档。
 - 分辨率变化必须重建编码器并发送带 `KEYFRAME | CONFIG_CHANGED` 的独立可解码帧。接收端沿用原会话/媒体流并重建解码器，通过有序 `FrameGeometry` 确认正在显示的尺寸，避免输入坐标错位。

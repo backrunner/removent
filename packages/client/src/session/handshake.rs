@@ -69,6 +69,11 @@ pub async fn connect_session_with_confirmation(
     pin_request: Option<PinRequest>,
     confirmation: Option<removent_net::CertificateConfirmation>,
 ) -> Result<ClientSession, ConnectError> {
+    // Run local device setup concurrently with QUIC and certificate checks.
+    #[cfg(windows)]
+    let hevc_probe =
+        tokio::task::spawn_blocking(|| removent_media_codec::hevc_hardware_support().0);
+
     // QUIC handshake (briefly retries while the server is not ready).
     let conn = if let Some(confirmation) = confirmation {
         RvpConnection::new(
@@ -100,18 +105,32 @@ pub async fn connect_session_with_confirmation(
         .map(hex_encode)
         .ok_or_else(|| ConnectError::Rejected("peer fingerprint missing".into()))?;
 
+    #[cfg(windows)]
+    let codec_features = {
+        use removent_proto::feature_bits::{H264_ONLY, HEVC_WITH_FALLBACK};
+        // Old hosts cannot switch codecs on device loss. Keep advertising
+        // H264_ONLY to them and opt in only on hosts supporting both paths.
+        let hevc = matches!(
+            tokio::time::timeout(Duration::from_secs(2), hevc_probe).await,
+            Ok(Ok(true))
+        );
+        H264_ONLY | if hevc { HEVC_WITH_FALLBACK } else { 0 }
+    };
+    #[cfg(not(windows))]
+    let codec_features =
+        if cfg!(target_vendor = "apple") || removent_media_codec::hevc_hardware_support().0 {
+            0
+        } else {
+            removent_proto::feature_bits::H264_ONLY
+        };
+
     let (server_ack, sink, mut source) = conn
         .connect_handshake(HandshakeClient {
             magic: removent_proto::MAGIC,
             proto_version: removent_proto::PROTO_VERSION,
             // Honest declaration: file-transfer/two-way-audio are both unimplemented.
-            feature_bits: (if cfg!(target_vendor = "apple")
-                || removent_media_codec::hevc_hardware_support().0
-            {
-                0
-            } else {
-                removent_proto::feature_bits::H264_ONLY
-            }) | removent_proto::feature_bits::SOFTWARE_AV1
+            feature_bits: codec_features
+                | removent_proto::feature_bits::SOFTWARE_AV1
                 | removent_proto::feature_bits::AUTH_METHODS
                 | removent_proto::feature_bits::SYSTEM_ACCOUNT_AUTH
                 | removent_proto::feature_bits::DYNAMIC_VIDEO
@@ -284,7 +303,16 @@ pub async fn connect_session_with_confirmation(
     let ControlMsg::NegotiateOffer { n } = offer else {
         unreachable!()
     };
-    let n = *n;
+    let mut n = *n;
+    // A pre-limit host accepts lower FPS in the reply. This also protects
+    // upgraded viewers connecting to an unmodified high-refresh Mac.
+    let (w, h) = n
+        .displays
+        .iter()
+        .find(|d| d.id == n.selected_display)
+        .map(|d| cfg.video_quality.fit_dimensions(d.w_px, d.h_px))
+        .unwrap_or_else(|| cfg.video_quality.max_dimensions());
+    n.video.limit_h264(w, h);
 
     // The client accepts the host's proposal, trimmed to the declared capabilities:
     // without the audio cap nothing would consume the decoded PCM (§5.2).

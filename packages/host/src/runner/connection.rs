@@ -191,7 +191,10 @@ pub(super) async fn run_connection(
     }
 
     // The control pump samples actual delivery and owns the complete quality state.
-    let delivery = Arc::new(crate::delivery::DeliveryHealth::new(conn.clone()));
+    let mut delivery = crate::delivery::DeliveryHealth::new(conn.clone());
+    delivery.allow_fallback = established.allow_hevc_fallback
+        && established.ack.video.codec == removent_proto::CodecId::Hevc;
+    let delivery = Arc::new(delivery);
 
     // Control pump: input injection / clipboard application / adaptive delivery
     // (trimmed by the peer's capabilities).

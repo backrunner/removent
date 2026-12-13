@@ -12,6 +12,47 @@ fn good() -> Sample {
 
 mod backpressure;
 
+#[test]
+fn processing_limits_are_independent_and_dont_mask_transport_pressure() {
+    let quality = removent_proto::VideoQuality::Ultra;
+    for encoder in [true, false] {
+        let mut c = AdaptationController::with_video_quality(99532, 60, quality, 3840, 2160);
+        let pressure = Sample {
+            decode_ms: if encoder { 1. } else { 120. },
+            ..good()
+        };
+        for _ in 0..8 {
+            c.on_delivery(&pressure, 250, false, 1500, encoder);
+        }
+        assert_eq!(
+            c.state(),
+            QualityState {
+                bitrate_kbps: 99532,
+                fps: 42,
+                scale: 1.
+            }
+        );
+        for _ in 0..32 {
+            c.on_delivery(&pressure, 250, false, 1500, encoder);
+        }
+        assert_eq!(c.state().fps, 15);
+        assert!(c.state().scale < 1.);
+        for _ in 0..8 {
+            c.on_delivery(&bad(), 250, true, 1500, encoder);
+        }
+        assert!(c.state().bitrate_kbps < 99532);
+        feed(&mut c, good(), 120);
+        assert_eq!(
+            c.state(),
+            QualityState {
+                bitrate_kbps: 99532,
+                fps: 60,
+                scale: 1.
+            }
+        );
+    }
+}
+
 fn bad() -> Sample {
     Sample {
         loss_pct: 5.,
@@ -27,7 +68,7 @@ fn feed(c: &mut AdaptationController, s: Sample, seconds: u64) {
 }
 
 #[test]
-fn high_refresh_decoder_pressure_reduces_pixels_before_motion() {
+fn high_refresh_decoder_pressure_paces_before_resizing() {
     let quality = removent_proto::VideoQuality::Ultra;
     let mut c = AdaptationController::with_video_quality(
         quality.bitrate_kbps(3840, 2160, 120),
@@ -44,14 +85,19 @@ fn high_refresh_decoder_pressure_reduces_pixels_before_motion() {
         },
         2,
     );
-    assert_eq!(c.state().fps, 120);
-    assert!(c.state().scale < 1.);
+    assert_eq!(c.state().fps, 84);
+    assert_eq!(c.state().scale, 1.);
+    assert_eq!(
+        c.state().bitrate_kbps,
+        quality.bitrate_kbps(3840, 2160, 120)
+    );
     feed(&mut c, good(), 15);
+    assert_eq!(c.state().fps, 120);
     assert_eq!(c.state().scale, 1.);
 }
 
 #[test]
-fn dynamic_profiles_preserve_motion_then_recover_within_their_pixel_bounds() {
+fn dynamic_profiles_preserve_clarity_then_recover_within_their_pixel_bounds() {
     for quality in removent_proto::VideoQuality::ALL {
         let (w, h) = quality.max_dimensions();
         let bitrate = quality.bitrate_kbps(w, h, 120);
@@ -59,8 +105,8 @@ fn dynamic_profiles_preserve_motion_then_recover_within_their_pixel_bounds() {
         let initial = c.state();
         assert_eq!(initial.fps, 120);
         feed(&mut c, bad(), 2);
-        assert_eq!(c.state().fps, 120, "first shed pixels, not motion");
-        assert!(c.state().scale < 1.);
+        assert_eq!(c.state().scale, 1.);
+        assert!(c.state().fps <= 120);
         for _ in 0..600 {
             c.on_sample(&bad(), 250);
             let state = c.state();

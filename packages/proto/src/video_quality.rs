@@ -60,9 +60,58 @@ impl VideoQuality {
     }
 }
 
+/// Limit H.264 to the Level 5.2 macroblock rate understood by OpenH264.
+/// Use common refresh rates near the limit, including for portrait capture.
+pub fn h264_fps_limit(width: u32, height: u32) -> u8 {
+    let blocks = u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16));
+    let limit = 2_073_600 / blocks.max(1);
+    [240, 165, 144, 120, 90, 75, 60, 30]
+        .into_iter()
+        .find(|&fps| u64::from(fps) <= limit)
+        .unwrap_or(1)
+}
+
+impl crate::VideoParams {
+    pub fn limit_h264(&mut self, width: u32, height: u32) {
+        if self.codec == crate::CodecId::H264 {
+            let limit = h264_fps_limit(width, height);
+            if self.max_fps > limit {
+                self.max_fps = limit;
+                self.max_bitrate_kbps = self
+                    .max_bitrate_kbps
+                    .min(VideoQuality::Ultra.bitrate_kbps(width, height, limit));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn level_52_respects_macroblock_padding_and_orientation() {
+        for (w, h, expected) in [
+            (3840, 2160, 60),
+            (2560, 1440, 144),
+            (1920, 1080, 240),
+            (3024, 1964, 75),
+        ] {
+            assert_eq!(h264_fps_limit(w, h), expected);
+            assert_eq!(h264_fps_limit(h, w), expected);
+        }
+        let mut video = crate::VideoParams {
+            codec: crate::CodecId::H264,
+            max_fps: 120,
+            max_bitrate_kbps: 199_065,
+            initial_scale: 1.0,
+        };
+        video.limit_h264(3840, 2160);
+        assert_eq!((video.max_fps, video.max_bitrate_kbps), (60, 99_532));
+        video.limit_h264(1920, 1080);
+        assert_eq!(video.max_fps, 60);
+    }
+
     #[test]
     fn ceilings_preserve_aspect_orientation_and_source_detail() {
         for q in VideoQuality::ALL {

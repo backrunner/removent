@@ -41,6 +41,7 @@ pub(super) async fn media_dispatch_loop(
 ) {
     use removent_proto::{STREAM_TYPE_AUDIO, STREAM_TYPE_VIDEO};
     let mut media = tokio::task::JoinSet::new();
+    let hevc_fallback = network_state.lock().unwrap().hevc_fallback;
     let feedback = Arc::new(VideoFeedback::default());
     let _reporter = AbortOnDrop(tokio::spawn(crate::video_feedback::report_loop(
         conn.clone(),
@@ -79,7 +80,7 @@ pub(super) async fn media_dispatch_loop(
                         let last_kf = last_kf.clone();
                         let feedback = feedback.clone();
                         media.spawn(async move {
-                            video_recv_loop(stream, tx, cmd_tx, last_kf, feedback, native_video).await;
+                            video_recv_loop(stream, tx, cmd_tx, last_kf, feedback, native_video, hevc_fallback).await;
                             STREAM_TYPE_VIDEO
                         });
                     }
@@ -115,6 +116,7 @@ pub(super) fn rebuild_decoder(
     tx: removent_core::latest::Sender<DecodedFrame>,
     feedback: Arc<VideoFeedback>,
     native_video: bool,
+    _software_h264: bool,
 ) -> Option<VideoDecoder> {
     let ps = if hdr.codec == removent_proto::CodecId::Av1 {
         Vec::new()
@@ -122,23 +124,38 @@ pub(super) fn rebuild_decoder(
         extract_param_sets(payload, hdr.codec == removent_proto::CodecId::Hevc)
     };
     let (width, height) = (u32::from(hdr.width), u32::from(hdr.height));
-    match VideoDecoder::with_surface_output(
+    let output = move |frame: removent_media_codec::DecodedBgra| {
+        feedback.decoded(frame.pts_us);
+        let _ = tx.send(DecodedFrame {
+            surface: frame.surface,
+            data: frame.data,
+            width,
+            height,
+            pts_us: frame.pts_us,
+        });
+    };
+    #[cfg(windows)]
+    let result = {
+        let _ = native_video;
+        VideoDecoder::with_backend(
+            hdr.codec,
+            width as usize,
+            height as usize,
+            &ps,
+            !_software_h264,
+            output,
+        )
+    };
+    #[cfg(not(windows))]
+    let result = VideoDecoder::with_surface_output(
         hdr.codec,
         width as usize,
         height as usize,
         &ps,
         native_video,
-        move |frame| {
-            feedback.decoded(frame.pts_us);
-            let _ = tx.send(DecodedFrame {
-                surface: frame.surface,
-                data: frame.data,
-                width,
-                height,
-                pts_us: frame.pts_us,
-            });
-        },
-    ) {
+        output,
+    );
+    match result {
         Ok(d) => Some(d),
         Err(e) => {
             tracing::error!(err=%e, "decoder init failed");
@@ -180,16 +197,16 @@ pub(super) fn payload_len_ok(len: u32) -> bool {
 pub(super) fn request_keyframe(
     cmd_tx: &mpsc::Sender<ControlMsg>,
     last_kf: &Mutex<Option<Instant>>,
-) {
+) -> bool {
+    let mut last = last_kf.lock().unwrap();
+    let now = Instant::now();
+    if last.is_some_and(|t| now.duration_since(t) < KEYFRAME_MIN_INTERVAL)
+        || cmd_tx.try_send(ControlMsg::KeyframeRequest).is_err()
     {
-        let mut last = last_kf.lock().unwrap();
-        let now = Instant::now();
-        if last.is_some_and(|t| now.duration_since(t) < KEYFRAME_MIN_INTERVAL) {
-            return;
-        }
-        *last = Some(now);
+        return false;
     }
-    let _ = cmd_tx.try_send(ControlMsg::KeyframeRequest);
+    *last = Some(now);
+    true
 }
 
 /// Once a frame has started, partial headers/payloads cannot wait forever
@@ -212,86 +229,51 @@ pub(super) async fn video_recv_loop(
     last_kf: Arc<Mutex<Option<Instant>>>,
     feedback: Arc<VideoFeedback>,
     native_video: bool,
+    hevc_fallback: bool,
 ) {
-    use removent_proto::video_flags;
-    feedback.begin_frame();
-    // The first byte was already consumed; the remaining header is 26 bytes.
-    let mut rest = [0u8; 26];
-    if !read_media_part(&mut stream, &mut rest).await {
-        return;
-    }
+    use removent_proto::CodecId;
+    // The dispatcher consumed the first stream type byte.
+    let mut first = true;
     let mut head_bytes = [0u8; 27];
     head_bytes[0] = removent_proto::STREAM_TYPE_VIDEO;
-    head_bytes[1..].copy_from_slice(&rest);
-    let Ok((hdr0, _)) = parse_video_header(&head_bytes) else {
-        tracing::error!("first video header parse failed");
-        return;
-    };
-
-    // Decoder callbacks publish directly into the latest-frame slot. Static
-    // screens no longer wake a drain task 500 times per second.
     let mut decoder: Option<VideoDecoder> = None;
-    // Current decoder configuration (codec, w, h), used to detect when a hot rebuild
-    // is needed.
-    let mut cur_cfg: Option<(removent_proto::CodecId, u16, u16)> = None;
-
-    // First frame (should be a keyframe): read its payload and initialize the decoder.
-    if !payload_len_ok(hdr0.payload_len) {
-        return;
-    }
-    let mut first_payload = vec![0u8; hdr0.payload_len as usize];
-    if !read_media_part(&mut stream, &mut first_payload).await {
-        return;
-    }
-    feedback.received(hdr0.pts_us, first_payload.len() + 27);
-    if hdr0.is_keyframe() {
-        match rebuild_decoder(
-            &hdr0,
-            &first_payload,
-            bgra_tx.clone(),
-            feedback.clone(),
-            native_video,
-        ) {
-            Some(d) => {
-                feedback.decoding(hdr0.pts_us);
-                if let Err(e) = d.decode_annexb(&first_payload, hdr0.pts_us) {
-                    feedback.decode_failed(hdr0.pts_us);
-                    // First-frame decode failure: nudge the host for a fresh keyframe
-                    // (rate-limited, shared limiter with the other request paths)
-                    // instead of only logging and waiting for the periodic IDR.
-                    tracing::warn!(err=%e, "first frame decode failed, requesting keyframe");
-                    request_keyframe(&cmd_tx, &last_kf);
+    let mut cur_cfg = None;
+    let mut waiting_for_h264 = false;
+    let mut catching_up = false;
+    let mut last_catchup: Option<Instant> = None;
+    #[cfg(windows)]
+    let mut software_h264 = false;
+    #[cfg(not(windows))]
+    let software_h264 = false;
+    while !bgra_tx.is_closed() {
+        if !first {
+            // If the peer throttled an IDR request on an otherwise static
+            // screen, retry without timing out a healthy quiet stream.
+            if catching_up || (decoder.is_none() && !waiting_for_h264) {
+                match tokio::time::timeout(
+                    Duration::from_secs(1),
+                    stream.read_exact(&mut head_bytes[..1]),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        request_keyframe(&cmd_tx, &last_kf);
+                        continue;
+                    }
                 }
-                decoder = Some(d);
-                cur_cfg = Some((hdr0.codec, hdr0.width, hdr0.height));
-            }
-            None => {
-                // First-frame init failed: request a new keyframe to retry instead of
-                // exiting silently.
-                tracing::error!("first frame decoder init failed, requesting keyframe");
-                request_keyframe(&cmd_tx, &last_kf);
+            } else if stream.read_exact(&mut head_bytes[..1]).await.is_err() {
+                break;
             }
         }
-    } else {
-        tracing::warn!("first video frame is not a keyframe, requesting keyframe");
-        request_keyframe(&cmd_tx, &last_kf);
-    }
-
-    loop {
-        // The renderer is gone: stop reading (the drain task exits on send failure).
-        if bgra_tx.is_closed() {
-            return;
-        }
-        // Subsequent frames: full 27-byte header.
-        if stream.read_exact(&mut head_bytes[..1]).await.is_err() {
-            break;
-        }
+        first = false;
         feedback.begin_frame();
         if !read_media_part(&mut stream, &mut head_bytes[1..]).await {
             break;
         }
         let Ok((hdr, _)) = parse_video_header(&head_bytes) else {
-            tracing::warn!(head = ?head_bytes, "bad video header, dropping stream");
+            tracing::warn!("bad video header, dropping stream");
             break;
         };
         if !payload_len_ok(hdr.payload_len) {
@@ -301,77 +283,118 @@ pub(super) async fn video_recv_loop(
         if !read_media_part(&mut stream, &mut payload).await {
             break;
         }
-
-        feedback.received(hdr.pts_us, payload.len() + 27);
-
-        // CONFIG_CHANGED or a resolution/codec change → hot-rebuild the decoder from
-        // this keyframe.
-        let stale = cur_cfg != Some((hdr.codec, hdr.width, hdr.height));
-        let need_rebuild = decoder.is_none() || hdr.config_changed() || stale;
-        if need_rebuild {
-            if hdr.flags & video_flags::KEYFRAME == 0 {
-                // Config changed but no parameter sets: request a keyframe and skip
-                // this frame.
-                request_keyframe(&cmd_tx, &last_kf);
-                continue;
-            }
-            match rebuild_decoder(
-                &hdr,
-                &payload,
-                bgra_tx.clone(),
-                feedback.clone(),
-                native_video,
-            ) {
-                Some(d) => {
-                    tracing::info!(
-                        codec = ?hdr.codec, w = hdr.width, h = hdr.height,
-                        "video decoder (re)initialised"
-                    );
-                    // Tear down old callbacks before publishing the new decoder.
-                    decoder = Some(d);
-                    cur_cfg = Some((hdr.codec, hdr.width, hdr.height));
-                }
-                None => {
-                    request_keyframe(&cmd_tx, &last_kf);
-                    continue;
-                }
-            }
-        }
-        feedback.decoding(hdr.pts_us);
-        let result = decoder
-            .as_ref()
-            .map(|d| d.decode_annexb(&payload, hdr.pts_us));
-        let Some(result) = result else {
-            feedback.decode_failed(hdr.pts_us);
+        let overloaded = feedback.received(hdr.pts_us, payload.len() + 27);
+        // Drain the tail of the HEVC GOP without rebuilding a failed device.
+        if waiting_for_h264 && hdr.codec != CodecId::H264 {
             continue;
-        };
-        if let Err(e) = result {
-            feedback.decode_failed(hdr.pts_us);
-            // Invalidate the current hardware decoder (e.g. iOS VideoToolbox
-            // invalidates sessions across background transitions) so the next
-            // keyframe cleanly recreates it.
+        }
+        waiting_for_h264 = false;
+        // Never drop an arbitrary reference picture. Drain the entire stale
+        // GOP only after the reliable control queue accepted a fresh IDR.
+        if hdr.is_keyframe() {
+            catching_up = false;
+        } else if catching_up {
+            request_keyframe(&cmd_tx, &last_kf);
+            continue;
+        } else if overloaded
+            && matches!(hdr.codec, CodecId::H264 | CodecId::Hevc)
+            && last_catchup.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+            && request_keyframe(&cmd_tx, &last_kf)
+        {
+            tracing::warn!("decoder fell behind, draining video to next keyframe");
+            last_catchup = Some(Instant::now());
+            catching_up = true;
+            continue;
+        }
+        let cfg = (hdr.codec, hdr.width, hdr.height);
+        if hdr.config_changed() || cur_cfg != Some(cfg) {
             decoder = None;
-            if hdr.is_keyframe()
-                && let Some(fresh) = rebuild_decoder(
+        }
+        if decoder.is_none() && !hdr.is_keyframe() {
+            request_keyframe(&cmd_tx, &last_kf);
+            continue;
+        }
+
+        // DXVA waits on a dedicated COM thread. Keep the runtime available
+        // for input and transport even when a driver stalls on a device reset.
+        let mut decode = || {
+            let prefer_software = software_h264;
+            let rebuild = || {
+                rebuild_decoder(
                     &hdr,
                     &payload,
                     bgra_tx.clone(),
                     feedback.clone(),
                     native_video,
+                    prefer_software,
                 )
-            {
-                feedback.decoding(hdr.pts_us);
-                if fresh.decode_annexb(&payload, hdr.pts_us).is_ok() {
-                    decoder = Some(fresh);
-                    cur_cfg = Some((hdr.codec, hdr.width, hdr.height));
-                    continue;
-                }
-                feedback.decode_failed(hdr.pts_us);
+            };
+            let initializing = decoder.is_none();
+            if initializing {
+                decoder = rebuild();
             }
-            // Mid-stream decode failure: nudge the host for a keyframe (rate-limited)
-            // so recovery does not wait for the 2s periodic IDR (or forever on a
-            // static screen).
-            tracing::warn!(err=%e, "video decode failed, requesting keyframe");
+            let Some(current) = decoder.as_ref() else {
+                return false;
+            };
+            feedback.decoding(hdr.pts_us);
+            let started = Instant::now();
+            let result = current.decode_annexb(&payload, hdr.pts_us);
+            feedback.decode_returned(started.elapsed());
+            #[cfg(windows)]
+            if hdr.codec == CodecId::H264 && (result.is_err() || !current.using_dxva()) {
+                software_h264 = true;
+            }
+            if let Err(e) = result {
+                feedback.decode_failed(hdr.pts_us);
+                tracing::warn!(err = %e, codec = ?hdr.codec, "video decode failed");
+                decoder = None;
+                // VideoToolbox sessions can be invalidated on backgrounding.
+                // Retry the same IDR once on a fresh session in that case.
+                if !cfg!(windows)
+                    && !initializing
+                    && hdr.is_keyframe()
+                    && let Some(fresh) = rebuild()
+                {
+                    feedback.decoding(hdr.pts_us);
+                    if fresh.decode_annexb(&payload, hdr.pts_us).is_ok() {
+                        decoder = Some(fresh);
+                        return true;
+                    }
+                    feedback.decode_failed(hdr.pts_us);
+                }
+                return false;
+            }
+            #[cfg(windows)]
+            let dxva = Some(current.using_dxva());
+            #[cfg(not(windows))]
+            let dxva = None;
+            if initializing || dxva.is_some() {
+                feedback.backend(hdr.codec, dxva);
+            }
+            if initializing {
+                #[cfg(windows)]
+                tracing::info!(dxva = current.using_dxva(), "Windows video backend");
+                tracing::info!(codec = ?hdr.codec, w = hdr.width, h = hdr.height, "video decoder initialised");
+            }
+            true
+        };
+        let ok = if cfg!(windows)
+            && tokio::runtime::Handle::current().runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            tokio::task::block_in_place(decode)
+        } else {
+            decode()
+        };
+        if ok {
+            cur_cfg = Some(cfg);
+        } else if hevc_fallback && hdr.codec == CodecId::Hevc {
+            tracing::warn!("requesting H.264 after HEVC decoder failure");
+            if cmd_tx.send(ControlMsg::RequestH264).await.is_err() {
+                break;
+            }
+            waiting_for_h264 = true;
+        } else {
             request_keyframe(&cmd_tx, &last_kf);
         }
     }

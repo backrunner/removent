@@ -87,20 +87,32 @@ pub fn spawn_video_loop_with_pause(
         let work = async {
             // The controller owns the pixel/frame budget. Reapplying a full-size
             // readability floor here would cap FPS even after it reduced pixels.
+            let mut codec = codec;
             let ceiling = QualityState {
                 bitrate_kbps,
                 fps,
                 scale: 1.,
             };
-            let mut quality = bounded_quality(*quality_rx.borrow_and_update(), ceiling);
+            let mut quality = stream_quality(
+                *quality_rx.borrow_and_update(),
+                ceiling,
+                codec,
+                (width, height),
+            );
             let mut source_dims = (width, height);
             if let Some(health) = &delivery {
                 health.set_capture_dims(width as u32, height as u32);
             }
             let mut dims = scaled_dims(source_dims, quality.scale);
-            let mut encoder =
-                EncoderWorker::new(codec, dims.0, dims.1, quality.bitrate_kbps, quality.fps)
-                    .await?;
+            let allow_fallback = delivery.as_ref().is_some_and(|h| h.allow_fallback);
+            let mut encoder = start_encoder(
+                &mut codec,
+                &mut quality,
+                ceiling,
+                source_dims,
+                allow_fallback,
+            )
+            .await?;
             let mut quality_open = true;
             let mut pause_open = true;
             let mut media_paused = *paused_rx.borrow_and_update();
@@ -179,7 +191,7 @@ pub fn spawn_video_loop_with_pause(
                         refining = true;
                         next_frame = tokio::time::Instant::now();
                     }
-                    _ = tokio::time::sleep_until(last_sent + Duration::from_secs(1)), if !media_paused && quality != ceiling && last_raw.is_some() && !pending => {
+                    _ = tokio::time::sleep_until(last_sent + Duration::from_secs(1)), if !media_paused && quality != stream_quality(ceiling, ceiling, codec, source_dims) && last_raw.is_some() && !pending => {
                         // Probe only while degraded. Reuse temporal references:
                         // forcing a large I-frame every second can itself congest
                         // a WAN link. Quality changes and explicit requests still
@@ -189,14 +201,14 @@ pub fn spawn_video_loop_with_pause(
                     }
                     changed = quality_rx.changed(), if quality_open => {
                         if changed.is_err() { quality_open = false; continue; }
-                        let new = bounded_quality(*quality_rx.borrow_and_update(), ceiling);
+                        let mut new = stream_quality(*quality_rx.borrow_and_update(), ceiling, codec, source_dims);
                         if new == quality { continue; }
                         let new_dims = scaled_dims(source_dims, new.scale);
                         let bitrate_increased = new.bitrate_kbps > quality.bitrate_kbps;
                         if new_dims != dims {
                             // Replace only when resolution actually changes; the first
                             // packet of the new geometry must be independently decodable.
-                            let replacement = EncoderWorker::new(codec, new_dims.0, new_dims.1, new.bitrate_kbps, new.fps).await?;
+                            let replacement = start_encoder(&mut codec, &mut new, ceiling, source_dims, allow_fallback).await?;
                             encoder = replacement;
                             dims = new_dims;
                             config_changed = true;
@@ -253,9 +265,10 @@ pub fn spawn_video_loop_with_pause(
                         }
                         if new_dims != source_dims {
                             source_dims = new_dims;
+                            quality = stream_quality(*quality_rx.borrow(), ceiling, codec, source_dims);
                             if let Some(health) = &delivery { health.set_capture_dims(new_dims.0 as u32, new_dims.1 as u32); }
                             dims = scaled_dims(source_dims, quality.scale);
-                            encoder = EncoderWorker::new(codec, dims.0, dims.1, quality.bitrate_kbps, quality.fps).await?;
+                            encoder = start_encoder(&mut codec, &mut quality, ceiling, source_dims, allow_fallback).await?;
                             config_changed = true;
                             force = true;
                             vrr.reset_for_config(quality.fps);
@@ -302,10 +315,23 @@ pub fn spawn_video_loop_with_pause(
                     }
                     _ = tokio::time::sleep_until(next_frame), if pending && !media_paused => {
                         pending = false;
+                        if codec == CodecId::Hevc && delivery.as_ref().is_some_and(|d| d.h264_requested()) {
+                            codec = CodecId::H264;
+                            quality = stream_quality(quality, ceiling, codec, source_dims);
+                            encoder = EncoderWorker::new(codec, dims.0, dims.1, quality.bitrate_kbps, quality.fps).await?;
+                            dedup.reset();
+                            submitted.clear();
+                            vrr.reset_for_config(quality.fps);
+                            config_changed = true;
+                            force = true;
+                            refining = false;
+                            failed_encodes = 0;
+                            tracing::info!("switched HEVC stream to H.264");
+                        }
                         let encode_started = std::time::Instant::now();
                         let raw = last_raw.as_ref().expect("pending capture");
                         let is_refining = refining;
-                        let wan_constrained = quality.bitrate_kbps < ceiling.bitrate_kbps
+                        let wan_constrained = quality.bitrate_kbps < stream_quality(ceiling, ceiling, codec, source_dims).bitrate_kbps
                             || delivery.as_ref().is_some_and(|h| h.is_wan());
                         let input_activity = delivery
                             .as_ref()
@@ -383,6 +409,9 @@ pub fn spawn_video_loop_with_pause(
                                 refining = false;
                                 pending = true;
                                 failed_encodes += 1;
+                                if failed_encodes >= 3 && codec == CodecId::Hevc && let Some(h) = &delivery {
+                                    h.request_h264();
+                                }
                                 if failed_encodes >= 8 { return Err(format!("encoder repeatedly failed: {e}")); }
                                 next_frame = tokio::time::Instant::now() + frame_interval(effective_fps);
                                 continue;
@@ -462,6 +491,45 @@ pub fn spawn_video_loop_with_pause(
             },
         }
     })
+}
+
+async fn start_encoder(
+    codec: &mut CodecId,
+    quality: &mut QualityState,
+    ceiling: QualityState,
+    source: (usize, usize),
+    allow_fallback: bool,
+) -> Result<EncoderWorker, String> {
+    let (w, h) = scaled_dims(source, quality.scale);
+    match EncoderWorker::new(*codec, w, h, quality.bitrate_kbps, quality.fps).await {
+        Err(error) if *codec == CodecId::Hevc && allow_fallback => {
+            tracing::warn!(%error,"HEVC encoder unavailable, switching to H.264");
+            *codec = CodecId::H264;
+            *quality = stream_quality(*quality, ceiling, *codec, source);
+            EncoderWorker::new(*codec, w, h, quality.bitrate_kbps, quality.fps).await
+        }
+        result => result,
+    }
+}
+
+// Also enforce the limit after a display mode change or mid-session codec fallback.
+fn stream_quality(
+    value: QualityState,
+    ceiling: QualityState,
+    codec: CodecId,
+    (w, h): (usize, usize),
+) -> QualityState {
+    let mut quality = bounded_quality(value, ceiling);
+    let mut limits = removent_proto::VideoParams {
+        codec,
+        max_fps: ceiling.fps,
+        max_bitrate_kbps: ceiling.bitrate_kbps,
+        initial_scale: 1.,
+    };
+    limits.limit_h264(w as u32, h as u32);
+    quality.fps = quality.fps.min(limits.max_fps);
+    quality.bitrate_kbps = quality.bitrate_kbps.min(limits.max_bitrate_kbps);
+    quality
 }
 
 pub(super) fn bounded_quality(value: QualityState, ceiling: QualityState) -> QualityState {

@@ -155,7 +155,7 @@ pub fn parse_audio_header(buf: &[u8]) -> Result<(AudioPacketHeader, usize), Fram
 }
 
 /// Total number of ControlMsg variants (protocol discipline: append only at the enum tail, protocol.md §8).
-pub const CONTROL_MSG_VARIANTS: u64 = 31;
+pub const CONTROL_MSG_VARIANTS: u64 = 34;
 
 /// Parse a postcard varint (LEB128). Returns (value, bytes consumed).
 pub fn parse_varint(buf: &[u8]) -> Option<(u64, usize)> {

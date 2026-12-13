@@ -108,6 +108,10 @@ pub struct ClientSession {
 }
 
 impl ClientSession {
+    pub fn video_diagnostics(&self) -> crate::VideoDiagnostics {
+        crate::VideoDiagnostics(self.network_state.clone())
+    }
+
     /// Stream EOF/errors also interrupt a session, even if pump cleanup then
     /// locally closes QUIC. Preserve explicit SessionEnd separately.
     pub fn was_interrupted(&self) -> bool {

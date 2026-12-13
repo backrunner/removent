@@ -175,6 +175,13 @@ pub fn spawn_control_pump_with_pause(
                                         break;
                                     }
                                 }
+                                ControlMsg::RequestH264 => {
+                                    if deps.delivery.as_ref().is_some_and(|d| d.request_h264())
+                                        && let Some(kf) = &deps.kf_tx {
+                                        // Wake the video loop even for a completely static desktop.
+                                        let _ = kf.try_send(());
+                                    }
+                                }
                                 ControlMsg::KeyframeRequest => {
                                     // Rate limit: minimum interval 500ms (protocol.md §7.1).
                                     let now = std::time::Instant::now();
@@ -527,9 +534,9 @@ pub fn spawn_control_pump_with_pause(
                         let write_backpressure = snap.write_backpressure;
                         let remote = remote_sample.as_ref().filter(|(at, _)| at.elapsed() <= Duration::from_millis(750)).map(|(_, sample)| *sample);
                         let sample = match (local, remote) {
-                            (Some(healthy), remote) => {
+                            (Some(_), remote) => {
                                 let mut sample = remote.unwrap_or(Sample { rtt_ms: 0., loss_pct: 0., recv_kbps: 0, jitter_ms: 0., decode_ms: 0. });
-                                if !healthy { sample.jitter_ms = sample.jitter_ms.max(100.); }
+                                if snap.network_pressure { sample.jitter_ms = sample.jitter_ms.max(100.); }
                                 Some(sample)
                             }
                             (None, remote) => remote,
@@ -545,11 +552,12 @@ pub fn spawn_control_pump_with_pause(
                             }
                             if elapsed > 1000 || sample.is_none() { controller.pause_recovery(); }
                             if let Some(sample) = sample {
-                                controller.on_sample_with_transport(
+                                controller.on_delivery(
                                     &sample,
                                     elapsed.min(1000),
                                     write_backpressure,
                                     snap.transport_kbps,
+                                    snap.encoder_pressure,
                                 );
                             }
                             if let Some(delivery) = &deps.delivery {
@@ -561,7 +569,7 @@ pub fn spawn_control_pump_with_pause(
                             tracing::info!(
                                 bitrate_kbps = st.bitrate_kbps, fps = st.fps, scale = st.scale,
                                 local_healthy = ?local, sample = ?sample,
-                                write_backpressure,
+                                write_backpressure, encoder_pressure = snap.encoder_pressure,
                                 min_rtt_ms = ?snap.min_rtt_ms,
                                 queue_delay_ms = snap.queue_delay_ms,
                                 transport_kbps = snap.transport_kbps,

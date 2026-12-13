@@ -551,3 +551,77 @@ async fn disabled_or_non_text_clipboard_is_acknowledged_without_applying() {
         }
     }
 }
+
+#[tokio::test]
+async fn hevc_decoder_failure_requests_one_switch_and_decodes_h264_on_same_stream() {
+    use removent_proto::{VideoFrameHeader, build_video_frame, video_flags};
+    let (session, peer) = fixture(Caps::none(), None).await;
+    // Reverse the fixture direction to exercise the receiver independently
+    // of the local platform's handshake capability probe.
+    let mut send = session.conn.open_media_stream().await.unwrap();
+    let packet = |codec, frame_id, data: &[u8]| {
+        build_video_frame(
+            &VideoFrameHeader {
+                codec,
+                frame_id,
+                pts_us: frame_id as i64 * 16_667,
+                width: 64,
+                height: 64,
+                flags: video_flags::KEYFRAME | video_flags::CONFIG_CHANGED,
+                payload_len: data.len() as u32,
+            },
+            data,
+        )
+    };
+    send.write_all(&packet(CodecId::Hevc, 1, &[0; 4]))
+        .await
+        .unwrap();
+    let mut stream = peer.conn.accept_media_stream().await.unwrap();
+    let mut kind = [0];
+    stream.read_exact(&mut kind).await.unwrap();
+    let (tx, mut rx) = removent_core::latest::channel();
+    let (cmd, mut requests) = mpsc::channel(4);
+    let _receiver = AbortOnDrop(tokio::spawn(super::media::video_recv_loop(
+        stream,
+        tx,
+        cmd,
+        Arc::default(),
+        Arc::default(),
+        false,
+        true,
+    )));
+    let request = tokio::time::timeout(Duration::from_secs(7), requests.recv())
+        .await
+        .unwrap();
+    assert!(matches!(request, Some(ControlMsg::RequestH264)));
+    send.write_all(&packet(CodecId::Hevc, 2, &[0; 4]))
+        .await
+        .unwrap();
+    let mut encoder =
+        removent_media_codec::VideoEncoder::new(CodecId::H264, 64, 64, 3000, 30).unwrap();
+    let idr = encoder
+        .encode_bgra(&[40, 80, 160, 255].repeat(64 * 64), 0)
+        .unwrap()
+        .remove(0);
+    send.write_all(&packet(CodecId::H264, 3, &idr.data))
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(7), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((frame.width, frame.height, frame.pts_us), (64, 64, 50001));
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn recovery_can_retry_when_the_control_queue_was_full() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let last = Mutex::new(None);
+    tx.try_send(ControlMsg::Ping { ts_us: 1 }).unwrap();
+    assert!(!super::media::request_keyframe(&tx, &last));
+    assert!(matches!(rx.recv().await, Some(ControlMsg::Ping { .. })));
+    assert!(super::media::request_keyframe(&tx, &last));
+    assert!(matches!(rx.recv().await, Some(ControlMsg::KeyframeRequest)));
+    assert!(!super::media::request_keyframe(&tx, &last));
+}

@@ -20,6 +20,7 @@ pub(super) fn server_feature_bits(mobile_host: bool, automation_supported: bool)
             removent_proto::feature_bits::TRACKPAD_GESTURES
                 | if cfg!(target_os = "macos") {
                     removent_proto::feature_bits::HOST_OS_MACOS
+                        | removent_proto::feature_bits::HEVC_WITH_FALLBACK
                 } else if cfg!(windows) {
                     removent_proto::feature_bits::HOST_OS_WINDOWS
                 } else if cfg!(target_os = "linux") {
@@ -61,21 +62,28 @@ pub(super) fn video_limits(
     (fps, bitrate)
 }
 
+pub(super) fn accepts_hevc(features: u64, mobile_host: bool) -> bool {
+    use removent_proto::feature_bits::{H264_ONLY, HEVC_WITH_FALLBACK};
+    features & H264_ONLY == 0
+        || (!mobile_host && cfg!(target_os = "macos") && features & HEVC_WITH_FALLBACK != 0)
+}
+
 /// AV1 is intentionally opt-in for remote desktop sessions. Software AV1 has
 /// materially higher CPU cost and a few frames of encoder pipeline delay, so a
 /// peer must advertise the decoder feature and the operator must request it via
-/// `REMOVENT_VIDEO_CODEC=av1`. Any failed probe falls back to HEVC.
+/// `REMOVENT_VIDEO_CODEC=av1`. A failed probe keeps the compatible default.
 pub(super) fn preferred_video_codec(
     peer_features: u64,
+    mobile_host: bool,
     display_w: u32,
     display_h: u32,
     bitrate_kbps: u32,
     fps: u8,
 ) -> CodecId {
     let (w, h) = fit_capture_dims(display_w, display_h);
-    let allow_hevc = (cfg!(target_vendor = "apple")
-        || removent_media_codec::hevc_hardware_support().1)
-        && peer_features & removent_proto::feature_bits::H264_ONLY == 0;
+    let allow_hevc = accepts_hevc(peer_features, mobile_host)
+        && (cfg!(target_vendor = "apple")
+            || (cfg!(target_os = "android") && removent_media_codec::hevc_hardware_support().1));
     let fallback = if allow_hevc
         && (cfg!(target_vendor = "apple")
             || removent_media_codec::VideoEncoder::new(
@@ -108,7 +116,7 @@ pub(super) fn preferred_video_codec(
     {
         CodecId::Av1
     } else {
-        tracing::warn!("software AV1 probe failed; falling back to HEVC");
+        tracing::warn!(?fallback, "software AV1 probe failed");
         fallback
     }
 }

@@ -23,6 +23,8 @@ pub(super) fn build_session(
     let last_kf = Arc::new(Mutex::new(None));
     let last_pong_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let network_state = Arc::new(Mutex::new(crate::video_feedback::ClientNetworkState {
+        hevc_fallback: cfg!(windows)
+            && host_features & removent_proto::feature_bits::HEVC_WITH_FALLBACK != 0,
         supports_network_hint: host_features & removent_proto::feature_bits::NETWORK_HINT != 0,
         ..Default::default()
     }));

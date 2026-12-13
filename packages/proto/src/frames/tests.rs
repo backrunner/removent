@@ -312,6 +312,7 @@ fn control_variant_ordinals_are_stable() {
             },
             32,
         ),
+        (M::RequestH264, 33),
     ];
     for (msg, expected) in probes {
         let wire = encode_control(&msg).unwrap();
@@ -321,7 +322,7 @@ fn control_variant_ordinals_are_stable() {
 }
 
 #[test]
-fn mobile_touch_system_action_and_trackpad_gesture_append_and_roundtrip() {
+fn appended_mobile_gesture_and_video_controls_roundtrip() {
     use crate::{
         AudioParams, CodecId, DisplayInfo, GestureKind, GesturePhase, Negotiate, NegotiateAck,
         SystemAction, TouchPhase, TouchPoint, VideoParams, VideoQuality,
@@ -403,6 +404,7 @@ fn mobile_touch_system_action_and_trackpad_gesture_append_and_roundtrip() {
             },
             30,
         ),
+        (ControlMsg::RequestH264, 33),
     ] {
         let wire = encode_control(&msg).unwrap();
         let (idx, _) = parse_varint(&wire[4..]).unwrap();
@@ -411,7 +413,7 @@ fn mobile_touch_system_action_and_trackpad_gesture_append_and_roundtrip() {
         assert_eq!(used, wire.len());
         assert_eq!(outcome, ControlDecodeOutcome::Msg(Box::new(msg)));
     }
-    assert_eq!(CONTROL_MSG_VARIANTS, 31);
+    assert_eq!(CONTROL_MSG_VARIANTS, 34);
 }
 
 #[test]

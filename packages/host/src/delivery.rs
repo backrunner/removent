@@ -18,6 +18,8 @@ pub struct InputActivity {
 pub(crate) struct DeliverySnapshot {
     pub healthy: Option<bool>,
     pub write_backpressure: bool,
+    pub encoder_pressure: bool,
+    pub network_pressure: bool,
     pub min_rtt_ms: Option<f32>,
     pub queue_delay_ms: f32,
     pub transport_kbps: u32,
@@ -27,6 +29,8 @@ pub struct DeliveryHealth {
     epoch: Instant,
     last_continuous_input_ms: AtomicU64,
     last_discrete_input_ms: AtomicU64,
+    pub(crate) allow_fallback: bool,
+    fallback: std::sync::atomic::AtomicBool,
     window: Mutex<Window>,
     conn: Option<RvpConnection>,
 }
@@ -37,6 +41,8 @@ impl Default for DeliveryHealth {
             epoch: Instant::now(),
             last_continuous_input_ms: AtomicU64::new(0),
             last_discrete_input_ms: AtomicU64::new(0),
+            allow_fallback: false,
+            fallback: Default::default(),
             window: Mutex::default(),
             conn: None,
         }
@@ -68,6 +74,8 @@ impl DeliveryHealth {
             epoch: now,
             last_continuous_input_ms: AtomicU64::new(0),
             last_discrete_input_ms: AtomicU64::new(0),
+            allow_fallback: false,
+            fallback: Default::default(),
             window: Mutex::new(Window {
                 sent_packets: path.sent_packets,
                 lost_packets: path.lost_packets,
@@ -103,6 +111,14 @@ impl DeliveryHealth {
             continuous_age: age(self.last_continuous_input_ms.load(Ordering::Relaxed)),
             discrete_age: age(self.last_discrete_input_ms.load(Ordering::Relaxed)),
         }
+    }
+
+    pub(crate) fn request_h264(&self) -> bool {
+        self.allow_fallback && !self.fallback.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn h264_requested(&self) -> bool {
+        self.fallback.load(Ordering::Acquire)
     }
 
     pub fn begin_write(&self) {
@@ -264,8 +280,10 @@ impl DeliveryHealth {
                 .filter(|(at, _)| at.elapsed() <= Duration::from_millis(1500))
                 .map(|(_, healthy)| healthy)
         };
-        window.slow = false;
+        let encoder_pressure = std::mem::take(&mut window.slow);
         DeliverySnapshot {
+            encoder_pressure,
+            network_pressure: write_backpressure || loss || queue_congested,
             healthy,
             write_backpressure,
             min_rtt_ms,

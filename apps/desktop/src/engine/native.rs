@@ -208,7 +208,7 @@ pub(super) async fn run_client(
     attempt.set_mobile_host(session.is_mobile_host());
     attempt.set_trackpad_gestures(session.supports_trackpad_gestures());
     let ftx = attempt.publish(
-        session.input_tx.clone(),
+        ClientCommands::Native(session.input_tx.clone(), session.video_diagnostics()),
         format!("{:?}", session.negotiated.video.codec),
     )?;
     let submitted_auth = pending_auth.lock().unwrap().take();

@@ -131,9 +131,16 @@ request can be served even while the desktop is idle. H.264, HEVC, and AV1 also 
 unchanged regions through inter-frame prediction; exact full-frame deduplication avoids the
 encoder input copy, encode call, and network packet when the entire image is unchanged.
 
+On Windows, use the viewer toolbar's gauge to check the active codec and decoder,
+network RTT, received video bitrate and peak decode time. The receiver samples every
+500 ms. RTT excludes capture, video processing and display. A static desktop may
+show zero bitrate and no decode sample. RVP keeps H.264 within the Level 5.2
+macroblock budget, including 60 fps at 3840 × 2160. During sustained processing
+overload the host reduces frame rate before reducing resolution.
+
 RVP codec id `0x03` carries complete AV1 temporal-unit OBU payloads. Both peers advertise the
-software AV1 capability, but HEVC remains the default because real-time software AV1 has a
-substantially higher CPU and latency cost. Set `REMOVENT_VIDEO_CODEC=av1` in the host/daemon
-environment to opt in; a failed pre-session encoder probe falls back to HEVC. The current AV1
+software AV1 capability. Real-time software AV1 has a substantial CPU and latency cost.
+Set `REMOVENT_VIDEO_CODEC=av1` in the host/daemon environment to opt in. A failed
+pre-session encoder probe falls back to HEVC or H.264 according to peer support. The current AV1
 path uses rav1e for software encoding and rav1d for software decoding. The benchmark also prints
 VideoToolbox hardware support so a hardware AV1 backend can be selected in a future revision.

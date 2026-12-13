@@ -228,6 +228,11 @@ viewer.info_frame_age: Last picture
 viewer.info_receive_fps: Receive rate
 viewer.info_receive_rate: Download
 viewer.info_received: Total received
+viewer.info_decoder: Decoder
+viewer.info_software: Software
+viewer.info_rtt: Network RTT
+viewer.info_video_rate: Video bitrate
+viewer.info_decode_peak: Peak decode time
 viewer.info_decode: Pixel processing
 viewer.info_update: Update receive + process
 viewer.info_input_pending: Queued inputs

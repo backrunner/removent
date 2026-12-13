@@ -200,6 +200,18 @@ impl Engine {
             codec: channels.codec.clone(),
             ..Default::default()
         };
+        if let Some(ClientCommands::Native(_, video)) = &channels.cmd {
+            let snapshot = video.snapshot();
+            if let Some(codec) = snapshot.codec {
+                diagnostics.codec = match codec {
+                    removent_proto::CodecId::H264 => "H.264",
+                    removent_proto::CodecId::Hevc => "HEVC",
+                    removent_proto::CodecId::Av1 => "AV1",
+                }
+                .into();
+            }
+            diagnostics.video = Some(snapshot);
+        }
         if let Some(ClientCommands::Vnc(input, stats)) = &channels.cmd {
             diagnostics.input = Some(input.snapshot());
             diagnostics.vnc = Some(stats.snapshot());

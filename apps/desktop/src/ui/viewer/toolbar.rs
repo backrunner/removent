@@ -146,6 +146,39 @@ impl ViewerView {
                     .unwrap_or_else(|| "—".into()),
             ),
         ];
+        if let Some(video) = self.diagnostics.video {
+            if let Some(dxva) = video.dxva {
+                rows.push((
+                    t!("viewer.info_decoder").to_string(),
+                    if dxva {
+                        "DXVA (D3D11)".to_string()
+                    } else {
+                        t!("viewer.info_software").to_string()
+                    },
+                ));
+            }
+            rows.extend([
+                (
+                    t!("viewer.info_rtt").to_string(),
+                    if video.rtt_ms > 0. {
+                        format!("{:.1} ms", video.rtt_ms)
+                    } else {
+                        "—".into()
+                    },
+                ),
+                (
+                    t!("viewer.info_video_rate").to_string(),
+                    format!("{:.2} Mbps", f64::from(video.recv_kbps) / 1000.),
+                ),
+                (
+                    t!("viewer.info_decode_peak").to_string(),
+                    video
+                        .decode_peak_ms
+                        .map(|ms| format!("{ms:.1} ms"))
+                        .unwrap_or_else(|| "—".into()),
+                ),
+            ]);
+        }
         if let Some(stats) = self.diagnostics.vnc {
             rows.extend([
                 (

@@ -63,9 +63,15 @@ form to update or remove them. See [authentication and storage](connection-refer
 CPU-only Linux desktops prefer
 the OpenGL software renderer to avoid black Vulkan frames on older Mesa.
 
-H.264 and AV1 use CPU codecs. New macOS hosts select H.264 when a Windows/Linux
-controller advertises that HEVC is unavailable; older macOS releases that always
-select HEVC need updating. System audio capture, pre-login access, and automatic
+The Windows viewer tries Media Foundation and D3D11 for H.264 and HEVC.
+It enables HEVC with a compatible macOS host after decoding a test frame on
+the GPU. A failed HEVC stream switches to H.264 within the same session.
+H.264 falls back to OpenH264 when hardware decoding is unavailable. Linux
+viewers use software decoding. Both platforms use software H.264 encoding
+and software AV1. The viewer's performance panel shows the active codec and,
+on Windows, the decoder in use. See [Windows to Mac validation](../validation/windows-mac-video-2026-12-14.md).
+
+System audio capture, pre-login access, and automatic
 package installation are not implemented on these platforms. Portable archives
 bundle `removent-mcp` alongside the host and tray binaries, and can optionally
 include `cua-driver` (when built with `REMOVENT_BUNDLE_CUA_DRIVER=1`) to expose

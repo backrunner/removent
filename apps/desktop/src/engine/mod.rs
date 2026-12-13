@@ -166,7 +166,10 @@ struct ClientChannels {
 
 enum ClientCommands {
     Standard(tokio::sync::mpsc::Sender<ControlMsg>),
-    Native(removent_client::InputSender),
+    Native(
+        removent_client::InputSender,
+        removent_client::VideoDiagnostics,
+    ),
     Vnc(
         removent_client::vnc::InputSender,
         Arc<removent_client::vnc::VncStats>,
@@ -179,12 +182,6 @@ impl From<tokio::sync::mpsc::Sender<ControlMsg>> for ClientCommands {
     }
 }
 
-impl From<removent_client::InputSender> for ClientCommands {
-    fn from(tx: removent_client::InputSender) -> Self {
-        Self::Native(tx)
-    }
-}
-
 impl ClientCommands {
     fn try_send(
         &self,
@@ -192,7 +189,7 @@ impl ClientCommands {
     ) -> Result<(), tokio::sync::mpsc::error::TrySendError<ControlMsg>> {
         match self {
             Self::Standard(tx) => enqueue_input(tx, message),
-            Self::Native(tx) => tx.try_send(message),
+            Self::Native(tx, _) => tx.try_send(message),
             Self::Vnc(tx, _) => tx.try_send(message),
         }
     }
@@ -200,6 +197,7 @@ impl ClientCommands {
 
 #[derive(Default)]
 pub struct ClientDiagnostics {
+    pub video: Option<removent_client::VideoSnapshot>,
     pub codec: String,
     pub input: Option<removent_client::vnc::InputSnapshot>,
     pub vnc: Option<removent_client::vnc::VncSnapshot>,

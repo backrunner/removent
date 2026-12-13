@@ -228,6 +228,11 @@ viewer.info_frame_age: 距上次画面
 viewer.info_receive_fps: 接收帧率
 viewer.info_receive_rate: 接收速率
 viewer.info_received: 累计接收
+viewer.info_decoder: 解码器
+viewer.info_software: 软件解码
+viewer.info_rtt: 网络往返时间
+viewer.info_video_rate: 视频接收码率
+viewer.info_decode_peak: 解码耗时峰值
 viewer.info_decode: 像素处理
 viewer.info_update: 单帧接收与处理
 viewer.info_input_pending: 排队输入

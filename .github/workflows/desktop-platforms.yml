@@ -12,6 +12,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
+  # Keep assertions and optimized dependencies, without caching debug symbols for test builds.
+  CARGO_PROFILE_TEST_DEBUG: '0'
 jobs:
   desktop:
     strategy:
@@ -23,14 +25,14 @@ jobs:
           - os: windows-2025
             platform: windows-x86_64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    # A cold Windows release + test build can take 80+ minutes before the 10-minute tray soak.
+    timeout-minutes: ${{ matrix.os == 'windows-2025' && 135 || 90 }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           key: desktop-${{ matrix.platform }}
-          cache-on-failure: true
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

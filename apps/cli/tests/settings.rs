@@ -246,6 +246,8 @@ fn persisted_changes_and_reload_failures_are_reported_separately() {
                     Err(error) => panic!("{error}"),
                 }
             };
+            // macOS can inherit the listener's nonblocking mode on accept.
+            socket.set_nonblocking(false).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();

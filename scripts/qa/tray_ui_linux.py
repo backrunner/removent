@@ -8,7 +8,7 @@ import time
 import dbus
 import pyatspi
 from gi.repository import GLib
-from PIL import ImageGrab
+from PIL import ImageChops, ImageGrab
 from tray_lifecycle import wait_for
 
 
@@ -35,10 +35,28 @@ def showing(node):
         return False
 
 
-def press(node, scale):
+def center(node, scale):
     rect = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
     assert rect.width > 0 and rect.height > 0, (node.name, rect)
-    xdo("mousemove", (rect.x + rect.width // 2) * scale, (rect.y + rect.height // 2) * scale, "click", 1)
+    # GTK reports logical pixels under GDK_SCALE.
+    return (rect.x + rect.width // 2) * scale, (rect.y + rect.height // 2) * scale
+
+
+def press(node, scale):
+    xdo("mousemove", *center(node, scale), "click", 1)
+
+
+def painted_icon_center(panel):
+    # The isolated panel has one systray plugin and no other content. Subtract
+    # an empty column, including the panel border, to find the painted icon.
+    mid = panel.width // 2
+    background = panel.crop((mid, 0, mid + 1, panel.height)).resize(panel.size)
+    bounds = ImageChops.difference(panel, background).getbbox()
+    if bounds:
+        left, top, right, bottom = bounds
+        if all(panel.height // 3 <= size <= panel.height for size in (right - left, bottom - top)):
+            return (left + right) // 2, (top + bottom) // 2
+    return None
 
 
 class LinuxDesktop:
@@ -99,7 +117,7 @@ class LinuxDesktop:
         try:
             watcher = self.bus.get_object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
             entries = watcher.Get("org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems", dbus_interface="org.freedesktop.DBus.Properties")
-            return bool(entries)
+            return len(entries) == 1
         except dbus.DBusException:
             return False
 
@@ -110,33 +128,48 @@ class LinuxDesktop:
         return descendants(pyatspi.Registry.getDesktop(0))
 
     def click(self, label, checked=None):
-        # The fixture panel contains only this tray item. Query its actual AT-SPI
-        # bounds rather than invoking the exported D-Bus menu callbacks.
+        scale = self.args.scale
+
         def icon():
             candidates = []
+            frame = None
             for node in self.nodes():
-                if showing(node) and node.getRole() == pyatspi.ROLE_PUSH_BUTTON:
+                if not showing(node):
+                    continue
+                if node.getRole() == pyatspi.ROLE_FRAME and node.get_process_id() == self.panel.pid:
+                    frame = node
+                elif node.getRole() == pyatspi.ROLE_PUSH_BUTTON:
                     if "removent" in (node.name or "").lower():
-                        return node
+                        return center(node, scale)
                     if node.getApplication().name == "xfce4-panel":
                         candidates.append(node)
             # Xfce's StatusNotifier button has an empty accessible name. This
             # isolated panel has only one plugin and one registered tray icon.
-            if len(candidates) == 1 and self.registered():
-                return candidates[0]
+            if not self.registered():
+                return None
+            if len(candidates) == 1:
+                return center(candidates[0], scale)
+            # Xfce's separate wrapper can paint the icon without exposing its
+            # button in AT-SPI. Only search inside the actual panel frame.
+            if not candidates and frame is not None:
+                rect = frame.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+                if rect.width > rect.height > 0:
+                    x, y = rect.x * scale, rect.y * scale
+                    panel = ImageGrab.grab((x, y, x + rect.width * scale, y + rect.height * scale))
+                    point = painted_icon_center(panel.convert("RGB"))
+                    if point:
+                        self.log.write(f"Located painted Xfce tray icon at {point} inside panel\n")
+                        return x + point[0], y + point[1]
             return None
         try:
-            node = wait_for(icon, "Accessible tray icon missing")
+            x, y = wait_for(icon, "Tray icon missing from Xfce panel")
         except AssertionError:
             self.snapshot("missing-icon")
             for node in self.nodes():
                 self.log.write(f"AT-SPI {node.getRoleName()}: {node.name!r}, showing={showing(node)}\n")
             self.log.flush()
             raise
-        rect = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
-        # GTK's AT-SPI screen coordinates are logical pixels under GDK_SCALE.
-        xdo("mousemove", (rect.x + rect.width // 2) * self.args.scale,
-            (rect.y + rect.height // 2) * self.args.scale, "click", 3)
+        xdo("mousemove", x, y, "click", 3)
         # Xfce's exported dbusmenu popup is not included in its AT-SPI tree.
         # Read labels/state only, then navigate the visible GTK menu with actual
         # keyboard input. Never invoke dbusmenu.Event or a widget callback.

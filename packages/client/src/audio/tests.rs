@@ -62,9 +62,11 @@ fn opus_digital_silence_stays_idle_and_quiet_audio_wakes_on_first_signal() {
     }
     assert_eq!(q.output_remaining(), None);
     let mut frame = block(1_000_000, Instant::now());
-    for (i, pair) in frame.samples.chunks_exact_mut(2).enumerate() {
+    let (stereo, remainder) = frame.samples.as_chunks_mut::<CHANNELS>();
+    assert!(remainder.is_empty());
+    for (i, pair) in stereo.iter_mut().enumerate() {
         let value = (32. * (std::f32::consts::TAU * i as f32 / 48.).sin()) as i16;
-        pair.copy_from_slice(&[value, -value]);
+        *pair = [value, -value];
     }
     let (_, data) = encoder.encode_frame(&frame.samples).unwrap();
     frame.samples = decoder.decode_frame(&data).unwrap();

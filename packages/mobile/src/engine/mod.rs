@@ -47,6 +47,7 @@ pub struct State {
     pub frame: Option<DecodedFrame>,
     pub cursor: Option<removent_client::CursorUpdate>,
     pub audio: Arc<removent_client::audio::AudioQueue>,
+    pub reported_audio_active: bool,
     pub audio_rate: u32,
     pub audio_channels: u8,
     recovery: removent_client::recovery::Recovery,
@@ -75,6 +76,7 @@ impl State {
         self.frame = None;
         self.cursor = None;
         self.audio.clear();
+        self.reported_audio_active = false;
         self.input = None;
         self.control = None;
         self.probe = None;

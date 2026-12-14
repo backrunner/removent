@@ -165,15 +165,23 @@ pub unsafe extern "C" fn rm_poll_event(engine: *mut Engine) -> *mut c_char {
     let Some(engine) = (unsafe { engine.as_ref() }) else {
         return std::ptr::null_mut();
     };
-    engine
+    let mut state = engine
         .shared
         .state
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .events
-        .pop_front()
-        .map(string)
-        .unwrap_or(std::ptr::null_mut())
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(event) = state.events.pop_front() {
+        return string(event);
+    }
+    // Both mobile clients poll even when no video frames arrive. Sample the
+    // current demand after ready/recovery events, so suspension cannot queue
+    // obsolete starts and a silent host need not send a final packet.
+    let active = state.audio.output_remaining().is_some();
+    if active == state.reported_audio_active {
+        return std::ptr::null_mut();
+    }
+    state.reported_audio_active = active;
+    string(json!({"type":"audio_activity", "generation":state.generation, "active":active}))
 }
 
 #[repr(C)]
@@ -425,6 +433,47 @@ pub unsafe extern "C" fn rm_destroy(engine: *mut Engine) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audio_activity_uses_current_demand_without_video_or_trailing_packets() {
+        use removent_client::audio::{BLOCK_SAMPLES, DecodedAudio};
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::new(dir.path().to_str().unwrap(), "audio-test").unwrap();
+        let queue = engine.shared.state.lock().unwrap().audio.clone();
+        let poll = |engine: &mut Engine| unsafe {
+            let event = rm_poll_event(engine);
+            if event.is_null() {
+                return None;
+            }
+            let value = serde_json::from_str::<serde_json::Value>(input(event).unwrap()).unwrap();
+            rm_string_free(event);
+            Some(value)
+        };
+        let push = |sample| {
+            queue.push(DecodedAudio {
+                samples: vec![sample; BLOCK_SAMPLES],
+                pts_us: 0,
+                source_at: std::time::Instant::now(),
+                discontinuity: false,
+            })
+        };
+        let activity =
+            |active: bool| Some(json!({"generation":0,"type":"audio_activity","active":active}));
+        push(0);
+        assert_eq!(poll(&mut engine), None);
+        push(512);
+        assert_eq!(poll(&mut engine), activity(true));
+        push(512);
+        assert_eq!(poll(&mut engine), None);
+        std::thread::sleep(queue.output_remaining().unwrap());
+        assert_eq!(poll(&mut engine), activity(false));
+        push(0);
+        assert_eq!(poll(&mut engine), None);
+        push(512);
+        assert_eq!(poll(&mut engine), activity(true));
+        queue.clear();
+        assert_eq!(poll(&mut engine), activity(false));
+    }
+
     #[test]
     fn audio_callback_is_independent_of_engine_lock_and_lifetime() {
         unsafe {

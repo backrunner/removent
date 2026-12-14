@@ -40,7 +40,7 @@ final class ControllerModel: ObservableObject {
     @Published var fps = 0
     @Published var receivedFrames = 0
     @Published var fingerprint = ""
-    @Published var muted = false { didSet { audio.muted = muted } }
+    @Published var muted = false { didSet { updateAudioOutput() } }
     @Published var audioEnabled = UserDefaults.standard.object(forKey: "audioEnabled") as? Bool ?? true {
         didSet { UserDefaults.standard.set(audioEnabled, forKey: "audioEnabled") }
     }
@@ -74,6 +74,7 @@ final class ControllerModel: ObservableObject {
     private var sampleFrames = 0
     var audioSampleRate: Double = 48000
     var audioChannels: Int = 2
+    private var audioActive = false
     var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     var suspendedInBackground = false
     var wasActiveBeforeBackground = false
@@ -330,15 +331,20 @@ final class ControllerModel: ObservableObject {
         discovery.start(removent:discoverRemovent, vnc:discoverVNC, rdp:discoverRDP)
     }
 
-    func startAudioIfNeeded(rate: Double, channels: Int) {
-        guard let handle else { return }
+    private var wantsAudioOutput: Bool {
+        ready && remoteAudio && audioActive && !muted && !recovering && !isBackgrounded
+    }
+
+    func updateAudioOutput() {
+        guard wantsAudioOutput else { audio.stop(); return }
         let current = generation
         Task { @MainActor [weak self] in
-            guard let self, self.ready, !self.isBackgrounded, self.generation == current, let handle = self.handle else { return }
+            guard let self, self.wantsAudioOutput, self.generation == current, let handle = self.handle else { return }
             do {
-                try await self.audio.start(rate: rate, channels: channels, handle: handle, generation: current)
+                try await self.audio.start(rate: self.audioSampleRate, channels: self.audioChannels,
+                                           handle: handle, generation: current)
             } catch {
-                guard self.ready, !self.isBackgrounded, self.generation == current else { return }
+                guard self.wantsAudioOutput, self.generation == current else { return }
                 self.error = L("Audio unavailable: ", "音频不可用：") + error.localizedDescription
             }
         }
@@ -497,6 +503,8 @@ final class ControllerModel: ObservableObject {
             supportsMediaPause = event["supports_media_pause"] as? Bool ?? false
             audioSampleRate = event["sample_rate"] as? Double ?? 48000
             audioChannels = event["channels"] as? Int ?? 2
+            audioActive = false
+            audio.stop()
             status = L("Connected", "已连接")
             if networkProfile != .normal {
                 updateNetworkProfile(networkProfile, force: true)
@@ -506,10 +514,10 @@ final class ControllerModel: ObservableObject {
                 draft.host = host; draft.port = String(port); draft.hostFingerprint = event["fingerprint"] as? String ?? ""
                 do { try save(draft) } catch { self.error = error.localizedDescription }
             }
-            if event["audio"] as? Bool == true && !isBackgrounded {
-                startAudioIfNeeded(rate: audioSampleRate, channels: audioChannels)
-            }
             clipboardSync.sessionDidBecomeReady(generation: generation, enabled: remoteClipboard)
+        case "audio_activity":
+            audioActive = event["active"] as? Bool ?? false
+            updateAudioOutput()
         case "clipboard":
             takeRemoteClipboard(generation: generation)
         case "notice":

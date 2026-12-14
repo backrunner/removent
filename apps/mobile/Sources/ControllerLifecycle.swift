@@ -128,9 +128,7 @@ extension ControllerModel {
                 _ = try? call(["op": "foreground_probe", "generation": generation])
             }
             updateNetworkProfile(networkProfile, force: true)
-            if remoteAudio {
-                startAudioIfNeeded(rate: audioSampleRate, channels: audioChannels)
-            }
+            updateAudioOutput()
             return
         }
         if wasActiveBeforeBackground && !isConnecting && !recovering && !needsPIN && certificatePrompt == nil {

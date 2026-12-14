@@ -82,14 +82,13 @@ QUIC uni-stream 读任务 ─▶ 帧解析 ─▶ VTDecompressionSession (硬解
                                         ▼
               GPUI render loop: 每 paint 取最新帧 → RenderImage(BGRA) → img() 绘制
 音频：
-uni-stream 读 ─▶ Opus dec ─▶ 自适应抖动缓冲(ring buffer) ─▶ CoreAudio output callback 拉取
-（当前状态：client 端 CoreAudio 播放尚未实现，app 协商 caps 时声明 audio=false，
-host 据此跳过音频采集与 Opus 编码；实现播放后恢复 Caps::all()。）
+uni-stream 读 ─▶ 抖动缓冲 ─▶ Opus 解码 ─▶ 有界 PCM 队列 ─▶ 设备回调拉取
 ```
 
 要点：
 - **渲染解耦**：解码线程与 GPUI 渲染之间用 latest-wins 槽位，渲染永远拿得到一帧、永不阻塞解码。
 - **首帧优化**：关键帧到达即渲染，不等 vsync 对齐；窗口尺寸变化触发重新协商分辨率档位。
+- 桌面、iOS 和 Android 控制端**按需播放音频**，在任一声道检测到有效信号后才启动系统输出。连续静音或停止收包约 250 毫秒后释放设备，短暂停顿期间保留播放时序。移动端手动静音时立即停止播放。
 - RenderImage 更新走 GPUI 图片缓存 id 复用（同一纹理槽换内容），避免每帧新建纹理；若实测上传带宽不足，升级路径见 research.md §R4。
 
 ## 4. 线程与运行时模型

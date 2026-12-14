@@ -10,14 +10,15 @@ private final class AudioRenderContext: @unchecked Sendable {
 
 @MainActor
 final class RemoteAudio {
-    private let engine = AVAudioEngine()
+    private var engine: AVAudioEngine?
     private var source: AVAudioSourceNode?
     private var epoch = 0
     private let sessionQueue = DispatchQueue(label: "com.alkinum.removent.audio-session")
-    var muted = false { didSet { engine.mainMixerNode.outputVolume = muted ? 0 : 1 } }
+    private(set) var starting = false
+    var running: Bool { engine?.isRunning == true }
 
     func start(rate: Double, channels: Int, handle: OpaquePointer, generation: UInt64) async throws {
-        stop()
+        guard !starting, engine == nil else { return }
         let current = epoch
         guard rate == 48000, channels == 2,
             let format = AVAudioFormat(standardFormatWithSampleRate:rate, channels:2),
@@ -25,18 +26,28 @@ final class RemoteAudio {
             throw MobileError.message("Unsupported or expired audio session")
         }
         let context = AudioRenderContext(renderer)
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            sessionQueue.async {
-                do {
-                    let session = AVAudioSession.sharedInstance()
-                    try session.setCategory(.playback, mode:.default)
-                    try session.setPreferredIOBufferDuration(0.005)
-                    try session.setActive(true)
-                    continuation.resume()
-                } catch { continuation.resume(throwing: error) }
+        starting = true
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                sessionQueue.async {
+                    do {
+                        let session = AVAudioSession.sharedInstance()
+                        try session.setCategory(.playback, mode:.default)
+                        try session.setPreferredIOBufferDuration(0.005)
+                        try session.setActive(true)
+                        continuation.resume()
+                    } catch { continuation.resume(throwing: error) }
+                }
             }
+        } catch {
+            guard current == epoch else { return }
+            stop()
+            throw error
         }
         guard current == epoch else { return }
+        starting = false
+        let engine = AVAudioEngine()
+        self.engine = engine
         let node = AVAudioSourceNode(format:format) { _, _, frameCount, buffers in
             let output = UnsafeMutableAudioBufferListPointer(buffers)
             guard output.count == 2,
@@ -55,7 +66,6 @@ final class RemoteAudio {
         engine.attach(node)
         engine.connect(node, to:engine.mainMixerNode, format:format)
         source = node
-        engine.mainMixerNode.outputVolume = muted ? 0 : 1
         do { try engine.start() } catch { stop(); throw error }
         let session = AVAudioSession.sharedInstance()
         NSLog("Removent audio output: rate=%g buffer_ms=%g latency_ms=%g",
@@ -63,10 +73,13 @@ final class RemoteAudio {
     }
 
     func stop() {
+        guard starting || engine != nil else { return }
         epoch += 1
-        engine.stop()
-        if let source { engine.detach(source) }
+        starting = false
+        engine?.stop()
+        if let source { engine?.detach(source) }
         source = nil
+        engine = nil
         sessionQueue.async {
             try? AVAudioSession.sharedInstance().setActive(false, options:.notifyOthersOnDeactivation)
         }

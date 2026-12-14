@@ -3,61 +3,81 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Data, SampleFormat};
 use removent_client::audio::{AudioQueue, AudioRenderer, DecodedAudio};
-use std::sync::Arc;
-use std::time::Instant;
-
-struct AudioThread {
-    queue: Arc<AudioQueue>,
-    shutdown: std::sync::mpsc::Sender<()>,
-}
-impl Drop for AudioThread {
-    fn drop(&mut self) {
-        let _ = self.shutdown.send(());
-    }
-}
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct AudioPlayer {
-    inner: Arc<AudioThread>,
+    queue: Arc<AudioQueue>,
+    wake: mpsc::SyncSender<()>,
 }
 
 impl AudioPlayer {
     pub fn new() -> Result<Self, String> {
+        // Keep video-only negotiation for machines without an output device.
+        // Do not build or play a stream just to advertise the capability.
+        if cpal::default_host().default_output_device().is_none() {
+            return Err("no default audio output device".into());
+        }
         let queue = Arc::new(AudioQueue::default());
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
+        let (wake, events) = mpsc::sync_channel(1);
         let output = queue.clone();
         std::thread::Builder::new()
             .name("audio-output".into())
-            .spawn(move || match open_stream(output) {
-                Ok(stream) => {
-                    let _ = ready_tx.send(Ok(()));
-                    let _ = shutdown_rx.recv();
-                    drop(stream);
-                }
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
-                }
-            })
+            .spawn(move || run_output(output, events, open_stream))
             .map_err(|e| format!("start audio output thread: {e}"))?;
-        ready_rx
-            .recv()
-            .map_err(|_| "audio output thread exited during startup".to_string())??;
-        Ok(Self {
-            inner: Arc::new(AudioThread {
-                queue,
-                shutdown: shutdown_tx,
-            }),
-        })
+        Ok(Self { queue, wake })
     }
     pub fn clear(&self) {
-        self.inner.queue.clear();
+        self.queue.clear();
+        let _ = self.wake.try_send(());
     }
     pub fn push(&self, pcm: DecodedAudio) {
-        self.inner.queue.push(pcm);
+        if self.queue.push(pcm) {
+            let _ = self.wake.try_send(());
+        }
     }
     pub fn stats(&self) -> removent_client::audio::AudioStats {
-        self.inner.queue.stats()
+        self.queue.stats()
+    }
+}
+
+// The queue owns the deadline. Only changes from idle and explicit clears
+// need to wake this thread. Dropping the last player disconnects both waits.
+fn run_output<S>(
+    queue: Arc<AudioQueue>,
+    events: mpsc::Receiver<()>,
+    open: impl Fn(Arc<AudioQueue>) -> Result<S, String>,
+) {
+    let mut stream = None;
+    loop {
+        let Some(mut wait) = queue.output_remaining() else {
+            // Release the device itself, including on backends where pausing
+            // a stream still retains the system audio session.
+            drop(stream.take());
+            if events.recv().is_err() {
+                return;
+            }
+            continue;
+        };
+        if stream.is_none() {
+            match open(queue.clone()) {
+                Ok(output) => {
+                    stream = Some(output);
+                    continue; // Opening the device may have taken part of the hold.
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "audio output unavailable");
+                    wait = Duration::from_secs(1);
+                }
+            }
+        }
+        if matches!(
+            events.recv_timeout(wait),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ) {
+            return;
+        }
     }
 }
 
@@ -179,4 +199,58 @@ fn render_as<T: Copy>(
         }
     });
     dst[frames * channels..].fill(convert(0.));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Stream(mpsc::Sender<bool>);
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            self.0.send(false).unwrap();
+        }
+    }
+
+    #[test]
+    fn output_opens_only_for_sound_and_releases_on_idle_clear_or_disconnect() {
+        let queue = Arc::new(AudioQueue::default());
+        let (wake, events) = mpsc::sync_channel(1);
+        let player = AudioPlayer {
+            queue: queue.clone(),
+            wake,
+        };
+        let (changes, states) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            run_output(queue, events, |_| {
+                changes.send(true).unwrap();
+                Ok(Stream(changes.clone()))
+            });
+        });
+        let push = |value| {
+            player.push(DecodedAudio {
+                samples: vec![value; removent_client::audio::BLOCK_SAMPLES],
+                pts_us: 0,
+                source_at: Instant::now(),
+                discontinuity: false,
+            })
+        };
+        let next = || states.recv_timeout(Duration::from_secs(2)).unwrap();
+        push(0);
+        assert!(states.recv_timeout(Duration::from_millis(30)).is_err());
+        push(64);
+        assert!(next());
+        push(0);
+        push(64);
+        assert!(!next());
+        push(64);
+        assert!(next());
+        player.clear();
+        assert!(!next());
+        push(64);
+        assert!(next());
+        drop(player);
+        assert!(!next());
+        thread.join().unwrap();
+    }
 }

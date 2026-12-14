@@ -36,6 +36,8 @@ class ControllerViewModel(app: Application) : AndroidViewModel(app) {
     private var retryCommand: JSONObject? = null
     private var pendingInvitationDraft: ConnectionDraft? = null
     private var audioStarted = false
+    private var audioActive = false
+    private var audioRate = 48_000
     private var servicesStarted = false
 
     private var sampleStartMs = SystemClock.elapsedRealtime()
@@ -444,19 +446,25 @@ class ControllerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleMute() {
         muted = !muted
-        if (muted) {
+        updateAudioOutput()
+    }
+
+    private fun updateAudioOutput() {
+        val play = ready && remoteAudio && audioActive && !muted && !recovering
+        if (audioStarted && !play) {
             NativeBridge.nativeAudioStop()
             audioStarted = false
-        } else if (ready && remoteAudio) {
-            audioStarted = NativeBridge.nativeAudioStart(enginePtr, sessionGeneration, 48_000)
+        } else if (!audioStarted && play) {
+            audioStarted = NativeBridge.nativeAudioStart(enginePtr, sessionGeneration, audioRate)
         }
     }
 
     fun blitNextFrame(currentBitmap: android.graphics.Bitmap?): android.graphics.Bitmap? {
         if (enginePtr == 0L || !ready) return currentBitmap
-        if (audioStarted && !muted && NativeBridge.nativeAudioIsDisconnected()) {
+        if (audioStarted && NativeBridge.nativeAudioIsDisconnected()) {
             NativeBridge.nativeAudioStop()
-            audioStarted = NativeBridge.nativeAudioStart(enginePtr, sessionGeneration, 48_000)
+            audioStarted = false
+            updateAudioOutput()
         }
         val probe = currentBitmap ?: android.graphics.Bitmap.createBitmap(2, 2, android.graphics.Bitmap.Config.ARGB_8888)
         val packed = NativeBridge.nativeBlitFrame(enginePtr, sessionGeneration, probe)
@@ -526,6 +534,8 @@ class ControllerViewModel(app: Application) : AndroidViewModel(app) {
             }
             "recovery" -> {
                 recovering = true
+                audioActive = false
+                updateAudioOutput()
                 networkOffline = ev.optBoolean("offline", false)
                 networkOverlay = ev.optBoolean("visible", false)
                 statusText = app.getString(if (networkOffline) R.string.stage_network_offline else R.string.stage_reconnecting)
@@ -558,9 +568,13 @@ class ControllerViewModel(app: Application) : AndroidViewModel(app) {
                 isMobileHost = ev.optBoolean("mobile_host")
                 statusText = app.getString(R.string.stage_connected)
                 saveResolvedInvitationIfNeeded(ev.optJSONObject("resolved"))
-                if (remoteAudio && !muted) {
-                    audioStarted = NativeBridge.nativeAudioStart(enginePtr, sessionGeneration, ev.optInt("sample_rate", 48_000))
-                }
+                audioRate = ev.optInt("sample_rate", 48_000)
+                audioActive = false
+                updateAudioOutput()
+            }
+            "audio_activity" -> {
+                audioActive = ev.optBoolean("active")
+                updateAudioOutput()
             }
             "closed" -> {
                 ready = false; isConnecting = false; needsPin = false; certificatePrompt = null

@@ -277,6 +277,7 @@ pub(super) async fn run_native(
                 .then(|| s.pending_local_clipboard.take())
                 .flatten();
             s.audio = Arc::new(removent_client::audio::AudioQueue::default());
+            s.reported_audio_active = false;
             s.audio_rate = params.sample_rate;
             s.audio_channels = params.channels;
         });

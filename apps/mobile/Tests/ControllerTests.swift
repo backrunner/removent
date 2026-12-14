@@ -3,6 +3,47 @@ import XCTest
 
 @MainActor
 final class ControllerTests: XCTestCase {
+    func testRemoteAudioFollowsSoundAndReleasesOnMuteOrSilence() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = ControllerModel(storageDirectory: directory, startServices: false)
+        defer { model.disconnect(); try? FileManager.default.removeItem(at: directory) }
+        func activity(_ active: Bool) {
+            model.accept(["generation": 0, "type": "audio_activity", "active": active])
+        }
+        func waitForPlayback() async throws {
+            for _ in 0..<200 {
+                if model.audio.running || model.error != nil { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertNil(model.error)
+            XCTAssertTrue(model.audio.running)
+        }
+        model.presentingSession = true
+        model.accept(["generation": 0, "type": "ready", "audio": true])
+        await Task.yield()
+        XCTAssertFalse(model.audio.starting || model.audio.running)
+        activity(true)
+        try await waitForPlayback()
+        model.muted = true
+        XCTAssertFalse(model.audio.starting || model.audio.running)
+        activity(false)
+        model.muted = false
+        await Task.yield()
+        XCTAssertFalse(model.audio.starting || model.audio.running)
+        activity(true)
+        try await waitForPlayback()
+        activity(false)
+        XCTAssertFalse(model.audio.starting || model.audio.running)
+        activity(true)
+        try await waitForPlayback()
+        model.background()
+        XCTAssertFalse(model.audio.starting || model.audio.running)
+        activity(false)
+        model.foreground()
+        await Task.yield()
+        XCTAssertFalse(model.audio.starting || model.audio.running)
+    }
+
     func testActionAndSecondaryTextContrastInBothAppearances() {
         func luminance(_ color: UIColor, traits: UITraitCollection) -> CGFloat {
             var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0

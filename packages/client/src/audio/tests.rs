@@ -10,6 +10,87 @@ fn block(pts_us: i64, source_at: Instant) -> DecodedAudio {
 }
 
 #[test]
+fn silence_and_stale_or_invalid_audio_do_not_request_output() {
+    let q = AudioQueue::default();
+    let now = Instant::now();
+    for value in [0, 1, -1, 3, -3] {
+        let mut frame = block(0, now);
+        frame.samples.fill(value);
+        assert!(!q.push(frame));
+    }
+    let mut invalid = block(0, now);
+    invalid.samples.pop();
+    assert!(!q.push(invalid));
+    assert!(!q.push(block(0, now - Duration::from_secs(1))));
+    assert_eq!(q.output_remaining(), None);
+    assert_eq!(q.stats().queued_frames, 0);
+}
+
+#[test]
+fn only_signal_renews_playback_and_clear_rearms_it() {
+    let q = AudioQueue::default();
+    let mut right = block(0, Instant::now());
+    right.samples.fill(0);
+    right.samples[1] = i16::MIN;
+    assert!(q.push(right));
+    let deadline = *q.output_until.lock().unwrap();
+    assert!(q.output_remaining().is_some());
+    let mut silence = block(10_000, Instant::now());
+    silence.samples.fill(0);
+    assert!(!q.push(silence));
+    assert_eq!(q.stats().queued_frames, 2 * BLOCK_FRAMES);
+    assert_eq!(*q.output_until.lock().unwrap(), deadline);
+    assert!(!q.push(block(20_000, Instant::now())));
+    q.clear();
+    assert_eq!(q.output_remaining(), None);
+    assert_eq!(q.stats().queued_frames, 0);
+    assert!(q.push(block(30_000, Instant::now())));
+}
+
+#[test]
+fn opus_digital_silence_stays_idle_and_quiet_audio_wakes_on_first_signal() {
+    use removent_media_codec::{Application, AudioDecoder, AudioEncoder};
+    let mut encoder = AudioEncoder::new(96, Application::Audio).unwrap();
+    let mut decoder = AudioDecoder::new().unwrap();
+    let q = AudioQueue::default();
+    for i in 0..100 {
+        let mut frame = block(i * 10_000, Instant::now());
+        frame.samples.fill(0);
+        let (_, data) = encoder.encode_frame(&frame.samples).unwrap();
+        frame.samples = decoder.decode_frame(&data).unwrap();
+        assert!(!q.push(frame));
+    }
+    assert_eq!(q.output_remaining(), None);
+    let mut frame = block(1_000_000, Instant::now());
+    for (i, pair) in frame.samples.chunks_exact_mut(2).enumerate() {
+        let value = (32. * (std::f32::consts::TAU * i as f32 / 48.).sin()) as i16;
+        pair.copy_from_slice(&[value, -value]);
+    }
+    let (_, data) = encoder.encode_frame(&frame.samples).unwrap();
+    frame.samples = decoder.decode_frame(&data).unwrap();
+    assert!(q.push(frame));
+}
+
+#[test]
+fn short_sound_survives_slow_device_open_and_trailing_silence() {
+    let q = Arc::new(AudioQueue::default());
+    assert!(q.push(block(0, Instant::now())));
+    let mut renderer = AudioRenderer::new(q.clone());
+    for i in 1..15 {
+        let mut quiet = block(i * 10_000, Instant::now());
+        quiet.samples.fill(0);
+        assert!(!q.push(quiet));
+    }
+    let first_callback = Instant::now() + Duration::from_millis(150);
+    let mut heard = false;
+    renderer.render(480, RATE, first_callback, |_, frame| {
+        heard |= frame[0] > 0.3
+    });
+    assert!(heard);
+    assert_eq!(q.stats().dropped_blocks, 0);
+}
+
+#[test]
 fn stalled_device_discards_stale_sound_and_resumes_fresh_audio() {
     let q = Arc::new(AudioQueue::default());
     let mut renderer = AudioRenderer::new(q.clone());

@@ -1,4 +1,4 @@
-//! Device-clocked audio output shared by desktop and iOS.
+//! Device-clocked audio output shared by desktop, iOS and Android.
 //!
 //! Producers may allocate; the renderer never locks or allocates. A short
 //! prebuffer absorbs delivery jitter. Source timestamps detect discontinuities,
@@ -7,7 +7,7 @@
 
 use crossbeam_queue::ArrayQueue;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
@@ -23,6 +23,11 @@ pub const MAX_AUDIO_AGE: Duration = Duration::from_millis(80);
 const QUEUE_BLOCKS: usize = 8;
 const TARGET_FRAMES: usize = BLOCK_FRAMES * 2;
 const FADE_FRAMES: usize = 240;
+// Ignore quantization noise near digital silence (about -78 dBFS). A single
+// short sound on either channel should wake the device, even in antiphase.
+const SIGNAL_PEAK: u16 = 4;
+// Let the prebuffer and hardware drain, and bridge short pauses in speech.
+const OUTPUT_HOLD: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone)]
 pub struct DecodedAudio {
@@ -45,6 +50,7 @@ struct Block {
     frames: usize,
     pts_us: i64,
     source_at: Instant,
+    queued_at: Instant,
     discontinuity: bool,
 }
 
@@ -62,6 +68,8 @@ pub struct AudioStats {
 
 pub struct AudioQueue {
     blocks: ArrayQueue<Block>,
+    // Producer and output lifecycle only. Never taken by the render callback.
+    output_until: Mutex<Option<Instant>>,
     epoch: AtomicU64,
     dropped: AtomicU64,
     underruns: AtomicU64,
@@ -76,6 +84,7 @@ impl Default for AudioQueue {
     fn default() -> Self {
         Self {
             blocks: ArrayQueue::new(QUEUE_BLOCKS),
+            output_until: Mutex::new(None),
             epoch: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
@@ -89,12 +98,39 @@ impl Default for AudioQueue {
 }
 
 impl AudioQueue {
-    pub fn push(&self, frame: DecodedAudio) {
+    /// Returns true on the transition from idle to sound, once the first
+    /// block is queued. Silent periods preserve timing only during playback.
+    pub fn push(&self, frame: DecodedAudio) -> bool {
         if frame.samples.is_empty()
             || frame.samples.len() > BLOCK_SAMPLES
             || !frame.samples.len().is_multiple_of(CHANNELS)
         {
-            return;
+            return false;
+        }
+        let signal = frame
+            .samples
+            .iter()
+            .any(|s| s.unsigned_abs() >= SIGNAL_PEAK);
+        let mut until = self.output_until.lock().unwrap();
+        let now = Instant::now();
+        if now.saturating_duration_since(frame.source_at) > MAX_AUDIO_AGE {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let idle = until.is_none_or(|end| now >= end);
+        if idle {
+            if !signal {
+                return false;
+            }
+            // Discard any tail left behind by a stopped or muted device.
+            self.flush();
+        }
+        if signal {
+            *until = Some(now + OUTPUT_HOLD);
+        } else if self.blocks.is_full() {
+            // While the device is opening, don't let trailing silence evict
+            // a short notification. New sound can still replace old blocks.
+            return false;
         }
         let mut samples = [0; BLOCK_SAMPLES];
         samples[..frame.samples.len()].copy_from_slice(&frame.samples);
@@ -103,14 +139,30 @@ impl AudioQueue {
             frames: frame.samples.len() / CHANNELS,
             pts_us: frame.pts_us,
             source_at: frame.source_at,
+            queued_at: now,
             discontinuity: frame.discontinuity,
         };
         if self.blocks.force_push(block).is_some() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+        idle
+    }
+
+    /// The deadline also expires when the host stops sending packets entirely.
+    pub fn output_remaining(&self) -> Option<Duration> {
+        let until = self.output_until.lock().unwrap();
+        until
+            .and_then(|end| end.checked_duration_since(Instant::now()))
+            .filter(|remaining| !remaining.is_zero())
     }
 
     pub fn clear(&self) {
+        let mut until = self.output_until.lock().unwrap();
+        *until = None;
+        self.flush();
+    }
+
+    fn flush(&self) {
         while self.blocks.pop().is_some() {}
         self.epoch.fetch_add(1, Ordering::Release);
     }
@@ -140,6 +192,8 @@ impl AudioQueue {
 pub struct AudioRenderer {
     queue: Arc<AudioQueue>,
     epoch: u64,
+    opening: bool,
+    started_at: Option<Instant>,
     block: Option<Block>,
     index: usize,
     expected_pts: Option<i64>,
@@ -160,6 +214,8 @@ impl AudioRenderer {
     pub fn new(queue: Arc<AudioQueue>) -> Self {
         Self {
             epoch: queue.epoch.load(Ordering::Acquire),
+            opening: !queue.blocks.is_empty(),
+            started_at: None,
             queue,
             block: None,
             index: 0,
@@ -198,7 +254,17 @@ impl AudioRenderer {
             self.queue.discontinuities.fetch_add(1, Ordering::Relaxed);
             self.fade();
         }
-        while let Some(block) = self.queue.blocks.pop() {
+        while let Some(mut block) = self.queue.blocks.pop() {
+            // A newly opened device may take longer than MAX_AUDIO_AGE to
+            // deliver its first callback. Give just the bounded startup queue
+            // one playout window, and count opening time toward prebuffering.
+            if let Some(start) = self.started_at
+                && block.queued_at <= start
+                && start.duration_since(block.queued_at) < OUTPUT_HOLD
+            {
+                self.waiting_since.get_or_insert(block.queued_at);
+                block.source_at = block.source_at.max(start);
+            }
             if now.saturating_duration_since(block.source_at) > MAX_AUDIO_AGE {
                 self.queue.dropped.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -253,8 +319,13 @@ impl AudioRenderer {
             .callback_rate
             .store(u64::from(output_rate), Ordering::Relaxed);
         let epoch = self.queue.epoch.load(Ordering::Acquire);
+        if self.opening {
+            self.opening = false;
+            self.started_at = Some(now);
+        }
         if epoch != self.epoch {
             self.epoch = epoch;
+            self.started_at = None;
             self.block = None;
             self.expected_pts = None;
             self.playing = false;

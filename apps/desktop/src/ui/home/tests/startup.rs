@@ -46,6 +46,52 @@ fn startup_setup_blocks_duplicate_actions_and_clears_resolved_errors(cx: &mut Te
         assert!(control.startup_settings().busy);
         assert!(!paths.run_dir().join("system-startup-configured").exists());
         assert!(!paths.run_dir().join("login-startup-configured").exists());
+        for (pending, upgrade, revoke, selector) in [
+            (false, false, false, "recheck-system-approval"),
+            (true, false, false, "refresh-system-approval"),
+            (false, true, false, "refresh-system-approval"),
+            (true, false, true, "refresh-system-approval"),
+        ] {
+            let mut system = SystemServiceStatus {
+                installed: true,
+                enabled: true,
+                version: if upgrade {
+                    "old"
+                } else {
+                    env!("CARGO_PKG_VERSION")
+                }
+                .into(),
+                ..Default::default()
+            };
+            if revoke {
+                system
+                    .approved_devices
+                    .push(removent_core::system_service::ApprovedDevice {
+                        name: "Controller".into(),
+                        fingerprint: "ab".repeat(32),
+                        input: true,
+                    });
+            }
+            control.set_startup_settings_for_test(StartupSettings {
+                system: Some(system),
+                approval_outdated: pending,
+                ..Default::default()
+            });
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.handle_event(UiEvent::StartupChanged, window, cx)
+                });
+            });
+            cx.run_until_parked();
+            let bounds = cx.debug_bounds(selector).unwrap();
+            assert!(bounds.right() <= px(860.) && bounds.top() >= px(0.));
+        }
+        control.set_startup_settings_for_test(StartupSettings {
+            busy: true,
+            launch_at_login: Some(false),
+            system: Some(SystemServiceStatus::default()),
+            ..Default::default()
+        });
     }
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {

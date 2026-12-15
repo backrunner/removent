@@ -307,6 +307,10 @@ impl HomeView {
                 }
             }
             UiEvent::HostSessionStarted { peer_name, codec } => {
+                #[cfg(target_os = "macos")]
+                if self.settings_open && self.settings_section == 0 {
+                    self.engine.refresh_startup_settings();
+                }
                 self.set_status(
                     t!(
                         "status.host_session_started",

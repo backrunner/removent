@@ -75,7 +75,13 @@ impl HomeView {
                             ),
                     );
             if let Some(system) = system.filter(|s| s.installed) {
-                if system.version != env!("CARGO_PKG_VERSION") {
+                let needs_update = system.version != env!("CARGO_PKG_VERSION");
+                let empty = system.approved_devices.is_empty();
+                // An empty installed list can also mean the first pairing is
+                // waiting to be copied. Never suppress updates for revocations.
+                let pending = state.approval_outdated;
+                let recheck_only = empty && !pending && !needs_update;
+                if needs_update {
                     system_row = system_row.child(
                         div()
                             .text_size(px(12.))
@@ -94,18 +100,15 @@ impl HomeView {
                                 .flex_1()
                                 .min_w_0()
                                 .text_size(px(12.))
-                                .text_color(
-                                    if state.approval_outdated || system.approved_devices.is_empty()
-                                    {
-                                        colors.warning
-                                    } else {
-                                        colors.muted_foreground
-                                    },
-                                )
-                                .child(if system.approved_devices.is_empty() {
-                                    t!("settings.system_no_devices").to_string()
-                                } else if state.approval_outdated {
+                                .text_color(if pending {
+                                    colors.warning
+                                } else {
+                                    colors.muted_foreground
+                                })
+                                .child(if pending {
                                     t!("settings.system_approval_outdated").to_string()
+                                } else if empty && state.error.is_none() {
+                                    t!("settings.system_no_devices").to_string()
                                 } else {
                                     t!(
                                         "settings.system_devices",
@@ -116,14 +119,30 @@ impl HomeView {
                         )
                         .child(
                             Button::new("refresh-system-approval")
-                                .label(t!("settings.system_refresh").to_string())
+                                .debug_selector(move || {
+                                    if recheck_only {
+                                        "recheck-system-approval".into()
+                                    } else {
+                                        "refresh-system-approval".into()
+                                    }
+                                })
+                                .label(
+                                    t!(if recheck_only {
+                                        "settings.startup_recheck"
+                                    } else {
+                                        "settings.system_refresh"
+                                    })
+                                    .to_string(),
+                                )
                                 .outline()
                                 .disabled(disabled)
-                                .on_click(
-                                    cx.listener(|this, _, _, _| {
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    if recheck_only {
+                                        this.engine.refresh_startup_settings()
+                                    } else {
                                         this.engine.update_system_startup()
-                                    }),
-                                ),
+                                    }
+                                })),
                         ),
                 );
                 for peer in &system.approved_devices {

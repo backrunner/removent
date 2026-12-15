@@ -94,17 +94,24 @@ impl Engine {
                 t!("settings.startup_failed", error = format!("{error:#}")).to_string()
             });
             let system = system_service::status();
+            let approval = match &system {
+                Ok(status) if status.installed => {
+                    system_service::current_approved_devices(&engine.paths)
+                        .map(|current| current != status.approved_devices)
+                }
+                _ => Ok(false),
+            };
             let error = error.or_else(|| {
-                system.as_ref().err().map(|error| {
-                    t!("settings.startup_failed", error = format!("{error:#}")).to_string()
-                })
+                system
+                    .as_ref()
+                    .err()
+                    .or_else(|| approval.as_ref().err())
+                    .map(|error| {
+                        t!("settings.startup_failed", error = format!("{error:#}")).to_string()
+                    })
             });
             let system = system.ok();
-            let approval_outdated = system.as_ref().is_some_and(|status| {
-                status.installed
-                    && system_service::current_approved_devices(&engine.paths)
-                        .is_ok_and(|current| current != status.approved_devices)
-            });
+            let approval_outdated = approval.unwrap_or(false);
             *engine.startup.lock().unwrap() = StartupSettings {
                 launch_at_login: enabled,
                 busy: false,

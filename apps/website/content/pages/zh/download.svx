@@ -17,10 +17,10 @@ description: "获取 Mac、Windows 和 Linux 版，并查看 iPhone 和 iPad 版
 
 ## Windows 和 Linux
 
-- [Windows x86-64 压缩包](https://github.com/backrunner/removent/releases/download/v0.2.2/Removent-windows-x86_64.zip)。完整解压后打开 `removent.exe`。此版本未签名，Windows 可能会显示发布者提示。
-- [Linux x86-64 压缩包](https://github.com/backrunner/removent/releases/download/v0.2.2/Removent-linux-x86_64.tar.gz)。需要 glibc 2.39 或更新版本，开启主机共享需要 X11 会话。
+- [Windows x86-64 压缩包](https://github.com/backrunner/removent/releases/download/v0.2.3/Removent-windows-x86_64.zip)。完整解压后打开 `removent.exe`。此版本未签名，Windows 可能会显示发布者提示。
+- [Linux x86-64 压缩包](https://github.com/backrunner/removent/releases/download/v0.2.3/Removent-linux-x86_64.tar.gz)。需要 glibc 2.39 或更新版本，开启主机共享需要 X11 会话。
 
-校验文件和版本说明见 [v0.2.2 发布页](https://github.com/backrunner/removent/releases/tag/v0.2.2)。主机要求和手动更新步骤见 [Windows 和 Linux 安装指南](https://github.com/backrunner/removent/blob/v0.2.2/docs/guides/windows-linux.md)。如需跨网络访问，请参阅[私有中继配置](/docs/relay)。
+校验文件和版本说明见 [v0.2.3 发布页](https://github.com/backrunner/removent/releases/tag/v0.2.3)。主机要求和手动更新步骤见 [Windows 和 Linux 安装指南](https://github.com/backrunner/removent/blob/v0.2.3/docs/guides/windows-linux.md)。如需跨网络访问，请参阅[私有中继配置](/docs/relay)。
 
 ## 在 Mac 上安装并连接
 

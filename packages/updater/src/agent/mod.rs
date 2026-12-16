@@ -10,6 +10,11 @@ mod supervisor;
 #[cfg(test)]
 mod tests;
 mod transaction;
+mod unattended;
+use unattended::Prepared;
+pub use unattended::yield_for_update;
+
+const CHECK_INTERVAL: u64 = 6 * 60 * 60;
 
 use crate::{UpdateManifest, UpdatePolicy};
 use anyhow::{Context, Result, ensure};
@@ -71,10 +76,13 @@ fn rejected(paths: &DataPaths, version: &str) -> Result<bool> {
     let versions: Vec<String> = io::load(&file)?;
     Ok(versions.iter().any(|v| v == version))
 }
-fn open_desktop(paths: &DataPaths, bundle: &Path) -> Result<()> {
+fn open_desktop(paths: &DataPaths, bundle: &Path, background: bool) -> Result<()> {
+    let mut open = Command::new("/usr/bin/open");
+    if background {
+        open.args(["-g", "--env", "REMOVENT_UNATTENDED_RELAUNCH=1"]);
+    }
     io::checked(
-        Command::new("/usr/bin/open")
-            .args(["-n", "--env"])
+        open.args(["-n", "--env"])
             .arg(format!("REMOVENT_DATA_DIR={}", paths.root.display()))
             .arg(bundle),
         Duration::from_secs(15),
@@ -101,16 +109,22 @@ pub fn request_install(
     )
 }
 
-fn check(paths: &DataPaths, bundle: &Path) -> Result<()> {
+fn check(paths: &DataPaths, bundle: &Path, pending: &mut Option<Prepared>) -> Result<()> {
     let settings = Settings::load_strict(paths)?;
     let policy = UpdatePolicy::from_settings(&settings);
-    let request_file = registration::directory(paths).join("request.json");
+    let dir = registration::directory(paths);
+    let last_check = dir.join("last-check.json");
+    let request_file = dir.join("request.json");
     let request: Option<Request> = if request_file.exists() {
         Some(io::load(&request_file)?)
     } else {
         None
     };
     if request.is_none() && (!settings.update_check_enabled || !settings.update_auto_install) {
+        if pending.take().is_some() {
+            io::remove(&last_check)?;
+            io::remove(&unattended::resume_path(paths))?;
+        }
         return status(
             paths,
             "disabled",
@@ -118,21 +132,34 @@ fn check(paths: &DataPaths, bundle: &Path) -> Result<()> {
             "Automatic installation is disabled",
         );
     }
-    // A shared lease probes the persistent recovery marker without blocking.
-    if removent_core::update_gate::MaintenanceLease::acquire(paths).is_err() {
-        return status(
-            paths,
-            "waiting_for_idle",
-            None,
-            "Close the main window and finish connections to install automatically",
-        );
+    // Manual requests are consumed only after the requesting desktop exits.
+    // Automatic discovery and staging must also work on always-open desktops.
+    if request.is_some() && !unattended::idle(paths, bundle)? {
+        return Ok(());
+    }
+    if request.is_none()
+        && let Some(prepared) = pending.take()
+    {
+        if prepared.policy == policy && now().saturating_sub(prepared.created) < CHECK_INTERVAL {
+            return prepared.try_install(paths, bundle, pending);
+        }
+        io::remove(&last_check)?;
+    }
+    let manual = request.is_some();
+    if !manual {
+        let last: u64 = io::load(&last_check).unwrap_or(0);
+        if now()
+            .checked_sub(last)
+            .is_some_and(|elapsed| elapsed < CHECK_INTERVAL)
+        {
+            return Ok(());
+        }
     }
     let current = crate::bundle_version(bundle).map_err(anyhow::Error::msg)?;
-    let manual = request.is_some();
-    if manual {
-        io::remove(&request_file)?;
-    }
     let manifest = if let Some(request) = request {
+        *pending = None;
+        io::remove(&request_file)?;
+        io::remove(&unattended::resume_path(paths))?;
         ensure!(
             request.policy == policy,
             "Update channel changed; request the update again"
@@ -148,11 +175,6 @@ fn check(paths: &DataPaths, bundle: &Path) -> Result<()> {
         );
         Some(request.manifest)
     } else {
-        let last: u64 =
-            io::load(&registration::directory(paths).join("last-check.json")).unwrap_or(0);
-        if now().saturating_sub(last) < 6 * 60 * 60 {
-            return Ok(());
-        }
         let result = crate::check::fetch_update(
             &policy,
             &current,
@@ -160,10 +182,7 @@ fn check(paths: &DataPaths, bundle: &Path) -> Result<()> {
             crate::curl_get,
         );
         // Back off after failures as well; no repeated busy feed polling.
-        io::save(
-            &registration::directory(paths).join("last-check.json"),
-            &now(),
-        )?;
+        io::save(&last_check, &now())?;
         result.map_err(anyhow::Error::msg)?
     };
     let Some(manifest) = manifest else {
@@ -191,12 +210,21 @@ fn check(paths: &DataPaths, bundle: &Path) -> Result<()> {
     let (events, _receiver) = std::sync::mpsc::channel();
     let staged = crate::download::download_and_stage(&cache, &manifest, &shared, &events)
         .map_err(anyhow::Error::msg)?;
+    if !manual {
+        preflight::installation(bundle, &staged)?;
+        return Prepared {
+            staged,
+            policy,
+            version: manifest.version,
+            created: now(),
+        }
+        .try_install(paths, bundle, pending);
+    }
     // Re-read persistent user choice after the download and again inside the
     // admission gate; channel changes and opt-out cancel pending installation.
     let latest = Settings::load_strict(paths)?;
     ensure!(
-        UpdatePolicy::from_settings(&latest) == policy
-            && (manual || (latest.update_check_enabled && latest.update_auto_install)),
+        UpdatePolicy::from_settings(&latest) == policy,
         "Update preferences changed; installation cancelled"
     );
     status(
@@ -205,11 +233,7 @@ fn check(paths: &DataPaths, bundle: &Path) -> Result<()> {
         Some(&manifest.version),
         "Checking startup before installation",
     )?;
-    let result = transaction::install(paths, bundle, &staged, &manifest.version, manual, &policy);
-    if manual {
-        io::remove(&request_file)?;
-    }
-    result
+    transaction::install(paths, bundle, &staged, &manifest.version, true, &policy)
 }
 
 fn serve(paths: &DataPaths, bundle: &Path) -> Result<()> {
@@ -237,10 +261,17 @@ fn serve(paths: &DataPaths, bundle: &Path) -> Result<()> {
             }
         });
     }
+    // A worker restart loses the in-memory candidate. Never trust a leftover
+    // staging directory or spend six hours waiting on a stale ready signal.
+    if read_status(paths).is_ok_and(|s| s.state == "staged") {
+        io::remove(&dir.join("last-check.json"))?;
+    }
+    let mut pending = None;
     let mut sequence = 0u64;
     supervisor::heartbeat(paths, sequence)?;
     loop {
-        let result = transaction::recover(paths, bundle).and_then(|()| check(paths, bundle));
+        let result =
+            transaction::recover(paths, bundle).and_then(|()| check(paths, bundle, &mut pending));
         if let Err(error) = result {
             tracing::warn!(error=%format!("{error:#}"), "update deferred or recovered");
             let _ = status(paths, "deferred", None, &format!("{error:#}"));

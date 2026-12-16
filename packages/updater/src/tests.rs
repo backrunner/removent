@@ -259,6 +259,11 @@ fn beta_fetch_paginates_and_verifies_the_selected_manifest() {
 fn signed_mirrors_still_obey_channel_and_no_downgrade_policy() {
     let signing = SigningKey::from_bytes(&[7u8; 32]);
     for (channel, remote, local, expected) in [
+        (UpdateChannel::Stable, "0.2.3", "0.1.12", true),
+        (UpdateChannel::Stable, "2.0.0", "0.2.3", true),
+        (UpdateChannel::Beta, "2.0.0-beta.1", "0.2.3", true),
+        (UpdateChannel::Beta, "2.0.0", "0.2.3", true),
+        (UpdateChannel::Stable, "2.0.0-beta.1", "0.2.3", false),
         (UpdateChannel::Stable, "0.1.3-beta.2", "0.1.2", false),
         (UpdateChannel::Beta, "0.1.3-beta.2", "0.1.2", true),
         (UpdateChannel::Beta, "0.1.3-beta.2", "0.1.3", false),

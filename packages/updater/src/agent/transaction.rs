@@ -262,11 +262,12 @@ pub fn install(
     // Restart optional UI only after the host has passed probation. A UI launch
     // error cannot invalidate or stop an already verified host.
     drop(lease);
+    drop(_bundle_lock);
     if tx.resume_tray {
         crate::tray::start_tray(paths, bundle)?;
     }
     if reopen {
-        super::open_desktop(paths, bundle)?;
+        super::open_desktop(paths, bundle, false)?;
     }
     super::supervisor::stage(paths, bundle)?;
     let system = removent_core::system_service::status()?;

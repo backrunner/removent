@@ -81,6 +81,10 @@ impl HomeView {
 
         // Ask the hosting process for fresh grants after returning from System Settings.
         let sub_activation = cx.observe_window_activation(window, |this, window, cx| {
+            #[cfg(target_os = "macos")]
+            {
+                this.inactive_since = (!window.is_window_active()).then(std::time::Instant::now);
+            }
             if window.is_window_active() {
                 this.engine.refresh_host_status();
                 #[cfg(target_os = "macos")]
@@ -212,6 +216,8 @@ impl HomeView {
             daemon_power: None,
             #[cfg(target_os = "macos")]
             startup_error: None,
+            #[cfg(target_os = "macos")]
+            inactive_since: (!window.is_window_active()).then(std::time::Instant::now),
             connecting: None,
             connection_stage: ConnectionStage::Resolving,
             cancelled_generation: None,

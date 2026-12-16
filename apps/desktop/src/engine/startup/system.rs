@@ -26,7 +26,10 @@ impl Engine {
     }
 
     pub(super) fn install_system_startup_defaults(&self) -> Result<()> {
-        if removent_core::service_intent::is_stopped(&self.paths)? {
+        // An idle relaunch must never prompt for administrator privileges.
+        if std::env::var_os("REMOVENT_UNATTENDED_RELAUNCH").is_some()
+            || removent_core::service_intent::is_stopped(&self.paths)?
+        {
             return Ok(());
         }
         let exe = std::env::current_exe()?;

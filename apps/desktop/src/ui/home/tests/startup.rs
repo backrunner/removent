@@ -111,3 +111,38 @@ fn startup_setup_blocks_duplicate_actions_and_clears_resolved_errors(cx: &mut Te
         })
     });
 }
+
+#[gpui::test]
+fn unattended_updates_wait_for_edits_and_connections(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    let dir = tempfile::tempdir().unwrap();
+    let (commands, _rx) = tokio::sync::mpsc::channel(1);
+    let engine = Engine::for_ui_test(
+        removent_core::DataPaths {
+            root: dir.path().into(),
+        },
+        commands,
+    );
+    let slot = Rc::new(std::cell::RefCell::new(None));
+    let out = slot.clone();
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let home = cx.new(|cx| HomeView::new(engine, window, cx));
+        *out.borrow_mut() = Some(home.clone());
+        gpui_component::Root::new(AnyView::from(home), window, cx)
+    });
+    let home = slot.borrow_mut().take().unwrap();
+    cx.update(|window, cx| {
+        home.update(cx, |home, cx| {
+            assert!(home.can_yield_for_update(cx));
+            home.connecting = Some("remote".into());
+            assert!(!home.can_yield_for_update(cx));
+            home.connecting = None;
+            home.auth_password_pending = true;
+            assert!(!home.can_yield_for_update(cx));
+            home.auth_password_pending = false;
+            home.device_name_input
+                .update(cx, |s, cx| s.set_value("unsaved edit", window, cx));
+            assert!(!home.can_yield_for_update(cx));
+        });
+    });
+}

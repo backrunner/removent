@@ -502,7 +502,7 @@ connection.native_unreachable: "无法连接 Removent 服务（%{address}）。�
 update.err.installing: 正在安装更新，请稍后重新连接。
 
 update.auto_install: 自动安装更新
-update.auto_install_hint: 开启自动检查后，关闭主窗口且连接结束时自动安装。需要管理员授权或新权限的更新会等待手动处理。
+update.auto_install_hint: 开启自动检查后，所选渠道的所有新版都会自动下载。连接结束后，关闭主窗口或让窗口闲置 5 分钟即可自动安装。需要管理员授权或新权限时须手动处理。
 
 update.background_attention: "后台更新需要处理，请检查以下原因后重试："
 permissions.portable_capture: 屏幕采集

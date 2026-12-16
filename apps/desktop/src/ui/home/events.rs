@@ -403,7 +403,23 @@ impl HomeView {
                 self.daemon_perms = Some((screen_recording, accessibility));
             }
             #[cfg(target_os = "macos")]
-            UiEvent::BackgroundUpdateChanged => {}
+            UiEvent::BackgroundUpdateChanged => {
+                if let Some(status) = self.engine.background_update_status()
+                    && status.state == "staged"
+                    && self.can_yield_for_update(cx)
+                    && desktop_idle(window.is_window_active(), self.inactive_since)
+                    && removent_updater::agent::yield_for_update(
+                        &removent_core::DataPaths {
+                            root: self.engine.data_dir(),
+                        },
+                        &status,
+                    )
+                    .is_ok()
+                {
+                    cx.quit();
+                    return;
+                }
+            }
             UiEvent::UpdateStatus(st) => {
                 // Events are wakeups: a channel switch may already have
                 // invalidated a queued Available/ReadyToInstall snapshot.
@@ -428,5 +444,41 @@ impl HomeView {
         cx.notify();
     }
 
-    // ---- rendering ----
+    #[cfg(target_os = "macos")]
+    pub(super) fn can_yield_for_update(&self, cx: &App) -> bool {
+        let settings = self.engine.settings();
+        settings.update_auto_install
+            && settings.update_check_enabled
+            && !self.engine.startup_settings().busy
+            && !self.engine.session_active()
+            && !self.engine.update_status().is_busy()
+            && cx.windows().len() == 1
+            && self.connecting.is_none()
+            && self.connection_dialog.is_none()
+            && self.connection_save_task.is_none()
+            && self.admission.is_none()
+            && self.pin_dialog.is_none()
+            && self.save_warning.is_none()
+            && !self.auth_password_pending
+            && self.otp_qr.is_none()
+            && self.device_name_input.read(cx).value().trim() == settings.device_name
+            && self.auth_password_input.read(cx).value().as_ref()
+                == settings.authentication.password
+            && self.vnc_password_input.read(cx).value().as_ref() == settings.vnc_password
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn desktop_idle(active: bool, inactive_since: Option<std::time::Instant>) -> bool {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+    if !active && inactive_since.is_some_and(|since| since.elapsed() >= WAIT) {
+        return true;
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(source: i32, event_type: u32) -> f64;
+    }
+    // Combined session, any input event. Only query elapsed time.
+    let idle = unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) };
+    idle.is_finite() && idle >= WAIT.as_secs_f64()
 }

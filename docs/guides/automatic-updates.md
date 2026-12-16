@@ -6,7 +6,11 @@ Installed applications register a user LaunchAgent backed by an independent sign
 
 ## When installation happens
 
-Close the main window and finish remote connections. Native connections, TLS handshakes, VNC, outgoing desktop connections and local sync operations participate in an admission gate. A second gate covers the same application opened with different data directories. The installer takes exclusive ownership before replacement; new connections are refused until installation or recovery finishes. Persistent markers keep admission closed if the installer dies.
+On macOS the agent accepts any higher compatible version on the selected channel, including jumps across minor and major versions. Stable follows final releases. Beta also accepts beta releases. Signed updates can download and pass preflight while the desktop is open or connected.
+
+The agent installs after connections finish. A closed desktop stays closed. An open desktop can exit for installation after five minutes in the background or five minutes without system input. It checks for active sessions, prompts and unsaved settings first. After installation it reopens in the background without requesting an administrator password. Closing the window yourself lets installation proceed sooner. Versions through 0.2.3 require the main window to close before the background agent checks for updates.
+
+Native connections, TLS handshakes, VNC, outgoing desktop connections and local sync operations participate in an admission gate. A second gate covers the same application opened with different data directories. The installer takes exclusive ownership before replacement; new connections are refused until installation or recovery finishes. Persistent markers keep admission closed if the installer dies.
 
 The download is checked against the signed manifest, SHA-256, release version, channel and every component's Developer ID identity. Before stopping the host, the agent verifies ownership, writable installation space, signatures, permission declarations, entitlements and protocol metadata; copies and flushes the candidate on the destination volume; then starts the actual desktop with disposable data. Its smoke mode must render a frame, remain alive for ten seconds, and exit cleanly. It does not start discovery, CloudKit, hosting, the tray or permission prompts.
 

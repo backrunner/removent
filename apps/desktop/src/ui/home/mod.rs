@@ -109,6 +109,8 @@ pub struct HomeView {
     daemon_power: Option<(bool, bool, Option<String>)>,
     #[cfg(target_os = "macos")]
     startup_error: Option<String>,
+    #[cfg(target_os = "macos")]
+    inactive_since: Option<std::time::Instant>,
     /// Controlling in progress: waiting for SessionReady to open the viewer (stores the peer name).
     connecting: Option<String>,
     connection_stage: ConnectionStage,

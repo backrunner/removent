@@ -34,6 +34,7 @@ fn main() -> Result<()> {
 
 fn run(paths: DataPaths) -> Result<()> {
     let started = std::time::Instant::now();
+    let background = std::env::var_os("REMOVENT_UNATTENDED_RELAUNCH").is_some();
     let visible_smoke = std::env::args().any(|arg| arg == "--desktop-smoke");
     let smoke = visible_smoke || std::env::args().any(|arg| arg == "--update-smoke");
     #[cfg(any(windows, target_os = "linux"))]
@@ -178,7 +179,7 @@ fn run(paths: DataPaths) -> Result<()> {
             let home_window = cx
                 .open_window(
                     gpui::WindowOptions {
-                        focus: !smoke || visible_smoke,
+                        focus: (!smoke || visible_smoke) && !background,
                         show: !smoke || visible_smoke,
                         window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
                             None,
@@ -267,7 +268,7 @@ fn run(paths: DataPaths) -> Result<()> {
                 }
             })
             .detach();
-            if !smoke {
+            if !smoke && !background {
                 cx.activate(true);
             }
         });

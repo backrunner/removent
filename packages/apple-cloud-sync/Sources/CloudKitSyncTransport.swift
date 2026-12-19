@@ -27,6 +27,7 @@ final class CloudKitSyncTransport: CKSyncEngineDelegate {
         guard !cancelled, store.isCurrent() else { throw ConnectionSyncError.accountChanged }
         failure = nil
         if try await ensureConnectionZone(database: engine.database, store: store) {
+            await engine.cancelOperations()
             var configuration = CKSyncEngine.Configuration(database: engine.database, stateSerialization: nil, delegate: self)
             configuration.automaticallySync = false
             configuration.subscriptionID = "removent-engine-v1"

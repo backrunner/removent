@@ -2,16 +2,14 @@ import SwiftUI
 
 @main
 struct RemoventApp: App {
-    @UIApplicationDelegateAdaptor(MobileAppDelegate.self) private var delegate
     @StateObject private var model = ControllerModel()
     @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup {
             HomeView(model:model, discovery:model.discovery)
-                .onAppear { delegate.sync = model.cloudSync }
-                .onChange(of: phase) { _, phase in
-                    model.handleScenePhase(phase)
-                }
+        }
+        .onChange(of: phase, initial: true) { _, phase in
+            model.handleScenePhase(phase)
         }
     }
 }

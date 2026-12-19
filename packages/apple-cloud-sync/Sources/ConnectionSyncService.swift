@@ -12,10 +12,12 @@ final class ConnectionSyncService: ObservableObject {
     @Published private(set) var localError: String?
     var didChange: (() -> Void)?
     private let call: SyncStoreCall
+    private let pollsExternalStorage: Bool
     private var container: CKContainer?
     private var transport: CloudKitSyncTransport?
     private var scope: String?
     private var epoch: UInt64 = 0
+    private var running = false
     private var busy = false
     private var timer: Timer?
     private var accountObserver: NSObjectProtocol?
@@ -23,24 +25,89 @@ final class ConnectionSyncService: ObservableObject {
     private var lastFetch = Date.distantPast
     private var lastRetry: UInt64 = 0
     private var failures = 0
+    private var refreshTask: Task<Void, Never>?
     private var controlTask: Task<Void, Never>?
     private var controlIntent: UInt64 = 0
     static let containerID = "iCloud.com.alkinum.removent"
 
-    init(call: @escaping SyncStoreCall) { self.call = call }
-    deinit { timer?.invalidate(); if let accountObserver { NotificationCenter.default.removeObserver(accountObserver) } }
+    var isRunning: Bool { running }
+    var hasActiveTimer: Bool { timer != nil }
+
+    init(pollsExternalStorage: Bool = true, call: @escaping SyncStoreCall) {
+        self.pollsExternalStorage = pollsExternalStorage
+        self.call = call
+    }
+    deinit {
+        timer?.invalidate()
+        refreshTask?.cancel()
+        controlTask?.cancel()
+        if let accountObserver { NotificationCenter.default.removeObserver(accountObserver) }
+    }
 
     func start() {
-        guard timer == nil else { return }
-        accountObserver = NotificationCenter.default.addObserver(forName: .CKAccountChanged, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in await self?.accountChanged() }
+        if running {
+            wake()
+            return
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.refresh() }
+        running = true
+        if accountObserver == nil {
+            accountObserver = NotificationCenter.default.addObserver(forName: .CKAccountChanged, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in await self?.accountChanged() }
+            }
         }
-        Task { await refresh(force: true) }
+        updateTimer()
+        scheduleRefresh(force: true)
     }
-    func wake() { Task { await refresh(force: true) } }
+
+    func pause() {
+        guard running || timer != nil || accountObserver != nil || transport != nil || refreshTask != nil else { return }
+        running = false
+        timer?.invalidate(); timer = nil
+        if let accountObserver {
+            NotificationCenter.default.removeObserver(accountObserver)
+            self.accountObserver = nil
+        }
+        epoch &+= 1
+        refreshTask?.cancel()
+        let old = transport
+        transport = nil
+        if let old {
+            Task { await old.cancel() }
+        }
+    }
+
+    func wake() {
+        guard running else { return }
+        scheduleRefresh(force: true)
+    }
+
+    private func updateTimer() {
+        let needsTimer = running && (pollsExternalStorage || status.enabled)
+        if needsTimer {
+            guard timer == nil else { return }
+            timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.scheduleRefresh(force: false) }
+            }
+        } else {
+            timer?.invalidate()
+            timer = nil
+        }
+    }
+
+    private func scheduleRefresh(force: Bool) {
+        guard running else { return }
+        if !force && busy { return }
+        let previous = refreshTask
+        let started = epoch
+        refreshTask = Task { @MainActor [weak self] in
+            if force {
+                await previous?.value
+            }
+            guard let self, self.running, self.epoch == started, !Task.isCancelled else { return }
+            await self.refresh(force: force)
+        }
+    }
+
     func setEnabled(_ enabled: Bool) {
         controlIntent &+= 1
         let intent = controlIntent
@@ -50,25 +117,42 @@ final class ConnectionSyncService: ObservableObject {
             await previous?.value
             guard intent == controlIntent else { return }
             do {
-                epoch &+= 1; await transport?.cancel(); transport = nil; scope = nil
+                epoch &+= 1
+                let old = transport; transport = nil; scope = nil
+                await old?.cancel()
+                refreshTask?.cancel()
+                await refreshTask?.value
                 guard intent == controlIntent else { return }
                 try await update(["op": "enable", "enabled": enabled])
                 retryAfter = .distantPast
-                await refresh(force: true)
-            } catch { localError = error.localizedDescription }
+                failures = 0
+                localError = nil
+                updateTimer()
+                if running && enabled {
+                    scheduleRefresh(force: true)
+                    await refreshTask?.value
+                }
+            } catch {
+                guard intent == controlIntent else { return }
+                localError = error.localizedDescription
+            }
         }
     }
     func retry() {
         Task {
-            do { try await update(["op": "retry"]); retryAfter = .distantPast; await refresh(force: true) }
-            catch { localError = error.localizedDescription }
+            do {
+                try await update(["op": "retry"])
+                retryAfter = .distantPast
+                if running { scheduleRefresh(force: true) }
+            } catch { localError = error.localizedDescription }
         }
     }
     func resolve(_ id: String, keepLocal: Bool) {
         Task {
             do {
                 try await update(["op": "resolve", "id": id, "keep_local": keepLocal])
-                didChange?(); await refresh(force: true)
+                didChange?()
+                if running { scheduleRefresh(force: true) }
             } catch { localError = error.localizedDescription }
         }
     }
@@ -77,14 +161,18 @@ final class ConnectionSyncService: ObservableObject {
         status = try JSONDecoder().decode(CloudSyncStatus.self, from: JSONSerialization.data(withJSONObject: result))
     }
     private func accountChanged() async {
+        guard running else { return }
         epoch &+= 1; scope = nil
         let old = transport; transport = nil
         await old?.cancel()
+        refreshTask?.cancel()
+        await refreshTask?.value
+        guard running else { return }
         // Preserve the old profile separately before binding any new account.
         do { try await update(["op": "suspend"]); didChange?() }
         catch { localError = error.localizedDescription }
         retryAfter = .distantPast
-        await refresh(force: true)
+        scheduleRefresh(force: true)
     }
     private func configuration() throws -> String {
         #if DEBUG
@@ -105,12 +193,17 @@ final class ConnectionSyncService: ObservableObject {
     }
 
     func refresh(force: Bool = false) async {
-        guard !busy else { return }
+        let started = epoch
+        guard running, !busy else { return }
         busy = true; defer { busy = false }
         do {
             try await update(["op": "status"])
+            updateTimer()
+            guard running, started == epoch else { return }
             guard status.enabled else {
-                await transport?.cancel(); transport = nil; scope = nil; return
+                let old = transport; transport = nil; scope = nil
+                await old?.cancel()
+                return
             }
             let retryRequested = status.retry != lastRetry
             lastRetry = status.retry
@@ -120,35 +213,42 @@ final class ConnectionSyncService: ObservableObject {
             let environment = try configuration()
             if container == nil { container = CKContainer(identifier: Self.containerID) }
             guard let container else { throw ConnectionSyncError.configuration }
-            let started = epoch
             guard try await container.accountStatus() == .available else {
-                epoch &+= 1; await transport?.cancel(); transport = nil; scope = nil
+                guard running, started == epoch else { return }
+                epoch &+= 1
+                let old = transport; transport = nil; scope = nil
+                await old?.cancel()
                 try await update(["op": "suspend"]); didChange?(); return
             }
             let user = try await container.userRecordID()
-            guard started == epoch else { throw ConnectionSyncError.accountChanged }
+            guard running, started == epoch else { return }
             let account = SHA256.hash(data: Data(user.recordName.utf8)).map { String(format: "%02x", $0) }.joined()
             let current = Self.containerID + "/" + environment + "/" + account
             if scope != current {
-                await transport?.cancel(); transport = nil
+                let old = transport; transport = nil
+                await old?.cancel()
                 try await update(["op": "bind", "scope": current])
                 scope = current; didChange?()
             }
-            guard started == epoch else { throw ConnectionSyncError.accountChanged }
+            guard running, started == epoch else { return }
             let store = CloudSyncStore(call: call, scope: current, isCurrent: { [weak self] in
-                self?.epoch == started && self?.scope == current && self?.status.enabled == true
+                self?.running == true && self?.epoch == started && self?.scope == current && self?.status.enabled == true
             })
             if transport == nil {
                 let state = try await store.snapshot()["engine_state"] as? String
+                guard running, started == epoch else { return }
                 transport = try CloudKitSyncTransport(database: container.privateCloudDatabase, store: store, serialized: state)
             }
             try await update(["op": "report", "scope": current, "code": "syncing"])
+            guard running, started == epoch else { return }
             try await transport?.synchronize()
-            guard started == epoch else { throw ConnectionSyncError.accountChanged }
+            guard running, started == epoch else { return }
             try await update(["op": "report", "scope": current, "code": "ready"])
             lastFetch = Date(); failures = 0; localError = nil; didChange?()
         } catch {
-            await transport?.cancel(); transport = nil
+            guard running, started == epoch, !Task.isCancelled else { return }
+            let old = transport; transport = nil
+            await old?.cancel()
             failures = min(failures + 1, 8)
             let suggested = (error as? CKError)?.retryAfterSeconds ?? 0
             retryAfter = Date().addingTimeInterval(max(suggested, min(300, pow(2, Double(failures)) * 5)))

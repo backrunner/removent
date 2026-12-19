@@ -12,7 +12,7 @@ struct CertificatePrompt: Identifiable, Equatable {
 final class ControllerModel: ObservableObject {
     @Published var cloudSync: ConnectionSyncService?
     @Published var bookmarks: [Bookmark] = []
-    @Published var presentingSession = false
+    @Published var presentingSession = false { didSet { updateDisplayLinkPaused() } }
     @Published var recovering = false
     @Published var reconnectingBanner = false
     @Published var networkOverlay = false
@@ -21,7 +21,7 @@ final class ControllerModel: ObservableObject {
     @Published var hostOS: RemoteHostOS = .macOS
     @Published var networkProfile: RemoteNetworkProfile = .normal
     @Published var supportsMediaPause = false
-    @Published var isBackgrounded = false
+    @Published var isBackgrounded = false { didSet { updateDisplayLinkPaused() } }
     @Published var authenticationMode = "pairing_code"
     @Published var certificatePrompt: CertificatePrompt?
     var certificateDestination: String? { certificatePrompt?.destination }
@@ -63,6 +63,7 @@ final class ControllerModel: ObservableObject {
     private var lastPresentedPTS: Int64?
     private var lastPresentedTime: CFTimeInterval?
     private var presentationGaps: [Double] = []
+    let managesServices: Bool
     var servicesStarted = false
     private var handle: OpaquePointer?
     var credentialStoragePath: String?
@@ -76,6 +77,8 @@ final class ControllerModel: ObservableObject {
     var audioChannels: Int = 2
     private var audioActive = false
     var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    var backgroundKeepAliveLimit: Duration = .seconds(15)
+    var backgroundKeepAliveTimer: Task<Void, Never>?
     var suspendedInBackground = false
     var wasActiveBeforeBackground = false
     var reconnectBannerTask: Task<Void, Never>?
@@ -87,10 +90,14 @@ final class ControllerModel: ObservableObject {
         storageDirectory: URL? = nil,
         startServices: Bool = true,
         pasteboard: PasteboardBridge? = nil,
-        clipboardSettleDelay: Duration = .milliseconds(80)
+        clipboardSettleDelay: Duration = .milliseconds(80),
+        initialApplicationState: UIApplication.State? = nil
     ) {
+        self.managesServices = startServices
+        let launchedInBackground = startServices && (initialApplicationState ?? UIApplication.shared.applicationState) == .background
+        self.isBackgrounded = launchedInBackground
         let initialAppState: ClipboardSyncController.AppForegroundState =
-            (startServices && UIApplication.shared.applicationState == .background)
+            launchedInBackground
             ? .backgroundOrReturning
             : .active
         let clipboardBridge: PasteboardBridge? = pasteboard ?? (startServices ? SystemPasteboardBridge() : nil)
@@ -124,7 +131,7 @@ final class ControllerModel: ObservableObject {
             credentialStoragePath = directory.path
             try reload()
             let storagePath = directory.path
-            cloudSync = ConnectionSyncService { command in
+            cloudSync = ConnectionSyncService(pollsExternalStorage: false) { command in
                 let data = try JSONSerialization.data(withJSONObject: command)
                 let input = String(decoding: data, as: UTF8.self)
                 let response = try await Task.detached(priority: .utility) {
@@ -142,23 +149,23 @@ final class ControllerModel: ObservableObject {
                 do { try self?.reload() } catch { self?.error = error.localizedDescription }
             }
             guard startServices else { return }
-            servicesStarted = true
-            cloudSync?.start()
-            startNetworkMonitor()
             let target = DisplayTickTarget { [weak self] in self?.poll() }
             let link = CADisplayLink(target: target, selector: #selector(DisplayTickTarget.tick))
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 240, preferred: 240)
+            link.isPaused = true
             link.add(to: .main, forMode: .common)
             displayLink = link
-            #if DEBUG
-            if !ProcessInfo.processInfo.arguments.contains("--ui-testing") { startDiscovery() }
-            #else
-            startDiscovery()
-            #endif
+            guard !launchedInBackground else { return }
+            startForegroundServices()
         } catch { self.error = error.localizedDescription }
     }
 
-    deinit { pathMonitor?.cancel(); displayLink?.invalidate(); if let handle { rm_destroy(handle) } }
+    deinit {
+        backgroundKeepAliveTimer?.cancel()
+        pathMonitor?.cancel()
+        displayLink?.invalidate()
+        if let handle { rm_destroy(handle) }
+    }
 
     @discardableResult
     func call(_ command: [String: Any]) throws -> Any {

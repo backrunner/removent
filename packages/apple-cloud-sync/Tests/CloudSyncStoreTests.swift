@@ -58,4 +58,68 @@ final class CloudSyncStoreTests: XCTestCase {
         XCTAssertEqual(records[0]["base_revision"] as? String, "original-base")
         XCTAssertEqual(received["scope"] as? String, "A")
     }
+    func testServicePausesInBackgroundAndSkipsDisabledPolling() async throws {
+        var ops: [String] = []
+        var enabled = false
+        let service = ConnectionSyncService(pollsExternalStorage: false) { command in
+            let op = command["op"] as? String ?? ""
+            ops.append(op)
+            if op == "enable" { enabled = command["enabled"] as? Bool ?? false }
+            return ["enabled": enabled, "account_available": false, "code": enabled ? "waiting" : "off",
+                    "pending": 0, "conflicts": [], "last_success": 0, "retry": 0]
+        }
+        defer { service.pause() }
+        service.start()
+        for _ in 0..<50 where ops.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(service.isRunning)
+        XCTAssertEqual(ops, ["status"])
+        XCTAssertFalse(service.hasActiveTimer, "Disabled iOS sync must not keep a 10s disk-polling timer")
+
+        service.pause()
+        XCTAssertFalse(service.isRunning)
+        XCTAssertFalse(service.hasActiveTimer)
+        let countWhilePaused = ops.count
+        service.wake()
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(ops.count, countWhilePaused, "Paused sync must ignore wake calls")
+
+        service.start()
+        for _ in 0..<50 where ops.count == countWhilePaused { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(service.isRunning)
+        XCTAssertEqual(ops.last, "status")
+    }
+    func testServicePauseDoesNotReportStaleErrorsFromCancelledRefresh() async throws {
+        var reportedCodes: [String] = []
+        var statusEntered: CheckedContinuation<Void, Never>?
+        var releaseStatus: CheckedContinuation<Void, Never>?
+        let service = ConnectionSyncService(pollsExternalStorage: true) { command in
+            let op = command["op"] as? String ?? ""
+            if op == "report", let code = command["code"] as? String {
+                reportedCodes.append(code)
+            }
+            if op == "status" {
+                statusEntered?.resume()
+                statusEntered = nil
+                await withCheckedContinuation { continuation in
+                    releaseStatus = continuation
+                }
+                throw ConnectionSyncError.storage("cancelled mid-flight")
+            }
+            return ["enabled": false, "account_available": false, "code": "off",
+                    "pending": 0, "conflicts": [], "last_success": 0, "retry": 0]
+        }
+        defer { service.pause() }
+        await withCheckedContinuation { entered in
+            statusEntered = entered
+            service.start()
+        }
+        XCTAssertTrue(service.hasActiveTimer, "External-storage helper keeps its polling timer while running")
+        service.pause()
+        XCTAssertFalse(service.hasActiveTimer)
+        releaseStatus?.resume()
+        releaseStatus = nil
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(reportedCodes.isEmpty, "Stale refresh error after pause must not overwrite sync status")
+        XCTAssertNil(service.localError)
+    }
 }

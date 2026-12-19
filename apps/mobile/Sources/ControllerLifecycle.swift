@@ -32,6 +32,27 @@ extension ControllerModel {
         pathMonitor = monitor
     }
 
+    func stopNetworkMonitor() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+    }
+
+    func updateDisplayLinkPaused() {
+        displayLink?.isPaused = isBackgrounded || !presentingSession
+    }
+
+    func startForegroundServices() {
+        guard managesServices, !servicesStarted else { return }
+        servicesStarted = true
+        cloudSync?.start()
+        startNetworkMonitor()
+        #if DEBUG
+        if !ProcessInfo.processInfo.arguments.contains("--ui-testing") { startDiscovery() }
+        #else
+        startDiscovery()
+        #endif
+    }
+
     func updateNetworkProfile(_ profile: RemoteNetworkProfile, force: Bool = false) {
         guard force || profile != networkProfile else { return }
         networkProfile = profile
@@ -45,9 +66,7 @@ extension ControllerModel {
             background()
         case .inactive:
             clipboardSync.handleScenePhase(.inactive)
-            if isBackgrounded {
-                foreground(isActive: false)
-            } else if ready && !recovering {
+            if !isBackgrounded && ready && !recovering {
                 pollEventsOnly()
             }
         case .active:
@@ -63,20 +82,23 @@ extension ControllerModel {
         guard !isBackgrounded else { return }
         isBackgrounded = true
         servicesStarted = false
+        let currentProfile = networkProfile
+        stopNetworkMonitor()
+        cloudSync?.pause()
         discovery.stop()
-        displayLink?.isPaused = true
+        audio.stop()
+        updateDisplayLinkPaused()
         UIApplication.shared.isIdleTimerDisabled = false
         let activeSession = presentingSession && (ready || recovering || isConnecting)
         let waitingForPrompt = presentingSession && (needsPIN || certificatePrompt != nil)
         wasActiveBeforeBackground = activeSession
         if activeSession {
-            audio.stop()
             if supportsMediaPause {
-                // Pause video/audio encoding on the host so background keepalive
+                // Pause video/audio encoding on the host so short background keepalive
                 // uses virtually zero data while keeping the session live for instant return.
                 _ = try? call(["op": "set_media_paused", "generation": generation, "paused": true])
                 beginBackgroundKeepAlive()
-            } else if networkProfile != .normal {
+            } else if currentProfile != .normal {
                 // On cellular / Low Data Mode with a host that cannot pause media,
                 // suspend immediately to avoid burning mobile data; foreground auto-resumes.
                 suspendForBackground()
@@ -92,14 +114,8 @@ extension ControllerModel {
         let returningFromBackground = isBackgrounded
         isBackgrounded = false
         endBackgroundKeepAlive()
-        cloudSync?.wake()
-        servicesStarted = true
-        displayLink?.isPaused = false
-        #if DEBUG
-        if !ProcessInfo.processInfo.arguments.contains("--ui-testing") { startDiscovery() }
-        #else
-        startDiscovery()
-        #endif
+        startForegroundServices()
+        updateDisplayLinkPaused()
         defer {
             if isActive {
                 clipboardSync.updateForegroundState(.active)
@@ -152,21 +168,33 @@ extension ControllerModel {
     func handleBackgroundExpiration() {
         defer { endBackgroundKeepAlive() }
         guard isBackgrounded, presentingSession else { return }
-        if ready || recovering || isConnecting {
+        if ready || recovering || isConnecting || needsPIN || certificatePrompt != nil {
             suspendForBackground()
         }
     }
 
     func beginBackgroundKeepAlive() {
         endBackgroundKeepAlive()
-        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "RemoventSessionKeepAlive") { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.handleBackgroundExpiration()
-            }
+        let taskID = UIApplication.shared.beginBackgroundTask(withName: "RemoventSessionKeepAlive") { [weak self] in
+            self?.handleBackgroundExpiration()
+        }
+        guard taskID != .invalid else {
+            handleBackgroundExpiration()
+            return
+        }
+        backgroundTask = taskID
+        guard backgroundKeepAliveLimit > .zero else { return }
+        let limit = backgroundKeepAliveLimit
+        backgroundKeepAliveTimer = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: limit) } catch { return }
+            guard let self, !Task.isCancelled, self.backgroundTask == taskID else { return }
+            self.handleBackgroundExpiration()
         }
     }
 
     func endBackgroundKeepAlive() {
+        backgroundKeepAliveTimer?.cancel()
+        backgroundKeepAliveTimer = nil
         guard backgroundTask != .invalid else { return }
         let task = backgroundTask
         backgroundTask = .invalid

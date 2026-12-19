@@ -26,7 +26,6 @@ targets:
       path: Info.plist
       properties:
         RemoventCloudKitEnvironment: "$(REMOVENT_CLOUDKIT_ENVIRONMENT)"
-        UIBackgroundModes: [remote-notification]
         CFBundleDisplayName: Removent
         CFBundleShortVersionString: "0.2.1"
         CFBundleVersion: "2"

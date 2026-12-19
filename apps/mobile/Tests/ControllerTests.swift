@@ -1303,4 +1303,90 @@ final class ControllerTests: XCTestCase {
         XCTAssertEqual(sentToRemote.last?.0, "copied while reconnecting")
         XCTAssertEqual(sentToRemote.last?.1, 3)
     }
+
+    func testBackgroundLaunchAndInactivePeekKeepServicesStoppedUntilActive() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = ControllerModel(
+            storageDirectory: directory,
+            startServices: true,
+            initialApplicationState: .background
+        )
+        defer {
+            model.background()
+            model.disconnect()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        XCTAssertTrue(model.isBackgrounded)
+        XCTAssertFalse(model.servicesStarted)
+        XCTAssertNil(model.pathMonitor)
+        XCTAssertEqual(model.cloudSync?.isRunning, false)
+        XCTAssertEqual(model.displayLink?.isPaused, true)
+
+        // Initial .background phase or a .background -> .inactive peek must not wake services.
+        model.handleScenePhase(.background)
+        model.handleScenePhase(.inactive)
+        XCTAssertTrue(model.isBackgrounded)
+        XCTAssertFalse(model.servicesStarted)
+        XCTAssertNil(model.pathMonitor)
+        XCTAssertEqual(model.cloudSync?.isRunning, false)
+        XCTAssertEqual(model.displayLink?.isPaused, true)
+
+        // Becoming .active starts foreground services, while displayLink stays paused off-session.
+        model.handleScenePhase(.active)
+        XCTAssertFalse(model.isBackgrounded)
+        XCTAssertTrue(model.servicesStarted)
+        XCTAssertNotNil(model.pathMonitor)
+        XCTAssertEqual(model.cloudSync?.isRunning, true)
+        XCTAssertEqual(model.displayLink?.isPaused, true, "DisplayLink must stay paused while not in a session")
+
+        model.presentingSession = true
+        XCTAssertEqual(model.displayLink?.isPaused, false)
+
+        // Returning to background stops NWPathMonitor, pauses CloudSync, and pauses DisplayLink.
+        model.handleScenePhase(.background)
+        XCTAssertTrue(model.isBackgrounded)
+        XCTAssertFalse(model.servicesStarted)
+        XCTAssertNil(model.pathMonitor)
+        XCTAssertEqual(model.cloudSync?.isRunning, false)
+        XCTAssertEqual(model.cloudSync?.hasActiveTimer, false)
+        XCTAssertEqual(model.displayLink?.isPaused, true)
+    }
+
+    func testWaitingForPromptAndBoundedKeepAliveSuspendCleanly() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = ControllerModel(storageDirectory: directory, startServices: false)
+        model.backgroundKeepAliveLimit = .milliseconds(50)
+        defer { model.disconnect(); try? FileManager.default.removeItem(at: directory) }
+
+        var draft = ConnectionDraft()
+        draft.protocol = .vnc
+        draft.host = "127.0.0.1"
+        draft.port = "5999"
+        try model.connect(draft)
+        model.needsPIN = true
+        model.isConnecting = false
+
+        // Waiting for PIN/certificate prompt enters bounded keepalive and suspends on timer expiry.
+        model.handleScenePhase(.background)
+        XCTAssertTrue(model.isBackgrounded)
+        for _ in 0..<40 where !model.suspendedInBackground {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(model.suspendedInBackground, "Waiting prompt must suspend once keepalive window ends")
+        XCTAssertEqual(model.backgroundTask, .invalid)
+
+        // A transient .inactive peek while backgrounded must not trigger seamless reconnect.
+        model.handleScenePhase(.inactive)
+        XCTAssertTrue(model.isBackgrounded)
+        XCTAssertTrue(model.suspendedInBackground)
+        XCTAssertFalse(model.recovering)
+
+        // Returning to .active resumes the suspended session cleanly.
+        model.handleScenePhase(.active)
+        XCTAssertFalse(model.isBackgrounded)
+        XCTAssertFalse(model.suspendedInBackground)
+        XCTAssertTrue(model.recovering)
+        XCTAssertFalse(model.needsPIN)
+    }
 }

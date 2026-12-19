@@ -1,21 +1,4 @@
 import SwiftUI
-import UIKit
-
-@MainActor
-final class MobileAppDelegate: NSObject, UIApplicationDelegate {
-    weak var sync: ConnectionSyncService?
-    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        application.registerForRemoteNotifications(); return true
-    }
-    func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any], fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
-        Task {
-            guard let sync else { completionHandler(.noData); return }
-            let previous = sync.status.last_success
-            await sync.refresh(force: true)
-            completionHandler(sync.status.last_success > previous ? .newData : .noData)
-        }
-    }
-}
 
 struct MobileCloudSyncSection: View {
     @ObservedObject var sync: ConnectionSyncService

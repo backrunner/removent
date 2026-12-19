@@ -2,7 +2,7 @@
   "platform": "aarch64-apple-ios",
   "root": "removent-mobile",
   "scope": "cargo tree --locked -p removent-mobile --target aarch64-apple-ios --edges normal,build",
-  "cargo_lock_sha256": "aabf6d3a42a6d201f8741b9ea2f035b16907745c1275fca7691073a2cab8cf4a",
+  "cargo_lock_sha256": "03410578e3cf46b49291f399946bdc30b3330ce2aad16d851619427c30431146",
   "packages": [
     {
       "name": "addchain",
@@ -1716,43 +1716,43 @@
     },
     {
       "name": "removent-client",
-      "version": "0.2.0",
+      "version": "0.2.3",
       "license": "Apache-2.0",
       "repository": null
     },
     {
       "name": "removent-core",
-      "version": "0.2.0",
+      "version": "0.2.3",
       "license": "Apache-2.0",
       "repository": null
     },
     {
       "name": "removent-media-codec",
-      "version": "0.2.0",
+      "version": "0.2.3",
       "license": "Apache-2.0",
       "repository": null
     },
     {
       "name": "removent-mobile",
-      "version": "0.2.0",
+      "version": "0.2.3",
       "license": "Apache-2.0",
       "repository": null
     },
     {
       "name": "removent-net",
-      "version": "0.2.0",
+      "version": "0.2.3",
       "license": "Apache-2.0",
       "repository": null
     },
     {
       "name": "removent-proto",
-      "version": "0.2.0",
+      "version": "0.2.3",
       "license": "Apache-2.0",
       "repository": null
     },
     {
       "name": "removent-relay-transport",
-      "version": "0.2.0",
+      "version": "0.2.3",
       "license": "Apache-2.0",
       "repository": null
     },

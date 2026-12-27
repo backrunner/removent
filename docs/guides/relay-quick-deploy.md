@@ -47,7 +47,7 @@ removent-relay disable
 
 - 配置、连接文件、证书和日志位于 `~/Library/Application Support/removent-relay`，私密目录 0700，文件 0600。
 - 登录启动文件为 `~/Library/LaunchAgents/com.alkinum.removent.relay.plist`，与桌面 App 的 daemon 是两个独立服务。
-- 主日志位于 `data/logs/removent-relay.log`，写入时达到 8 MiB 自动轮转，保留 `.1`–`.3` 三份备份。`logs/relay.err.log` 保留启动失败等诊断。
+- 主日志位于 `data/logs/removent-relay.log`，写入时达到 64 MiB 自动轮转，保留 `.1`–`.3` 三份备份（合计最多约 256 MiB）。`logs/relay.err.log` 保留启动失败等诊断（上限 2 MiB）。
 - 退出用户登录会停止 relay；睡眠期间无法转发流量。作为常驻中继时，需保持该用户登录并配置合适的电源设置。跨网络访问还需公网可达地址、路由器 UDP 转发及防火墙允许。
 - `removent-relay uninstall` 移除服务及登录启动项，保留配置、凭据、证书和二进制。
 
@@ -113,7 +113,7 @@ removent-relay check-update --config "$HOME/Library/Application Support/removent
 
 发布流程为三个平台生成 `relay-latest-<platform>.json` 签名清单；只有包含这些清单的正式发布才进入自动更新源。v0.1.2 缺少清单，在正式更新源提供清单前检查会报告获取失败，不影响转发。
 
-Relay 主日志位于 `identity_dir/logs/removent-relay.log`：Linux 默认 `/var/lib/removent-relay/logs`，macOS 默认 `~/Library/Application Support/removent-relay/data/logs`。桌面客户端、daemon 和客户端 CLI 分别写入其数据目录下的 `logs/removent.log`、`logs/removentd.log` 和 `logs/removent-cli.log`。每个文件限制为 8 MiB，并保留三份轮转备份（每个组件最多约 32 MiB）；多进程写入使用文件锁，日志文件权限 0600。崩溃报告单独保留最近 10 份。客户端数据目录可通过 `REMOVENT_DATA_DIR` 覆盖。
+Relay 主日志位于 `identity_dir/logs/removent-relay.log`：Linux 默认 `/var/lib/removent-relay/logs`，macOS 默认 `~/Library/Application Support/removent-relay/data/logs`。桌面客户端、daemon、客户端 CLI 和更新代理分别写入其数据目录下的 `logs/removent.log`、`logs/removentd.log`、`logs/removent-cli.log` 和 `logs/removent-update.log`。默认每个文件限制为 64 MiB，并保留三份轮转备份（每个组件最多约 256 MiB，启动时自动裁剪历史超大日志）；多进程写入使用文件锁，日志文件权限 0600。崩溃报告单独保留最近 10 份。客户端数据目录可通过 `REMOVENT_DATA_DIR` 覆盖。
 
 ## Linux 配置与连接文件
 

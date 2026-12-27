@@ -13,6 +13,7 @@ fn main() -> anyhow::Result<()> {
     #[cfg(windows)]
     removent_input::initialize_host_dpi();
     let login_window = std::env::args().any(|arg| arg == "--login-window");
+    let background = login_window || std::env::args().any(|arg| arg.as_str() == "--background");
     let paths = if login_window {
         #[cfg(not(target_os = "macos"))]
         anyhow::bail!("Pre-login hosting is only available on macOS");
@@ -21,19 +22,23 @@ fn main() -> anyhow::Result<()> {
     } else {
         DataPaths::resolve()
     };
-    logging::init_logging(&paths);
+    if background && removent_core::service_intent::is_stopped(&paths).unwrap_or(false) {
+        return Ok(());
+    }
+    logging::bound_stdio_logs(&paths, &["removentd.out.log", "removentd.err.log"]);
+    // Managed background daemons write structured logs to removentd.log; avoid
+    // duplicating every tracing record into launchd's non-rotating stderr file.
+    logging::init_component_logging(&paths, "removentd", !background);
     logging::install_panic_hook(&paths);
-    let result = start(paths);
+    let result = start(paths, background);
     if let Err(error) = &result {
         tracing::error!(error = %format!("{error:#}"), "daemon exited with an error");
     }
     result
 }
 
-fn start(paths: DataPaths) -> anyhow::Result<()> {
+fn start(paths: DataPaths, background: bool) -> anyhow::Result<()> {
     paths.ensure_layout().context(t!("error.init_data_dir"))?;
-    let background =
-        std::env::args().any(|arg| matches!(arg.as_str(), "--background" | "--login-window"));
     if background && removent_core::service_intent::is_stopped(&paths)? {
         return Ok(());
     }

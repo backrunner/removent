@@ -10,14 +10,20 @@ Default paths:
 - Source/debug builds: `<workspace>/userdata/logs/`
 - With `REMOVENT_DATA_DIR`: `<REMOVENT_DATA_DIR>/logs/`
 
-`removent.log` contains app/client events; `removentd.log` contains background
-hosting events. Each has up to three older files (`.log.1` newest through
-`.log.3` oldest). Rotation happens while running, before a write would exceed
-8 MiB, so new logs use up to 32 MiB per component. Pre-existing larger files
-age out through the same rotation. Records are capped at 64 KiB. Writes are
-serialized across threads/processes, and reopen the current file after rotation.
-Every completed event is written to the OS without waiting for application exit.
-This is not a guarantee against disk failure or sudden power loss.
+`removent.log`, `removentd.log`, `removent-cli.log`, and `removent-update.log`
+record app/client, background hosting, CLI, and updater events respectively.
+Each has up to three older files (`.log.1` newest through `.log.3` oldest).
+Rotation happens while running, before a write would exceed 64 MiB, so logs use
+up to 256 MiB per component by default. Startup also trims pre-existing oversized
+log files in place, enforces `0600` permissions, and removes excess backups.
+Identical consecutive events within a 10-second burst coalesce into a single
+repeat summary. Override retention with `REMOVENT_LOG_MAX_BYTES` (`0` disables
+file output, otherwise clamped to `64 KiB`–`512 MiB`), `REMOVENT_LOG_BACKUPS`
+(`0`–`10`), or `REMOVENT_FILE_LOG` (`off` disables file output; otherwise sets
+an independent file filter). Records are capped at 64 KiB. Writes are serialized
+across threads/processes, and reopen the current file after rotation. Every
+completed event is written to the OS without waiting for application exit. This
+is not a guarantee against disk failure or sudden power loss.
 
 `panics/` retains the ten most recent crash reports, each capped at 64 KiB,
 including version, process/thread, source location, and a stack trace. Panic
@@ -46,8 +52,11 @@ For more detailed diagnostics, launch the executable with a scoped filter:
 RUST_LOG=info,removent_client=debug,removent_net=debug /Applications/Removent.app/Contents/MacOS/removent
 ```
 
-`RUST_LOG` applies to both console and file output. The default is
-`info,quinn=warn,rustls=warn`. For discovery-only investigation, add
+`RUST_LOG` applies to both console and file output unless `REMOVENT_FILE_LOG`
+overrides the file layer. The default level is `info`, while high-chatter
+third-party crates (`quinn`, `rustls`, `mdns_sd`, `mio`, `gpui`, `wgpu`, etc.)
+stay clamped at `warn` even under broad `RUST_LOG=debug` or `RUST_LOG=trace`
+unless explicitly named. For discovery-only investigation, add
 `mdns_sd=trace,removent_net::discovery=debug` temporarily, then restart normally
 when finished.
 

@@ -427,10 +427,12 @@ final class ControllerModel: ObservableObject {
         if now - sampleTime >= 1 {
             fps = Int(Double(sampleFrames) / (now - sampleTime)); receivedFrames += sampleFrames
             if !presentationGaps.isEmpty {
+                #if DEBUG
                 presentationGaps.sort()
                 let p95 = presentationGaps[(presentationGaps.count * 95 + 99) / 100 - 1]
                 let p99 = presentationGaps[(presentationGaps.count * 99 + 99) / 100 - 1]
                 NSLog("Removent actual presentation: fps=%d gap_p95_ms=%g gap_p99_ms=%g", fps, p95, p99)
+                #endif
                 presentationGaps.removeAll(keepingCapacity:true)
             }
             sampleFrames = 0; sampleTime = now

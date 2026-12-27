@@ -72,7 +72,7 @@ impl HomeView {
                     window.refresh();
                 });
                 if let Err(e) = r {
-                    eprintln!("[dbg] update_in failed: {e}");
+                    tracing::debug!(%e, "home window closed before event update");
                     break;
                 }
             }

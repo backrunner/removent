@@ -41,11 +41,18 @@ async fn run() -> Result<Option<std::path::PathBuf>> {
     let paths = removent_core::DataPaths {
         root: config.identity_dir.clone(),
     };
-    removent_core::logging::init_component_logging(
-        &paths,
-        "removent-relay",
-        std::env::var_os("REMOVENT_RELAY_READY_FILE").is_none(),
-    );
+    let ready_file = std::env::var_os("REMOVENT_RELAY_READY_FILE");
+    if let Some(ready_path) = ready_file.as_deref()
+        && let Some(service_dir) = std::path::Path::new(ready_path)
+            .parent()
+            .and_then(|p| p.parent())
+    {
+        removent_core::logging::bound_stdio_logs_in(
+            &service_dir.join("logs"),
+            &["relay.log", "relay.err.log"],
+        );
+    }
+    removent_core::logging::init_component_logging(&paths, "removent-relay", ready_file.is_none());
     removent_core::logging::install_panic_hook(&paths);
     // The process lock covers both transports, every port and config alias
     // sharing this identity. Acquire it before identity creation or listening.

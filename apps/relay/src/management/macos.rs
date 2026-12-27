@@ -212,7 +212,7 @@ impl Service {
                         && meta.mode() & 0o077 == 0,
                     "Unsafe relay log file"
                 );
-                if meta.len() >= 10 * 1024 * 1024 {
+                if meta.len() >= 2 * 1024 * 1024 {
                     fs::rename(&path, directory.join(format!("{name}.1")))?;
                 }
             }

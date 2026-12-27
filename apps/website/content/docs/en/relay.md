@@ -136,9 +136,9 @@ The relay's main log is `identity_dir/logs/removent-relay.log`. Default location
 | --- | --- |
 | Linux relay | `/var/lib/removent-relay/logs/removent-relay.log` |
 | macOS relay | `~/Library/Application Support/removent-relay/data/logs/removent-relay.log` |
-| Desktop client, daemon, client CLI | `logs/removent.log`, `logs/removentd.log`, and `logs/removent-cli.log` in the data directory |
+| Desktop client, daemon, client CLI, updater | `logs/removent.log`, `logs/removentd.log`, `logs/removent-cli.log`, and `logs/removent-update.log` in the data directory |
 
-Each file is limited to 8 MiB and retains three backups, `.log.1`–`.log.3`, for approximately 32 MiB per component. Log files use mode 0600. The ten most recent crash reports are retained separately. Find the desktop data directory using the tray's **Open Data Directory**, or override it with `REMOVENT_DATA_DIR`.
+Each file is limited to 64 MiB by default and retains three backups, `.log.1`–`.log.3`, for approximately 256 MiB per component. Log files use mode 0600. The ten most recent crash reports are retained separately. Find the desktop data directory using the tray's **Open Data Directory**, or override it with `REMOVENT_DATA_DIR`.
 
 On macOS, `removent-relay logs --follow` follows the local relay log. On Linux, that command reads the systemd journal; rotating local files are also retained. Use `sudo tail -F /var/lib/removent-relay/logs/removent-relay.log` to follow the Linux file.
 

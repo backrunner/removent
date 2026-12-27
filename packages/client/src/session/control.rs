@@ -210,8 +210,17 @@ pub(super) fn build_session(
                                 scale,
                                 ..
                             } => {
-                                tracing::info!(bitrate_kbps, "host quality control");
-                                *quality.lock().unwrap() = Some((bitrate_kbps, fps, scale));
+                                let next = Some((bitrate_kbps, fps, scale));
+                                let mut slot = quality.lock().unwrap();
+                                if *slot != next {
+                                    *slot = next;
+                                    tracing::debug!(
+                                        bitrate_kbps,
+                                        fps,
+                                        scale,
+                                        "host quality control"
+                                    );
+                                }
                             }
                             // resume rotation (§7.4): the host sends back an ack with the new token after resume.
                             ControlMsg::NegotiateReply { ack } => {

@@ -566,7 +566,7 @@ pub fn spawn_control_pump_with_pause(
                             (before != controller.state()).then(|| controller.state())
                         });
                         if let Some(st) = decision {
-                            tracing::info!(
+                            tracing::debug!(
                                 bitrate_kbps = st.bitrate_kbps, fps = st.fps, scale = st.scale,
                                 local_healthy = ?local, sample = ?sample,
                                 write_backpressure, encoder_pressure = snap.encoder_pressure,

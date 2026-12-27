@@ -1,25 +1,69 @@
 //! Local diagnostics: filtered console + bounded, process-safe rolling files.
 
+mod rolling;
+#[cfg(test)]
+mod tests;
+
 use crate::paths::DataPaths;
-use std::fs::{self, File, OpenOptions};
+use rolling::{
+    MAX_EVENT_BYTES, RollingLog, append_suffix, compact_file_in_place, lock_file,
+    maintain_component_files, private_dir, private_file,
+};
+use std::fs;
 use std::io::{self, Write};
-#[cfg(unix)]
-use std::os::unix::{fs::OpenOptionsExt, fs::PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::field::{Field, Visit};
-use tracing_subscriber::EnvFilter;
 use tracing_subscriber::field::{RecordFields, VisitOutput};
-use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::{DefaultVisitor, FormatFields, Writer};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer};
 
-const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
+const MIN_LOG_BYTES: u64 = MAX_EVENT_BYTES as u64;
+const HARD_MAX_LOG_BYTES: u64 = 512 * 1024 * 1024;
 const LOG_BACKUPS: usize = 3;
-const MAX_EVENT_BYTES: usize = 64 * 1024;
+const HARD_MAX_LOG_BACKUPS: usize = 10;
+const DEFAULT_STDIO_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PANIC_REPORTS: usize = 10;
-const TRUNCATED: &[u8] = b" [truncated]\n";
+const KNOWN_COMPONENTS: &[&str] = &[
+    "removent",
+    "removentd",
+    "removent-cli",
+    "removent-update",
+    "removent-relay",
+    "removent-mcp",
+    "removent-tray",
+];
+
+/// High-chatter third-party crates stay clamped at `warn` even under broad
+/// `RUST_LOG=debug` or `RUST_LOG=trace`, unless explicitly named in the filter.
+const NOISY_DEPENDENCY_TARGETS: &[&str] = &[
+    "quinn",
+    "quinn_proto",
+    "quinn_udp",
+    "rustls",
+    "mdns_sd",
+    "mio",
+    "gpui",
+    "gpui_component",
+    "gpui_wgpu",
+    "gpui_apple",
+    "wgpu",
+    "wgpu_core",
+    "wgpu_hal",
+    "wgpu_types",
+    "naga",
+    "polling",
+    "calloop",
+    "hyper",
+    "hyper_util",
+    "h2",
+    "reqwest",
+    "tungstenite",
+    "tokio_tungstenite",
+];
 
 /// Initialize global tracing. Only the first subscriber takes effect.
 /// App and daemon have separate files; multiple instances serialize each append
@@ -29,28 +73,37 @@ pub fn init_logging(paths: &DataPaths) {
 }
 
 /// Select a stable component name, including when running a staged update.
-/// Managed launchd relays disable the duplicate, non-rotating stderr stream.
+/// Managed background services disable the duplicate, non-rotating stderr stream.
 pub fn init_component_logging(paths: &DataPaths, component: &'static str, console: bool) {
     let path = paths.logs_dir().join(format!("{component}.log"));
-    let file = RollingLog::new(path.clone(), MAX_LOG_BYTES, LOG_BACKUPS);
-    let file = match file {
-        Ok(file) => Some(file),
-        Err(error) => {
-            eprintln!(
-                "Removent: cannot write local logs at {}: {error}",
-                path.display()
-            );
-            None
-        }
+    let (max_bytes, backups, file_spec) = resolve_file_policy();
+    let file = if max_bytes == 0 {
+        None
+    } else {
+        let opened = match RollingLog::new(path.clone(), max_bytes, backups) {
+            Ok(file) => Some(file),
+            Err(error) => {
+                eprintln!(
+                    "Removent: cannot write local logs at {}: {error}",
+                    path.display()
+                );
+                None
+            }
+        };
+        sweep_sibling_logs(paths, component, max_bytes, backups);
+        opened
     };
     let file_enabled = file.is_some();
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,quinn=warn,rustls=warn"));
+    let rust_log = std::env::var("RUST_LOG").ok();
+    let console_filter = build_filter(rust_log.as_deref());
+    let file_filter = build_filter(file_spec.as_deref().or(rust_log.as_deref()));
+
     let console = console.then(|| {
         tracing_subscriber::fmt::layer()
             .fmt_fields(SafeFields)
             .with_ansi(false)
             .with_writer(std::io::stderr)
+            .with_filter(console_filter)
     });
     let file = file.map(|writer| {
         tracing_subscriber::fmt::layer()
@@ -58,9 +111,9 @@ pub fn init_component_logging(paths: &DataPaths, component: &'static str, consol
             .with_ansi(false)
             .with_thread_ids(true)
             .with_writer(writer)
+            .with_filter(file_filter)
     });
     if tracing_subscriber::registry()
-        .with(filter)
         .with(console)
         .with(file)
         .try_init()
@@ -79,6 +132,145 @@ pub fn init_component_logging(paths: &DataPaths, component: &'static str, consol
     }
 }
 
+/// Bound and secure auxiliary service stdout/stderr capture files in place
+/// (e.g. launchd StandardOutPath/StandardErrorPath), preserving open inodes.
+pub fn bound_stdio_logs(paths: &DataPaths, names: &[&str]) {
+    bound_stdio_logs_in(&paths.logs_dir(), names);
+}
+
+/// Bound and secure auxiliary stdout/stderr capture files in an explicit log directory.
+pub fn bound_stdio_logs_in(dir: &Path, names: &[&str]) {
+    if !dir.exists() {
+        return;
+    }
+    let _ = private_dir(dir);
+    for name in names {
+        let path = dir.join(name);
+        if !path.exists() && !append_suffix(&path, ".1").exists() {
+            continue;
+        }
+        if let Ok(_lock) = lock_file(&append_suffix(&path, ".lock")) {
+            let _ = compact_file_in_place(&path, DEFAULT_STDIO_MAX_BYTES);
+            let _ = compact_file_in_place(&append_suffix(&path, ".1"), DEFAULT_STDIO_MAX_BYTES);
+        }
+    }
+}
+
+fn sweep_sibling_logs(paths: &DataPaths, active_component: &str, max_bytes: u64, backups: usize) {
+    let dir = paths.logs_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let existing_names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    for &sibling in KNOWN_COMPONENTS {
+        if sibling == active_component {
+            continue;
+        }
+        let exact = format!("{sibling}.log");
+        let numbered = format!("{sibling}.log.");
+        let present = existing_names.iter().any(|name| {
+            name == &exact
+                || name
+                    .strip_prefix(&numbered)
+                    .is_some_and(|s| s.parse::<usize>().is_ok())
+        });
+        if !present {
+            continue;
+        }
+        let base = dir.join(&exact);
+        if let Ok(_lock) = lock_file(&append_suffix(&base, ".lock")) {
+            let _ = maintain_component_files(&base, max_bytes, backups);
+        }
+    }
+    bound_stdio_logs_in(&dir, &["removentd.out.log", "removentd.err.log"]);
+}
+
+fn resolve_file_policy() -> (u64, usize, Option<String>) {
+    let file_env = std::env::var("REMOVENT_FILE_LOG")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if file_env.as_deref().is_some_and(|v| {
+        matches!(
+            v.to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "none"
+        )
+    }) {
+        return (0, 0, None);
+    }
+    let max_bytes = match std::env::var("REMOVENT_LOG_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        Some(0) => 0,
+        Some(bytes) => bytes.clamp(MIN_LOG_BYTES, HARD_MAX_LOG_BYTES),
+        None => MAX_LOG_BYTES,
+    };
+    let backups = std::env::var("REMOVENT_LOG_BACKUPS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(LOG_BACKUPS, |count| count.min(HARD_MAX_LOG_BACKUPS));
+    (max_bytes, backups, file_env)
+}
+
+fn build_filter(spec: Option<&str>) -> EnvFilter {
+    let raw = spec
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("info");
+    let mut filter = EnvFilter::try_new(raw).unwrap_or_else(|_| EnvFilter::new("info"));
+    if global_level_exceeds_warn(raw) {
+        for noisy in NOISY_DEPENDENCY_TARGETS {
+            if !explicitly_mentions_target(raw, noisy)
+                && let Ok(directive) = format!("{noisy}=warn").parse()
+            {
+                filter = filter.add_directive(directive);
+            }
+        }
+    }
+    filter
+}
+
+fn global_level_exceeds_warn(spec: &str) -> bool {
+    let mut global = None;
+    for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !part.contains('=') && !part.contains('[') && is_bare_level(part) {
+            global = Some(part);
+        }
+    }
+    global.is_some_and(|lvl| {
+        matches!(
+            lvl.to_ascii_lowercase().as_str(),
+            "info" | "debug" | "trace"
+        )
+    })
+}
+
+fn is_bare_level(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "off" | "error" | "warn" | "info" | "debug" | "trace"
+    )
+}
+
+fn explicitly_mentions_target(spec: &str, target: &str) -> bool {
+    spec.split(',').map(str::trim).any(|part| {
+        if part.is_empty() {
+            return false;
+        }
+        let lhs = part.split('=').next().unwrap_or("").trim();
+        let prefix = lhs.split('[').next().unwrap_or("").trim();
+        if prefix.is_empty() || (!part.contains('=') && is_bare_level(prefix)) {
+            return false;
+        }
+        let root = prefix.split("::").next().unwrap_or("");
+        root.replace('-', "_") == target
+    })
+}
+
 fn component_name() -> &'static str {
     match std::env::current_exe()
         .ok()
@@ -89,6 +281,9 @@ fn component_name() -> &'static str {
         Some("removentd") => "removentd",
         Some("removent-cli") => "removent-cli",
         Some("removent-relay") => "removent-relay",
+        Some("removent-update") => "removent-update",
+        Some("removent-mcp") => "removent-mcp",
+        Some("removent-tray") => "removent-tray",
         _ => "removent",
     }
 }
@@ -135,139 +330,6 @@ impl<'writer> FormatFields<'writer> for SafeFields {
         let mut visitor = Visitor(DefaultVisitor::new(writer, true));
         fields.record(&mut visitor);
         visitor.0.finish()
-    }
-}
-
-fn private_dir(path: &Path) -> io::Result<()> {
-    fs::create_dir_all(path)?;
-    #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
-
-fn private_file(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.append(true).create(true);
-    // Windows byte-range locks require read or write access, not append-only.
-    // The same helper opens the log's inter-process lock descriptor.
-    #[cfg(windows)]
-    options.read(true);
-    #[cfg(unix)]
-    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let file = options.open(path)?;
-    #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    Ok(file)
-}
-
-/// A fresh descriptor per acquisition also serializes independent threads in one process.
-fn lock_file(path: &Path) -> io::Result<File> {
-    let file = private_file(path)?;
-    file.lock()?;
-    Ok(file)
-}
-
-struct RollingLog {
-    path: PathBuf,
-    max_bytes: u64,
-    backups: usize,
-    write_failed: AtomicBool,
-}
-
-impl RollingLog {
-    fn new(path: PathBuf, max_bytes: u64, backups: usize) -> io::Result<Self> {
-        private_dir(
-            path.parent()
-                .ok_or_else(|| io::Error::other("missing log directory"))?,
-        )?;
-        private_file(&path)?;
-        Ok(Self {
-            path,
-            max_bytes,
-            backups,
-            write_failed: AtomicBool::new(false),
-        })
-    }
-
-    fn backup(&self, index: usize) -> PathBuf {
-        self.path.with_extension(format!("log.{index}"))
-    }
-
-    fn append(&self, bytes: &[u8]) -> io::Result<()> {
-        let _lock = lock_file(&self.path.with_extension("log.lock"))?;
-        let file = private_file(&self.path)?;
-        let len = file.metadata()?.len();
-        drop(file);
-        if len > 0 && len.saturating_add(bytes.len() as u64) > self.max_bytes {
-            for index in (1..=self.backups).rev() {
-                let from = if index == 1 {
-                    self.path.clone()
-                } else {
-                    self.backup(index - 1)
-                };
-                match fs::rename(from, self.backup(index)) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        private_file(&self.path)?.write_all(bytes)
-    }
-}
-
-/// Format a whole event before taking the file lock. This prevents interleaved
-/// records and bounds oversized events. Each event reaches the OS before return.
-struct LogEvent<'a> {
-    log: &'a RollingLog,
-    bytes: Vec<u8>,
-    truncated: bool,
-}
-
-impl<'a> MakeWriter<'a> for RollingLog {
-    type Writer = LogEvent<'a>;
-    fn make_writer(&'a self) -> Self::Writer {
-        LogEvent {
-            log: self,
-            bytes: Vec::new(),
-            truncated: false,
-        }
-    }
-}
-
-impl Write for LogEvent<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let available = MAX_EVENT_BYTES - TRUNCATED.len() - self.bytes.len();
-        self.bytes
-            .extend_from_slice(&buf[..buf.len().min(available)]);
-        self.truncated |= buf.len() > available;
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Drop for LogEvent<'_> {
-    fn drop(&mut self) {
-        if self.truncated {
-            // Truncation can cut a UTF-8 code point; keep the file valid text.
-            while std::str::from_utf8(&self.bytes).is_err() && !self.bytes.is_empty() {
-                self.bytes.pop();
-            }
-            self.bytes.extend_from_slice(TRUNCATED);
-        }
-        if self.bytes.is_empty() {
-            return;
-        }
-        if let Err(error) = self.log.append(&self.bytes) {
-            // Never log through tracing here: doing so recursively enters this writer.
-            if !self.log.write_failed.swap(true, Ordering::Relaxed) {
-                eprintln!("Removent: local log write failed: {error}");
-            }
-        } else {
-            self.log.write_failed.store(false, Ordering::Relaxed);
-        }
     }
 }
 
@@ -339,186 +401,4 @@ fn write_panic_report(dir: &Path, text: &str) -> io::Result<PathBuf> {
     }
     private_file(&path)?.write_all(&text.as_bytes()[..end])?;
     Ok(path)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-
-    #[test]
-    fn rotation_happens_during_writes_and_retention_is_bounded() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = RollingLog::new(dir.path().join("removent.log"), 10, 2).unwrap();
-        for record in ["first\n", "second\n", "third\n", "fourth\n"] {
-            log.make_writer().write_all(record.as_bytes()).unwrap();
-        }
-        assert_eq!(fs::read_to_string(&log.path).unwrap(), "fourth\n");
-        assert_eq!(fs::read_to_string(log.backup(1)).unwrap(), "third\n");
-        assert_eq!(fs::read_to_string(log.backup(2)).unwrap(), "second\n");
-        assert!(!log.backup(3).exists());
-    }
-
-    #[test]
-    fn independent_writers_reopen_after_rotation_without_losing_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("removent.log");
-        let first = Arc::new(RollingLog::new(path.clone(), 1024, 30).unwrap());
-        let second = Arc::new(RollingLog::new(path, 1024, 30).unwrap());
-        std::thread::scope(|scope| {
-            for (id, log) in [(0, &first), (1, &second)] {
-                scope.spawn(move || {
-                    for n in 0..500 {
-                        writeln!(log.make_writer(), "{id}-{n}").unwrap();
-                    }
-                });
-            }
-        });
-        let mut records = String::new();
-        for path in std::iter::once(first.path.clone()).chain((1..=30).map(|i| first.backup(i))) {
-            if path.exists() {
-                records.push_str(&fs::read_to_string(path).unwrap());
-            }
-        }
-        let records = records.lines().collect::<std::collections::HashSet<_>>();
-        assert_eq!(records.len(), 1000);
-        for id in 0..2 {
-            for n in 0..500 {
-                assert!(records.contains(format!("{id}-{n}").as_str()));
-            }
-        }
-    }
-
-    #[test]
-    fn file_filter_and_secret_fields_apply_to_events_and_spans() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("removent.log");
-        let subscriber = tracing_subscriber::registry()
-            .with(EnvFilter::new("info"))
-            .with(
-                tracing_subscriber::fmt::layer()
-                    .with_ansi(false)
-                    .fmt_fields(SafeFields)
-                    .with_writer(RollingLog::new(path.clone(), MAX_LOG_BYTES, 3).unwrap()),
-            );
-        tracing::subscriber::with_default(subscriber, || {
-            let span = tracing::info_span!("connection", auth_token = "span-secret");
-            let _entered = span.enter();
-            tracing::debug!("hidden debug detail");
-            tracing::info!(
-                password = "password-secret",
-                pin = 812941,
-                clipboard_text = "clipboard-secret",
-                port = 5900,
-                "connecting"
-            );
-            tracing::warn!("connection timed out");
-            let paths = DataPaths {
-                root: dir.path().to_path_buf(),
-            };
-            fs::write(
-                paths.settings_file(),
-                "vnc_password = \"settings-secret-without-closing-quote",
-            )
-            .unwrap();
-            crate::Settings::load(&paths).unwrap();
-        });
-        let text = fs::read_to_string(path).unwrap();
-        for secret in [
-            "span-secret",
-            "password-secret",
-            "812941",
-            "clipboard-secret",
-            "hidden debug detail",
-            "settings-secret-without-closing-quote",
-        ] {
-            assert!(!text.contains(secret), "leaked {secret}");
-        }
-        assert!(text.contains("[REDACTED]"));
-        assert!(text.contains("5900"));
-        assert!(text.contains("connection timed out"));
-        assert!(text.contains("byte_offset="));
-        assert!(!text.contains('\u{1b}'));
-    }
-
-    #[test]
-    fn oversized_events_are_bounded_valid_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = RollingLog::new(dir.path().join("removent.log"), MAX_LOG_BYTES, 3).unwrap();
-        log.make_writer()
-            .write_all("中文".repeat(MAX_EVENT_BYTES).as_bytes())
-            .unwrap();
-        let text = fs::read_to_string(&log.path).unwrap();
-        assert!(text.len() <= MAX_EVENT_BYTES);
-        assert!(text.ends_with(" [truncated]\n"));
-    }
-
-    #[test]
-    fn crash_reports_have_private_permissions_and_bounded_retention() {
-        let dir = tempfile::tempdir().unwrap();
-        let panics = dir.path().join("panics");
-        fs::create_dir(&panics).unwrap();
-        fs::write(panics.join("unrelated.txt"), "keep").unwrap();
-        for _ in 0..15 {
-            write_panic_report(&panics, "location=test\nstack\n").unwrap();
-        }
-        let reports = fs::read_dir(&panics)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("panic-"))
-            .collect::<Vec<_>>();
-        assert_eq!(reports.len(), MAX_PANIC_REPORTS);
-        #[cfg(unix)]
-        assert_eq!(
-            fs::metadata(&panics).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        #[cfg(unix)]
-        for report in reports {
-            assert_eq!(
-                report.metadata().unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        assert!(panics.join("unrelated.txt").exists());
-    }
-
-    #[test]
-    fn panic_hook_child() {
-        let Some(root) = std::env::var_os("REMOVENT_PANIC_TEST_DIR") else {
-            return;
-        };
-        let paths = DataPaths { root: root.into() };
-        install_panic_hook(&paths);
-        panic!("panic-payload-secret-must-not-be-saved");
-    }
-
-    #[test]
-    fn panic_hook_saves_stack_without_payload_in_an_isolated_process() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "logging::tests::panic_hook_child", "--nocapture"])
-            .env("REMOVENT_PANIC_TEST_DIR", dir.path())
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        let report = fs::read_dir(dir.path().join("logs/panics"))
-            .unwrap()
-            .flatten()
-            .find(|entry| entry.file_name().to_string_lossy().starts_with("panic-"))
-            .unwrap();
-        let text = fs::read_to_string(report.path()).unwrap();
-        assert!(text.contains("location="));
-        assert!(text.contains("logging::tests::panic_hook_child"));
-        assert!(!text.contains("panic-payload-secret"));
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("panic-payload-secret"));
-    }
-
-    #[test]
-    fn unavailable_log_directory_is_reported() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("file");
-        fs::write(&file, "occupied").unwrap();
-        assert!(RollingLog::new(file.join("removent.log"), MAX_LOG_BYTES, 3).is_err());
-    }
 }

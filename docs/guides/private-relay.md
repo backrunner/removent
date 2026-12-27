@@ -137,7 +137,7 @@ Native services also support signed automatic updates, disabled by default. Set
 interval is 24 hours, with an initial check after 30 seconds; installation restarts
 the process and interrupts current tunnels. Use `removent-relay check-update` for
 a manual check without installation. Local logs in `identity_dir/logs` rotate at
-8 MiB with three backups, matching the desktop client's logging policy. See the
+64 MiB with three backups (up to 256 MiB), matching the desktop client's logging policy. See the
 [update and logging settings](relay-quick-deploy.md#自动更新与手动检查).
 
 For development, `cargo build --locked --release -p removent-relay` still builds

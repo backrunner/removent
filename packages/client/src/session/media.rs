@@ -238,6 +238,7 @@ pub(super) async fn video_recv_loop(
     head_bytes[0] = removent_proto::STREAM_TYPE_VIDEO;
     let mut decoder: Option<VideoDecoder> = None;
     let mut cur_cfg = None;
+    let mut logged_cfg = None;
     let mut waiting_for_h264 = false;
     let mut catching_up = false;
     let mut last_catchup: Option<Instant> = None;
@@ -372,9 +373,24 @@ pub(super) async fn video_recv_loop(
                 feedback.backend(hdr.codec, dxva);
             }
             if initializing {
-                #[cfg(windows)]
-                tracing::info!(dxva = current.using_dxva(), "Windows video backend");
-                tracing::info!(codec = ?hdr.codec, w = hdr.width, h = hdr.height, "video decoder initialised");
+                if logged_cfg != Some(cfg) {
+                    logged_cfg = Some(cfg);
+                    #[cfg(windows)]
+                    tracing::info!(dxva = current.using_dxva(), "Windows video backend");
+                    tracing::info!(
+                        codec = ?hdr.codec,
+                        w = hdr.width,
+                        h = hdr.height,
+                        "video decoder initialised"
+                    );
+                } else {
+                    tracing::debug!(
+                        codec = ?hdr.codec,
+                        w = hdr.width,
+                        h = hdr.height,
+                        "video decoder reinitialised"
+                    );
+                }
             }
             true
         };

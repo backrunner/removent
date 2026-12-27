@@ -21,7 +21,7 @@ impl VideoEncoder {
                     self.width,
                     self.height,
                 )?);
-                tracing::info!(
+                tracing::debug!(
                     width = self.width,
                     height = self.height,
                     "Metal Lanczos scaling enabled"

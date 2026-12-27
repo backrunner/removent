@@ -146,6 +146,7 @@ impl Service {
         if status.reachable {
             return Ok(());
         }
+        crate::logging::bound_stdio_logs(&self.paths, &["removentd.out.log", "removentd.err.log"]);
         if status.managed {
             self.checked(&["kickstart", &self.target()])?;
         } else {
@@ -377,6 +378,7 @@ mod tests {
         );
         assert!(text.contains("Test &amp; &lt;New&gt;.app/removentd"));
         assert!(text.contains("/Users/a b/data/logs/removentd.err.log"));
+        assert!(text.contains("<key>Umask</key>"));
         assert!(!text.contains("@EXE@"));
         assert!(!text.contains("@DATA@"));
     }

@@ -48,6 +48,6 @@ REMOVENT_CLI=/Applications/Removent.app/Contents/MacOS/removent-cli
 
 安装版数据位于 `~/Library/Application Support/removent/userdata`，其中包含 `logs/` 日志目录。`REMOVENT_DATA_DIR` 可覆盖数据位置。
 
-桌面客户端、daemon 和客户端 CLI 分别写入 `removent.log`、`removentd.log`、`removent-cli.log`。每个文件最多 8 MiB，保留 `.log.1`–`.log.3` 三份备份；日志权限为 0600。崩溃报告在 `logs/panics/` 中单独保留最近 10 份。独立 relay 的日志位置见[中继文档](/docs/relay)。
+桌面客户端、daemon、客户端 CLI 和更新代理分别写入 `removent.log`、`removentd.log`、`removent-cli.log`、`removent-update.log`。默认每个文件最多 64 MiB，保留 `.log.1`–`.log.3` 三份备份（单组件合计最多约 256 MiB）；日志权限为 0600。崩溃报告在 `logs/panics/` 中单独保留最近 10 份。独立 relay 的日志位置见[中继文档](/docs/relay)。
 
 移除后台运行前，关闭菜单栏登录项，运行 `daemon login-off`，再运行 `daemon stop`。删除应用不会删除设备身份或设置。

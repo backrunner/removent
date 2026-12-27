@@ -136,9 +136,9 @@ Relay 主日志是 `identity_dir/logs/removent-relay.log`，默认位置如下�
 | --- | --- |
 | Linux relay | `/var/lib/removent-relay/logs/removent-relay.log` |
 | macOS relay | `~/Library/Application Support/removent-relay/data/logs/removent-relay.log` |
-| 桌面客户端、daemon、客户端 CLI | 数据目录下的 `logs/removent.log`、`logs/removentd.log`、`logs/removent-cli.log` |
+| 桌面客户端、daemon、客户端 CLI、更新代理 | 数据目录下的 `logs/removent.log`、`logs/removentd.log`、`logs/removent-cli.log`、`logs/removent-update.log` |
 
-每个文件最多 8 MiB，保留 `.log.1`–`.log.3` 三份备份，每个组件合计约 32 MiB；日志文件权限为 0600。崩溃报告另行保留最近 10 份。桌面数据目录可从托盘的**打开数据目录**进入，也可用 `REMOVENT_DATA_DIR` 覆盖。
+默认每个文件最多 64 MiB，保留 `.log.1`–`.log.3` 三份备份，每个组件合计约 256 MiB；日志文件权限为 0600。崩溃报告另行保留最近 10 份。桌面数据目录可从托盘的**打开数据目录**进入，也可用 `REMOVENT_DATA_DIR` 覆盖。
 
 `removent-relay logs --follow` 在 macOS 跟踪本地 relay 日志；Linux 的同名命令查看 systemd journal，本地轮转文件同时保留。Linux 可用 `sudo tail -F /var/lib/removent-relay/logs/removent-relay.log` 跟踪文件。
 

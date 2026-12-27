@@ -268,13 +268,25 @@ fn serve(paths: &DataPaths, bundle: &Path) -> Result<()> {
     }
     let mut pending = None;
     let mut sequence = 0u64;
+    let mut last_deferred_error: Option<String> = None;
     supervisor::heartbeat(paths, sequence)?;
     loop {
         let result =
             transaction::recover(paths, bundle).and_then(|()| check(paths, bundle, &mut pending));
-        if let Err(error) = result {
-            tracing::warn!(error=%format!("{error:#}"), "update deferred or recovered");
-            let _ = status(paths, "deferred", None, &format!("{error:#}"));
+        match result {
+            Ok(()) => {
+                last_deferred_error = None;
+            }
+            Err(error) => {
+                let detail = format!("{error:#}");
+                if last_deferred_error.as_deref() != Some(detail.as_str()) {
+                    tracing::warn!(error = %detail, "update deferred or recovered");
+                    last_deferred_error = Some(detail.clone());
+                } else {
+                    tracing::debug!(error = %detail, "update still deferred");
+                }
+                let _ = status(paths, "deferred", None, &detail);
+            }
         }
         sequence = sequence.wrapping_add(1);
         supervisor::heartbeat(paths, sequence)?;
@@ -300,9 +312,15 @@ pub fn entry() -> Result<()> {
         "Run the recovery agent as the logged-in user, never as root"
     );
     let paths = DataPaths::resolve();
-    removent_core::logging::init_logging(&paths);
+    let mode = args.get(1).and_then(|v| v.to_str());
+    if mode == Some("--status") {
+        println!("{}", serde_json::to_string_pretty(&read_status(&paths)?)?);
+        return Ok(());
+    }
+    let background = matches!(mode, Some("--supervise" | "--serve"));
+    removent_core::logging::init_component_logging(&paths, "removent-update", !background);
     removent_core::logging::install_panic_hook(&paths);
-    match args.get(1).and_then(|v| v.to_str()) {
+    match mode {
         Some("--install") => registration::install(
             &paths,
             Path::new(args.get(2).context("Missing bundle path")?),
@@ -315,10 +333,6 @@ pub fn entry() -> Result<()> {
             &paths,
             Path::new(args.get(2).context("Missing bundle path")?),
         ),
-        Some("--status") => {
-            println!("{}", serde_json::to_string_pretty(&read_status(&paths)?)?);
-            Ok(())
-        }
         _ => anyhow::bail!(
             "Usage: removent-update --install APP | --serve APP | --status | --self-test"
         ),

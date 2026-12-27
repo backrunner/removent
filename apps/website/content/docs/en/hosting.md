@@ -48,6 +48,6 @@ A background login registration cannot grant privacy access, unlock the Mac, or 
 
 The packaged app stores data in `~/Library/Application Support/removent/userdata`, including a `logs/` directory. `REMOVENT_DATA_DIR` overrides the data location.
 
-The desktop client, daemon, and client CLI write `removent.log`, `removentd.log`, and `removent-cli.log` respectively. Each file is limited to 8 MiB with three backups, `.log.1`–`.log.3`, and mode 0600. The ten most recent crash reports are retained separately in `logs/panics/`. See [the relay guide](/docs/relay) for standalone relay log locations.
+The desktop client, daemon, client CLI, and updater write `removent.log`, `removentd.log`, `removent-cli.log`, and `removent-update.log` respectively. Each file is limited to 64 MiB by default with three backups, `.log.1`–`.log.3` (up to 256 MiB per component), and mode 0600. The ten most recent crash reports are retained separately in `logs/panics/`. See [the relay guide](/docs/relay) for standalone relay log locations.
 
 Before removing background operation, disable the tray login item, run `daemon login-off`, then `daemon stop`. Removing the app does not remove device identity or settings.

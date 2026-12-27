@@ -218,7 +218,7 @@ impl EncoderSession {
             return Err(VideoError::CoreMedia(status));
         }
         s.hardware_accelerated = preferences::is_hardware(session);
-        tracing::info!(
+        tracing::debug!(
             hardware = s.hardware_accelerated,
             width,
             height,

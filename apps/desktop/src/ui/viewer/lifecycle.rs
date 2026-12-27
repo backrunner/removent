@@ -296,18 +296,20 @@ impl ViewerView {
         } else {
             self.fps_counter as f64 / seconds
         };
-        if self.surface.is_some() {
+        if self.surface.is_some() && presented.frames > 0 {
             tracing::debug!(?presented, "viewer actual presentation");
         }
         self.fps_counter = 0;
         self.last_fps_tick = Instant::now();
-        tracing::debug!(
-            fps = self.fps_shown,
-            width = self.width,
-            height = self.height,
-            frame_age_ms = self.last_frame.map(|at| at.elapsed().as_millis() as u64),
-            "viewer frame delivery"
-        );
+        if self.fps_shown > 0.0 {
+            tracing::debug!(
+                fps = self.fps_shown,
+                width = self.width,
+                height = self.height,
+                frame_age_ms = self.last_frame.map(|at| at.elapsed().as_millis() as u64),
+                "viewer frame delivery"
+            );
+        }
         self.diagnostics = self.engine.client_diagnostics(self.session_generation);
         if let Some(stats) = self.diagnostics.vnc {
             self.receive_rate =

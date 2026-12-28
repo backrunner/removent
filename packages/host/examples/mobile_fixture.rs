@@ -16,7 +16,9 @@ async fn main() -> anyhow::Result<()> {
         root: dir.path().into(),
     };
     let identity = removent_core::identity::load_or_create(&paths, "Mobile Test Computer")?;
-    let proactive = std::env::var("REMOVENT_FIXTURE_INVITATION").as_deref() == Ok("1");
+    let invitation_mode = std::env::var("REMOVENT_FIXTURE_INVITATION").unwrap_or_default();
+    let proactive = invitation_mode == "1";
+    let local_invitation = invitation_mode == "loopback";
     let mobile_host = std::env::var("REMOVENT_FIXTURE_MOBILE_HOST").as_deref() == Ok("1");
     // Optional isolated review content goes through the normal encoder/transport.
     let width: usize = std::env::var("REMOVENT_FIXTURE_WIDTH")
@@ -40,7 +42,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let invitation = if proactive {
+    let invitation = if proactive || local_invitation {
         Some(removent_core::pairing_invitation::Invitation::generate(
             &paths,
         )?)
@@ -190,13 +192,18 @@ async fn main() -> anyhow::Result<()> {
                 }
                 (touches, actions)
             };
+            let invitation = removent_core::pairing_invitation::Invitation::load(&status_paths)
+                .ok()
+                .flatten();
             let body = serde_json::json!({"relay":std::env::var("REMOVENT_FIXTURE_RELAY").as_deref() == Ok("1"), "auth_mode":auth_mode, "otp":auth.totp().unwrap().generate(now).to_string(), "pin":*status_pin.lock().unwrap(),
                 "mobile_host":mobile_host, "touches":touches, "system_actions":system_actions,
                 "pin_generation":status_generation.load(std::sync::atomic::Ordering::SeqCst),
                 "inputs":status_input.events.lock().unwrap().len(),
                 "typed_text":typed_text,
                 "keys":keys,
-                "clipboard":status_clip.read().unwrap_or_default(), "invitation":removent_core::pairing_invitation::Invitation::load(&status_paths).ok().flatten().map(|i| i.code().expose().to_owned())})
+                "clipboard":status_clip.read().unwrap_or_default(),
+                "local_advertisement":invitation.as_ref().filter(|_| local_invitation).map(|i| i.advertisement()),
+                "invitation":invitation.map(|i| i.code().expose().to_owned())})
             .to_string();
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

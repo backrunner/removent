@@ -11,7 +11,9 @@ uses the username and login password of the account running Removent on the Mac;
 the controller first verifies the host certificate. System account and access password prompts
 offer an opt-in Keychain switch. Credentials are saved only after a successful session and
 reused automatically for the same local identity, verified host certificate and authentication
-method. Edit a saved connection to update or remove them; cancelling the form does not save.
+method. Edit a saved connection to update or remove them. Cancelling the form
+discards the edits. If **Save changes on connect** is off, the app asks before
+applying any separate Keychain edits. Unchanged credentials are left alone.
 Failed authentication preserves the stored credentials and asks you to edit the connection.
 OTP and pairing codes are never remembered. Native credentials stay separate from relay access
 passwords, bookmarks and iCloud data. Policy and OTP setup live in
@@ -26,16 +28,43 @@ pinning, relay routing, adaptive video receive, touch/mouse and keyboard input,
 text clipboard, optional Opus playback, saved connections in Keychain, Bonjour
 discovery without subnet or port scans, one quick resume, and explicit foreground/background session state.
 
-Nearby computers already saved with the same protocol and port are hidden using the IP addresses and hostname advertised by Bonjour; removing a bookmark restores any still-advertised computer. Unadvertised servers can be added manually.
+Search saved and nearby computers by name, address, port, protocol or relay address.
+The list hides Bonjour devices that match a saved protocol, port and advertised
+address or hostname. Removing a bookmark restores any still-advertised computer.
+Tap a saved row to connect. Use its menu, a long press or a swipe to edit or
+delete it. Otherwise identical RDP and VNC rows show the account so the user
+can tell them apart. Usernames are excluded from search. The deletion prompt
+identifies the selected account when needed and explains the effect on other
+devices for an account linked to iCloud. If the connection changes while the
+prompt is open, review it again before deleting.
+
+The address field accepts a hostname, an IP address, `host:port`,
+`[IPv6]:port` or a native `removent://` address. A bare IPv6 address uses the
+separate port field. When an address includes its own port or an invitation
+code, the form skips the separate port. Errors appear beside the affected field.
+Adding an existing destination and account preserves the saved configuration and
+password. Choose **Edit saved connection** to update them or **Connect once**
+to use the new form for this session.
 
 Requires iOS/iPadOS 26 or newer and Xcode 26 or newer (validated with Xcode 27).
 Controls use native Liquid Glass directly. The connection forms support Dynamic
-Type and iPad sheets; the
-session's floating keyboard controls use one glass surface with 44-point targets.
+Type and iPad sheets. The floating keyboard controls use one glass surface with
+44-point targets.
 Session chrome caps text scaling at XXXL so controls stay above the landscape
 keyboard; forms and sheets retain full Dynamic Type, and key labels fit their rows.
 Connected sessions show the desktop behind floating controls, which fade after
-four idle seconds. Use the corner button to reveal them. Controls stay visible while typing or using a session action. Both orientations initially fit the entire desktop. Pinch to zoom, or choose Fit to screen in Session actions to reset. In Direct touch, tap a target or slide one finger to pan the zoomed picture. In Trackpad, slide to move the pointer and tap anywhere to click at its position. Three fingers pan the zoomed picture in either mode. A two-finger tap right-clicks, a two-finger swipe scrolls the computer, and a long press followed by movement drags. Choose the input mode in Settings or Session actions.
+four idle seconds. Tap the up chevron to hide them and the down chevron to
+reveal them. The ellipsis opens **Session actions**. Controls stay visible
+while typing or using an action.
+
+Choose the input mode and open **Touch gestures** in Settings or Session
+actions. Both orientations initially fit the entire desktop. Pinch to zoom, or
+choose **Fit to screen** in Session actions to reset. In Direct touch, tap a
+target or slide one finger to pan the zoomed picture. In Trackpad, slide to
+move the pointer and tap anywhere to click at its position. Three fingers pan
+the zoomed picture in either mode. A two-finger tap right-clicks, a two-finger
+swipe scrolls the computer, and a long press followed by movement drags.
+
 Opening the keyboard keeps the current picture scale and brings the last clicked point into the space above the shortcut row. When no field has been clicked, the fitted desktop stays entirely visible so an already-focused field can be found. A manually zoomed view keeps its center. The desktop can still be panned at its fitted scale while typing. Closing the keyboard restores the previous view center. The viewport updates with the current window size, including during rotation or folding.
 The session uses the system keyboard. Ordinary characters go directly to the
 computer, and input methods such as Pinyin forward text when it is committed.
@@ -46,8 +75,13 @@ See the [full-screen and direct-input validation](../../docs/validation/mobile-s
 for simulator evidence and remaining device checks.
 Editing a saved connection keeps its Keychain password unless explicitly
 replaced. Changing the computer or account requires entering the password again.
+After a failed connection, choose **Reconnect** to retry or **Edit connection**
+to correct the destination. Editing a temporary attempt keeps saving off and
+clears passwords and temporary codes. A saved connection opens its own record
+even if another computer has the same name. Known network and VNC errors have
+recovery advice and expandable technical details.
 
-Generate or refresh the Xcode project after changing `project.yml`:
+Regenerate the Xcode project after changing `project.yml` or adding Swift files.
 
 ```sh
 xcodegen generate --spec apps/mobile/project.yml
@@ -64,7 +98,7 @@ Then open `apps/mobile/RemoventMobile.xcodeproj` in Xcode. The Rust library is
 generated into `apps/mobile/Libraries/` and is intentionally ignored by Git; a
 clean checkout rebuilds it through the Xcode pre-build script.
 
-The synthetic loopback host used by the RVP UI test is opt-in:
+The synthetic loopback host used by the RVP UI test is opt-in.
 
 ```sh
 cargo run -p removent-host --example mobile_fixture
@@ -74,23 +108,31 @@ xcodebuild -project apps/mobile/RemoventMobile.xcodeproj -scheme RemoventMobile 
   -parallel-testing-enabled NO -collect-test-diagnostics never test
 ```
 
-The RVP acceptance test proves the mobile app receives real decoded frames and
-that touch/keyboard input reaches the fixture. It does not prove performance on
-a physical device or WAN quality. The VNC/RDP client engines remain the same
-Rust implementations exercised by the desktop interop suites; a live RDP
-server is required for mobile RDP acceptance. Run each fixture in a separate
-terminal. By default both listen only on loopback; `REMOVENT_FIXTURE_INVITATION=1` makes the
-RVP fixture advertise a one-time code over Bonjour and listen on IPv4 interfaces. The VNC fixture exercises raw RFB frames
-and records input without controlling the computer. The RVP test additionally
-types through the software keyboard and reconnects after backgrounding.
+Run each fixture in a separate terminal. RVP and VNC listen on loopback by
+default. The RVP test checks decoded frames, touch, software keyboard input and
+reconnection after backgrounding. VNC uses raw RFB frames and records input
+without controlling the computer. Set `REMOVENT_FIXTURE_INVITATION=loopback`
+for the one-time code test with local-only Bonjour registration. The separate
+`REMOVENT_FIXTURE_INVITATION=1` mode advertises over the LAN and listens on
+IPv4 interfaces.
+
+For `testRDPVideoAndInput`, start the one-shot loopback RDP server immediately
+before running that test. It serves synthetic frames, uses an ephemeral
+self-signed certificate, and checks that the client sends Esc. It stops after
+one session or three minutes.
+
+```sh
+cargo test --locked -p removent-client --test rdp_interop -- mobile_rdp_fixture --ignored --exact --nocapture
+```
+
 Set `REMOVENT_FIXTURE_MOBILE_HOST=1` and `REMOVENT_FIXTURE_AUTH=otp` to run
 `testUnattendedAuthenticationVideoAndInput` with native multi-touch. The fixture
 records touch coordinates, contact counts and system actions.
 
 The suite also captures portrait, landscape, Chinese, and maximum Dynamic Type
 layouts. Repeat on an iPad simulator with dark appearance for tablet coverage.
-The review and remaining validation limits are in
-[`docs/validation/mobile-review-2026-09-30.md`](../../docs/validation/mobile-review-2026-09-30.md).
+See the [iOS interaction review](../../docs/validation/mobile-ui-2026-12-28.md)
+for test coverage, local fixtures and remaining device checks.
 
 The app requests Local Network access for Bonjour discovery and uses the mobile
 Keychain access group declared in `RemoventMobile.entitlements`. It does not
@@ -99,9 +141,12 @@ store passwords in `connections.json`.
 Saved connections can sync with the macOS app through the same user's private
 CloudKit database after both builds are provisioned for
 `iCloud.com.alkinum.removent`. Enable Settings → iCloud → Sync saved connections.
-Passwords and pairing remain local; imported credentialed connections open their
-form for review. Builds without CloudKit provisioning show an explicit configuration
-status and retain local functionality. Setup, conflict handling and remaining live
+Passwords and pairing remain local. Imported connections that require credentials
+open their form for review. Sync status and recovery instructions appear separately.
+If one side of a conflict is a deletion, the app identifies the affected copy and
+asks for confirmation. A choice applies only to the two versions displayed.
+Builds without CloudKit provisioning keep local connections available and hide
+the ineffective **Sync now** action. Setup, conflict handling and remaining live
 acceptance are documented in [`docs/architecture/cloudkit-sync-design.md`](../../docs/architecture/cloudkit-sync-design.md).
 
 The Rust build script currently produces arm64 libraries for physical devices and

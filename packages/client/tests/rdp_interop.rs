@@ -113,7 +113,17 @@ impl TestServer {
             domain: None,
         }));
         let task = tokio::task::spawn_local(async move {
-            let (stream, _) = listener.accept().await?;
+            // Local HTTP availability checks can reach the ephemeral port before
+            // the UI has filled the form. Reserve the single session for RDP.
+            let stream = loop {
+                let (stream, _) = listener.accept().await?;
+                let mut version = [0];
+                if let Ok(Ok(1)) = timeout(Duration::from_secs(2), stream.peek(&mut version)).await
+                    && version == [3]
+                {
+                    break stream;
+                }
+            };
             server.run_connection(stream).await
         });
         Self {
@@ -299,6 +309,59 @@ async fn nla_frames_input_and_disconnect() {
     tokio::task::LocalSet::new()
         .run_until(verify_session(true))
         .await;
+}
+
+/// One-shot loopback peer for the iOS UI test. No desktop is captured and the
+/// status endpoint only exposes the ephemeral RDP port and completed Esc presses.
+#[tokio::test]
+#[ignore = "run alongside RemoventMobileUITests/ConnectionTests/testRDPVideoAndInput"]
+async fn mobile_rdp_fixture() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let local = tokio::task::LocalSet::new();
+    timeout(Duration::from_secs(180), local.run_until(async {
+        let mut server = TestServer::start(true).await;
+        let status = tokio::net::TcpListener::bind("127.0.0.1:3393").await?;
+        let mut frames = tokio::time::interval(Duration::from_millis(100));
+        frames.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut escapes = 0;
+        let mut shade = 0u8;
+        println!("Synthetic RDP ready on loopback");
+        loop {
+            tokio::select! {
+                _ = frames.tick() => {
+                    shade = shade.wrapping_add(3);
+                    let _ = server.display.try_send(DisplayUpdate::Bitmap(BitmapUpdate {
+                        x: 0, y: 0,
+                        width: NonZeroU16::new(32).unwrap(), height: NonZeroU16::new(16).unwrap(),
+                        format: PixelFormat::BgrA32,
+                        data: [170, shade, 45, 255].repeat(32 * 16).into(),
+                        stride: NonZeroUsize::new(128).unwrap(),
+                    }));
+                }
+                input = server.inputs.recv() => match input {
+                    Some(Input::Key(KeyboardEvent::Released { code: 1, extended: false })) => escapes += 1,
+                    Some(_) => {}
+                    None => break,
+                },
+                connection = status.accept() => {
+                    let (mut stream, _) = connection?;
+                    let body = serde_json::json!({"rdp":escapes, "port":server.addr.port()}).to_string();
+                    tokio::spawn(async move {
+                        let mut request = [0; 1024];
+                        if let Ok(Ok(1..)) = timeout(Duration::from_secs(2), stream.read(&mut request)).await {
+                            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                            let _ = stream.write_all(response.as_bytes()).await;
+                        }
+                    });
+                }
+            }
+        }
+        if escapes == 0 {
+            (&mut server.task).await??;
+            anyhow::bail!("no Esc key received from the mobile client");
+        }
+        Ok(())
+    })).await?
 }
 
 #[tokio::test]

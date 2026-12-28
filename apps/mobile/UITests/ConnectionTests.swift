@@ -1,4 +1,10 @@
 import XCTest
+import dnssd
+
+/// Accessibility can return 43.99999999999994 after converting a 44 pt frame to screen coordinates.
+func assertMinimumTouchLength(_ length: CGFloat, file: StaticString = #filePath, line: UInt = #line) {
+    XCTAssertGreaterThanOrEqual(length, 44 - 0.000001, file: file, line: line)
+}
 
 @MainActor
 final class ConnectionTests: XCTestCase {
@@ -25,7 +31,12 @@ final class ConnectionTests: XCTestCase {
         capture(app, "Relay SNI with optional certificate verification")
         verify.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
         XCTAssertEqual(verify.value as? String, "0")
-        XCTAssertTrue(app.staticTexts["The connection is encrypted, but the relay's identity is not verified."].exists)
+        let warning = app.staticTexts["relayVerificationWarning"]
+        XCTAssertTrue(warning.waitForExistence(timeout: 4))
+        XCTAssertEqual(warning.label, "The connection is encrypted, but the relay's identity is not verified.")
+        XCTAssertGreaterThanOrEqual(warning.frame.minY, verify.frame.maxY)
+        XCTAssertLessThanOrEqual(warning.frame.maxY, app.buttons["connectButton"].frame.minY)
+        capture(app, "Relay verification warning above connect")
         XCTAssertFalse(app.buttons["Advanced: certificate fingerprints"].exists)
         let password = app.secureTextFields["connectionPassword"]
         for _ in 0..<4 where !password.isHittable { app.swipeUp() }
@@ -110,10 +121,28 @@ final class ConnectionTests: XCTestCase {
 
     func testConnectByInvitationCodeVideoInputAndRememberedReconnect() async throws {
         let url = URL(string: "http://127.0.0.1:48690")!
-        let (data, _) = try await URLSession.shared.data(from: url)
-        let initial = try JSONSerialization.jsonObject(with: data) as! [String:Any]
-        let code = try XCTUnwrap(initial["invitation"] as? String)
+        guard let (data, _) = try? await URLSession.shared.data(from: url),
+              let initial = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let code = initial["invitation"] as? String else {
+            throw XCTSkip("Start a fresh fixture with REMOVENT_FIXTURE_INVITATION=loopback")
+        }
+        continueAfterFailure = false
         XCTAssertEqual(code.count, 12)
+        var registration: DNSServiceRef?
+        defer { if let registration { DNSServiceRefDeallocate(registration) } }
+        if let advertisement = initial["local_advertisement"] as? [String: Any] {
+            // Exercise the production Bonjour lookup without opening a LAN listener.
+            // Only the public locator and expiration belong in the TXT record.
+            let locator = try XCTUnwrap(advertisement["locator"] as? String)
+            let expires = try XCTUnwrap(advertisement["expires_at_unix"] as? Int)
+            let record = NetService.data(fromTXTRecord: ["pair": Data(locator.utf8), "pair-exp": Data(String(expires).utf8)])
+            let result = record.withUnsafeBytes { bytes in
+                DNSServiceRegister(&registration, 0, kDNSServiceInterfaceIndexLocalOnly, "Mobile Test Computer",
+                                   "_removent._udp", "local.", "localhost.", UInt16(48689).bigEndian,
+                                   UInt16(bytes.count), bytes.baseAddress, nil, nil)
+            }
+            XCTAssertEqual(Int(result), kDNSServiceErr_NoError)
+        }
         let app = XCUIApplication()
         app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch(); app.buttons["addConnection"].tap()
@@ -144,11 +173,12 @@ final class ConnectionTests: XCTestCase {
         await fulfillment(of: [expectation(for: connected, evaluatedWith: status)], timeout: 20)
         XCTAssertFalse(app.textFields["pairingPIN"].exists, "Remembered controller must automatically recover without re-pairing")
         app.buttons["disconnectButton"].tap()
-        XCTAssertTrue(app.buttons["addConnection"].waitForExistence(timeout: 5))
-        XCTAssertFalse(app.staticTexts[code].exists, "One-time code must not appear as a saved destination")
-        let destination = app.staticTexts.matching(NSPredicate(format: "label ENDSWITH %@", ":48689")).firstMatch
+        XCTAssertTrue(app.buttons["addConnection"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        let destination = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'savedConnection-'")).firstMatch
         XCTAssertTrue(destination.waitForExistence(timeout: 5), "Remembering the computer must save its resolved address")
-        app.buttons.containing(.staticText, identifier: destination.label).firstMatch.tap()
+        XCTAssertTrue(destination.label.contains(":48689"))
+        XCTAssertFalse(destination.label.contains(code), "One-time code must not appear as a saved destination")
+        destination.tap()
         await fulfillment(of: [expectation(for: connected, evaluatedWith: status)], timeout: 20)
         XCTAssertFalse(app.textFields["pairingPIN"].exists)
         app.buttons["disconnectButton"].tap()
@@ -158,31 +188,44 @@ final class ConnectionTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch(); app.buttons["Settings"].tap()
-        app.buttons["cloudSettings"].tap()
+        let settings = app.buttons["cloudSettings"]
+        for _ in 0..<4 where !settings.isHittable { app.swipeUp() }
+        settings.tap()
         let toggle = app.switches["cloudSyncToggle"]
         for _ in 0..<4 where !toggle.isHittable { app.swipeUp() }
         XCTAssertTrue(toggle.waitForExistence(timeout: 5))
         if toggle.value as? String == "1" { toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap() }
         toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "cloudSyncStatus", "iCloud is unavailable in this build")).firstMatch.waitForExistence(timeout: 8))
+        func status(_ value: String) -> XCUIElement {
+            // LabeledContent exposes the combined "Status, <value>" to VoiceOver.
+            app.staticTexts.matching(NSPredicate(format: "identifier == %@ AND label ENDSWITH %@", "cloudSyncStatus", value)).firstMatch
+        }
+        XCTAssertTrue(status("Unavailable").waitForExistence(timeout: 8))
+        let detail = app.staticTexts["cloudSyncDetail"]
+        XCTAssertTrue(detail.label.contains("iCloud is unavailable in this build"))
+        XCTAssertTrue(detail.isHittable)
+        XCTAssertFalse(app.buttons["cloudSyncNow"].exists)
         let capture = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         capture.name = "iCloud settings with configuration status"; capture.lifetime = .keepAlways; add(capture)
         toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "cloudSyncStatus", "Off")).firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(status("Off").waitForExistence(timeout: 5))
+        XCTAssertFalse(detail.exists)
         app.navigationBars["iCloud"].buttons.element(boundBy: 0).tap()
         app.buttons["Done"].tap()
         XCTAssertTrue(app.buttons["addConnection"].waitForExistence(timeout: 5))
     }
 
-    func testVNCVideoAndInput() async throws { try await compatibility("VNC", port:"5901") }
+    func testVNCVideoAndInput() async throws { try await compatibility("VNC") }
+    func testRDPVideoAndInput() async throws { try await compatibility("RDP") }
 
-    private func compatibility(_ proto:String, port:String) async throws {
-        let url = URL(string:"http://127.0.0.1:3392")!
+    private func compatibility(_ proto: String) async throws {
+        let url = URL(string: proto == "RDP" ? "http://127.0.0.1:3393" : "http://127.0.0.1:3392")!
         guard let (data,_) = try? await URLSession.shared.data(from:url),
-            let initial = try JSONSerialization.jsonObject(with:data) as? [String:Any] else {
+            let initial = try JSONSerialization.jsonObject(with:data) as? [String:Any],
+            let before = initial[proto.lowercased()] as? Int else {
             throw XCTSkip("Synthetic compatibility fixtures are not running")
         }
-        let before = initial[proto.lowercased()] as? Int ?? 0
+        let port = proto == "RDP" ? try String(XCTUnwrap(initial["port"] as? Int)) : "5901"
         let app = XCUIApplication()
         app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
@@ -197,16 +240,30 @@ final class ConnectionTests: XCTestCase {
         portField.typeText(String(repeating:XCUIKeyboardKey.delete.rawValue,count:4)+port)
         XCTAssertEqual(portField.value as? String, port)
         if proto == "RDP" {
-            app.textFields["Username"].tap(); app.textFields["Username"].typeText("testuser")
-            app.secureTextFields["Password"].tap(); app.secureTextFields["Password"].typeText("test-password")
             app.buttons["dismissKeyboard"].tap()
-            app.swipeUp(); app.switches["allowUntrustedCertificate"].coordinate(withNormalizedOffset:CGVector(dx:0.9,dy:0.5)).tap()
-            XCTAssertEqual(app.switches["allowUntrustedCertificate"].value as? String,"1")
+            let username = app.textFields["connectionUsername"]
+            for _ in 0..<4 where !username.isHittable { app.swipeUp() }
+            username.tap()
+            username.typeText("testuser\n")
+            app.secureTextFields["connectionPassword"].typeText("test-password")
+            app.buttons["dismissKeyboard"].tap()
+            let allow = app.switches["allowUntrustedCertificate"]
+            for _ in 0..<4 where !allow.isHittable { app.swipeUp() }
+            XCTAssertEqual(allow.value as? String, "0")
+            // The loopback-only fixture creates a new self-signed certificate on every run.
+            allow.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
+            XCTAssertEqual(allow.value as? String, "1")
         }
         if app.buttons["dismissKeyboard"].exists { app.buttons["dismissKeyboard"].tap() }
         app.buttons["connectButton"].tap()
         let status = app.staticTexts["sessionStatus"]
         await fulfillment(of:[expectation(for:NSPredicate(format:"label == %@","Connected"),evaluatedWith:status)],timeout:35)
+        if proto == "RDP" {
+            // System AutoFill has its own language and may offer to save the
+            // synthetic login. Never store test credentials in Passwords.
+            let later = app.buttons.matching(NSPredicate(format: "label IN %@", ["Not Now", "以后"])).firstMatch
+            if later.waitForExistence(timeout: 1) { later.tap() }
+        }
         let canvas = app.otherElements["remoteCanvas"]
         await fulfillment(of:[expectation(for:NSPredicate { _,_ in (Int(canvas.value as? String ?? "0") ?? 0)>3 },evaluatedWith:canvas)],timeout:15)
         if proto == "VNC" {
@@ -242,9 +299,15 @@ final class ConnectionTests: XCTestCase {
             if UIDevice.current.userInterfaceIdiom == .pad {
                 let target = canvas.images["remotePicture"].coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5))
                 target.hover()
+                let (startData, _) = try await URLSession.shared.data(from: url)
+                let start = try XCTUnwrap(JSONSerialization.jsonObject(with: startData) as? [String: Any])
                 target.scroll(byDeltaX: 0, deltaY: 70)
-                let scrolled = try await pointerEvents()
-                let wheel = try XCTUnwrap(scrolled.last(where: { $0[0] & 24 != 0 }))
+                let (endData, _) = try await URLSession.shared.data(from: url)
+                let end = try XCTUnwrap(JSONSerialization.jsonObject(with: endData) as? [String: Any])
+                let newCount = try XCTUnwrap(end["vnc"] as? Int) - XCTUnwrap(start["vnc"] as? Int)
+                let scrolled = try XCTUnwrap(end["pointers"] as? [[Int]])
+                // The fixture can outlive a test run and retains a rolling history.
+                let wheel = try XCTUnwrap(scrolled.suffix(max(0, newCount)).last(where: { $0[0] & 24 != 0 }))
                 XCTAssertEqual(wheel[1], 256, accuracy: 3)
                 XCTAssertEqual(wheel[2], 180, accuracy: 3)
             }
@@ -330,10 +393,15 @@ final class ConnectionTests: XCTestCase {
         app.buttons["Esc"].tap()
         let screenshot = XCTAttachment(screenshot:XCUIScreen.main.screenshot()); screenshot.name = "\(proto) mobile connected"
         screenshot.lifetime = .keepAlways; add(screenshot)
-        try await Task.sleep(for:.milliseconds(300))
-        let (finalData,_) = try await URLSession.shared.data(from:url)
-        let final = try JSONSerialization.jsonObject(with:finalData) as! [String:Any]
-        XCTAssertGreaterThan(final[proto.lowercased()] as? Int ?? 0,before)
+        let deadline = ContinuousClock.now + .seconds(3)
+        var delivered = before
+        while delivered == before && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+            let (data, _) = try await URLSession.shared.data(from: url)
+            let counters = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            delivered = try XCTUnwrap(counters[proto.lowercased()] as? Int)
+        }
+        XCTAssertGreaterThan(delivered, before)
         showControls(app)
         app.buttons["disconnectButton"].tap()
     }
@@ -391,8 +459,82 @@ final class ConnectionTests: XCTestCase {
         XCTAssertTrue(saved.label.contains("[2001:db8::42]:48688"))
         saved.swipeLeft()
         app.buttons["Delete"].tap()
+        XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 3))
+        app.alerts.buttons["Cancel"].tap()
+        XCTAssertTrue(saved.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        let actions = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'bookmarkActions-'")).firstMatch
+        assertMinimumTouchLength(actions.frame.width)
+        actions.tap()
+        app.buttons["Delete"].tap()
+        app.alerts.buttons["Delete"].tap()
         XCTAssertTrue(saved.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.buttons["emptyAddConnection"].isHittable)
+    }
+
+    func testSessionControlsNavigationAndClipboardDoNotClickTheDesktop() async throws {
+        let url = URL(string: "http://127.0.0.1:48690")!
+        func fixture() async throws -> [String: Any] {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+        guard let initial = try? await fixture(), initial["auth_mode"] as? String == "none",
+              initial["mobile_host"] as? Bool != true else {
+            throw XCTSkip("Start the desktop mobile_fixture with REMOVENT_FIXTURE_AUTH=none")
+        }
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--ui-testing-fresh", "-AppleLanguages", "(en)", "-AppleLocale", "en_US",
+                               "-touchMode", "direct", "-clipboardEnabled", "YES"]
+        app.launch()
+        app.buttons["addConnection"].tap()
+        let host = app.textFields["connectionHost"]
+        host.tap()
+        host.typeText("127.0.0.1:48689")
+        app.buttons["connectButton"].tap()
+        let trust = app.buttons["Trust and connect"]
+        XCTAssertTrue(trust.waitForExistence(timeout: 8))
+        trust.tap()
+        let status = app.staticTexts["sessionStatus"]
+        XCTAssertTrue(status.wait(for: \.label, toEqual: "Connected", timeout: 15))
+        let before = try await fixture()
+        let hide = app.buttons["hideSessionControls"]
+        let reveal = app.buttons["showSessionControls"]
+        assertMinimumTouchLength(hide.frame.width)
+        assertMinimumTouchLength(hide.frame.height)
+        hide.tap()
+        XCTAssertTrue(reveal.waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["remoteKeyboard"].isHittable)
+        capture(app, "Manually hidden session controls")
+        reveal.tap()
+        app.buttons["sessionMenu"].tap()
+        app.buttons["Touch gestures"].tap()
+        XCTAssertTrue(app.staticTexts["Tap the target"].waitForExistence(timeout: 5))
+        app.navigationBars["Touch gestures"].buttons.element(boundBy: 0).tap()
+        let list = app.collectionViews["sessionActionsList"]
+        XCTAssertTrue(list.waitForExistence(timeout: 5))
+        let clipboard = app.buttons["Clipboard"]
+        for _ in 0..<4 where !clipboard.isHittable { list.swipeUp() }
+        clipboard.tap()
+        let editor = app.textViews["Clipboard text"]
+        let send = app.buttons["Send text"]
+        XCTAssertFalse(send.isEnabled)
+        editor.tap()
+        let marker = "removent-" + UUID().uuidString.prefix(8).lowercased()
+        editor.typeText(marker)
+        XCTAssertTrue(send.isEnabled)
+        capture(app, "Clipboard editor with keyboard")
+        send.tap()
+        XCTAssertTrue(editor.waitForNonExistence(timeout: 5))
+        var result = try await fixture()
+        for _ in 0..<20 where result["clipboard"] as? String != marker {
+            try await Task.sleep(for: .milliseconds(100))
+            result = try await fixture()
+        }
+        XCTAssertTrue(result["clipboard"] as? String == marker, "The fixture should receive the submitted text")
+        XCTAssertEqual(result["inputs"] as? Int, before["inputs"] as? Int, "Local controls must not inject remote input")
+        showControls(app)
+        app.buttons["disconnectButton"].tap()
+        XCTAssertTrue(app.otherElements["remoteCanvas"].waitForNonExistence(timeout: 5))
     }
 
     func testRVPVideoAndInput() async throws {
@@ -448,10 +590,21 @@ final class ConnectionTests: XCTestCase {
         let pinField = app.textFields["pairingPIN"]
         if initial["auth_mode"] as? String == "pairing_code" {
             XCTAssertTrue(pinField.waitForExistence(timeout:12))
+            let submit = app.buttons["pairingConnect"]
+            let keyboard = app.keyboards.firstMatch
+            XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+            XCTAssertTrue(pinField.isHittable)
+            XCTAssertLessThanOrEqual(pinField.frame.maxY, submit.frame.minY)
+            XCTAssertLessThanOrEqual(submit.frame.maxY, keyboard.frame.minY)
+            XCTAssertFalse(submit.isEnabled)
+            capture(app, "Pairing before entering a code")
             let (data,_) = try await URLSession.shared.data(from:url)
             let status = try JSONSerialization.jsonObject(with:data) as! [String:Any]
             let pin = try XCTUnwrap(status["pin"] as? String)
-            XCTAssertEqual(pin.count,6); pinField.tap(); pinField.typeText(pin); app.buttons["Connect"].tap()
+            XCTAssertEqual(pin.count, 6)
+            pinField.typeText(pin)
+            XCTAssertTrue(submit.isHittable)
+            submit.tap()
         }
         let status = app.staticTexts["sessionStatus"]
         let connected = NSPredicate(format:"label == %@", "Connected")
@@ -501,8 +654,8 @@ final class ConnectionTests: XCTestCase {
         XCTAssertLessThan(app.buttons["remoteKeyboard"].frame.width, 80, "Keyboard accessibility target must cover its own button")
         XCTAssertGreaterThan(app.buttons["remoteKeyboard"].frame.minX, app.frame.midX, "Keyboard toggle must be placed on the right side")
         let fn = app.buttons["remoteFnKeys"]
-        XCTAssertGreaterThanOrEqual(fn.frame.width, 44)
-        XCTAssertGreaterThanOrEqual(fn.frame.height, 44)
+        assertMinimumTouchLength(fn.frame.width)
+        assertMinimumTouchLength(fn.frame.height)
         fn.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.08)).tap()
         XCTAssertTrue(app.buttons["F1"].waitForExistence(timeout: 5))
         app.buttons["F1"].tap()
@@ -558,7 +711,7 @@ final class ConnectionTests: XCTestCase {
         self.capture(app, "Session actions after keyboard focus released")
         XCTAssertTrue(gestureAction.isHittable, "The menu must stay usable past the fade timeout while the keyboard was shown")
         gestureAction.tap()
-        XCTAssertTrue(app.staticTexts["Click"].waitForExistence(timeout: 5), "Choosing gestures must present its sheet after the actions sheet closes")
+        XCTAssertTrue(app.staticTexts["Click"].waitForExistence(timeout: 5), "The gesture guide opens within session actions")
         XCTAssertTrue(app.buttons["Done"].waitForExistence(timeout: 5))
         XCTAssertTrue(systemKeyboard.waitForNonExistence(timeout: 5))
         XCUIDevice.shared.press(.home)
@@ -683,7 +836,7 @@ final class ConnectionTests: XCTestCase {
         XCTAssertEqual(picture.frame, fittedFrame)
         showControls(app)
         let home = app.buttons["mobileAction_home"]
-        XCTAssertGreaterThanOrEqual(home.frame.height, 44)
+        assertMinimumTouchLength(home.frame.height)
         home.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.1)).tap()
         let (gestureData, _) = try await URLSession.shared.data(from: statusURL)
         let result = try XCTUnwrap(JSONSerialization.jsonObject(with: gestureData) as? [String: Any])
@@ -755,7 +908,7 @@ final class ConnectionTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Nearby computers"].isHittable)
         let add = app.buttons["emptyAddConnection"]
         XCTAssertTrue(add.isHittable)
-        XCTAssertGreaterThanOrEqual(add.frame.height, 44)
+        assertMinimumTouchLength(add.frame.height)
         app.buttons["Settings"].tap()
         capture(app, "Settings portrait")
         openConnectionAfterSettings(app, doneTitle: "Done")
@@ -777,7 +930,12 @@ final class ConnectionTests: XCTestCase {
         app.buttons["Cancel"].tap()
         app.buttons["Settings"].tap()
         let inputMode = app.buttons["touchModePicker"]
-        for _ in 0..<4 where !inputMode.isHittable { app.swipeUp() }
+        // A few pixels of the row at the edge can be "hittable" while the tap lands outside the sheet.
+        for _ in 0..<5 {
+            if inputMode.isHittable, inputMode.frame.maxY < app.frame.maxY - 16 { break }
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -140)))
+        }
         XCTAssertTrue(inputMode.isHittable)
         inputMode.tap()
         app.buttons["Direct touch"].tap()
@@ -833,9 +991,9 @@ final class ConnectionTests: XCTestCase {
             XCTAssertTrue(dismiss.isHittable)
             let connectFrame = connect.frame
             let dismissFrame = dismiss.frame
-            XCTAssertGreaterThanOrEqual(connectFrame.height, 44)
-            XCTAssertGreaterThanOrEqual(dismissFrame.width, 44)
-            XCTAssertGreaterThanOrEqual(dismissFrame.height, 44)
+            assertMinimumTouchLength(connectFrame.height)
+            assertMinimumTouchLength(dismissFrame.width)
+            assertMinimumTouchLength(dismissFrame.height)
             XCTAssertEqual(connectFrame.midY, dismissFrame.midY, accuracy: 4, "Connect and dismiss buttons must align on one row")
             XCTAssertTrue(connectFrame.intersection(dismissFrame).isEmpty, "Dismiss button must not overlap Connect button")
             XCTAssertLessThan(connectFrame.maxX, dismissFrame.minX, "Dismiss button must sit to the right of Connect")

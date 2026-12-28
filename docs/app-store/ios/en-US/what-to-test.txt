@@ -1,1 +1,5 @@
-Pair with a nearby Removent host, compare direct touch and trackpad, and rotate while typing. With Text clipboard enabled, copy a harmless test phrase on each side and check it arrives on the other. Disable the setting, reconnect, and repeat. Try saving and reopening a connection, foreground recovery, and optional audio or iCloud sync if available. Include your device, OS, protocol, and steps in feedback. Omit credentials and private screen content.
+Save a computer, find it by name or address, then enter the same address and account in Add connection. Turn on “Save on connect” and tap Connect. Choose “Connect once” and check that the saved name and settings stay the same. If a connection fails, choose “Edit connection” and correct the address or port.
+
+During a session, hide and show the controls, switch between direct touch and trackpad, and rotate the device with the keyboard open. On iPad, try dismissing a sign-in form by tapping outside it.
+
+Please include your device, OS version, protocol and steps to reproduce any issue. Leave out credentials and private screen content.

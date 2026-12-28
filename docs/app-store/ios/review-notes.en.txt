@@ -1,11 +1,11 @@
-Removent 0.2.1 (3), com.alkinum.removent.mobile
+Removent 0.2.1 (4), com.alkinum.removent.mobile
 Removent is a free iPhone and iPad controller for computers the user owns or has permission to use. It mirrors the computer's desktop, including applications already running there. The app has no Removent account, paid content or in-app purchases.
 
 Try the native connection on a local network
 1. On an Apple Silicon Mac running macOS 26 or later, download the stable desktop host from https://removent.pwp.sh/download/. Open Removent, enable sharing and grant the requested Screen Recording and Accessibility permissions. Keep the Mac awake and signed in. Open a document containing sample text.
-2. On the host, choose Settings > Security > Pairing code as the authentication method. On the iPhone or iPad, allow Local Network access. With both devices on the same network, select the Mac under Nearby computers. Alternatively, tap +, choose Removent, and enter the Mac's LAN address and host port (default 48688). Leave Save connection enabled, then tap Connect.
+2. On the host, choose Settings > Security > Pairing code as the authentication method. On the iPhone or iPad, allow Local Network access. With both devices on the same network, select the Mac under Nearby computers. Alternatively, tap +, choose Removent, and enter the Mac's LAN address and host port (default 48688). Turn on Save on connect, then tap Connect.
 3. Compare the computer identity, tap Trust and connect, and enter the six-digit PIN displayed on the Mac. If the host displays an incoming control request, approve it on the Mac.
-4. Tap a target in the document. Use the top-right button to reveal the controls, open the keyboard and type. Rotate to landscape, pinch to zoom, and open Session actions to select Fit to screen or Trackpad. The session uses the iOS system keyboard and forwards committed text, including text composed with an input method.
+4. Tap a target in the document. If the controls are hidden, tap the down arrow at the top right. Open the keyboard and type. Rotate to landscape, pinch to zoom, and open Session actions to select Fit to screen or Trackpad. The session uses the iOS system keyboard and forwards committed text, including text composed with an input method.
 5. Disconnect, then reopen the saved computer. Settings contains Privacy policy and Support. Text clipboard is on by default. For a clipboard test, use sample text on both devices, then turn Text clipboard off before reconnecting to stop sharing it. iOS may ask permission to paste. Native audio is playback from a supported host.
 
 Other connection options

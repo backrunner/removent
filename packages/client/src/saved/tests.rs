@@ -120,6 +120,50 @@ fn request(protocol: ConnectionProtocol, host: &str, port: u16) -> ConnectionReq
 }
 
 #[test]
+fn insert_only_keeps_a_concurrent_bookmark_and_never_touches_its_secret() {
+    let dir = tempdir().unwrap();
+    let paths = DataPaths {
+        root: dir.path().into(),
+    };
+    paths.ensure_layout().unwrap();
+    let mut stale = SavedConnections::load(&paths).unwrap();
+    let mut writer = SavedConnections::load(&paths).unwrap();
+    let mut req = request(ConnectionProtocol::Vnc, "studio.local", 5900);
+    req.username = "alice".into();
+    let original = writer
+        .save_with_secret_store(
+            SavedConnection::from_request(&req, "Studio"),
+            &req.password,
+            |_, _| Ok(()),
+            |_| panic!("new bookmark has no old password"),
+        )
+        .unwrap();
+    let contents = std::fs::read(paths.connections_file()).unwrap();
+    for password in ["", "new password"] {
+        let (entry, written) = stale
+            .write_with_secret_store(
+                SavedConnection::from_request(&req, "Override"),
+                password,
+                true,
+                |_, _| panic!("must not write the new password"),
+                |_| panic!("must not delete the stored password"),
+            )
+            .unwrap();
+        assert!(!written);
+        assert_eq!(entry, original);
+        assert_eq!(stale.all(), std::slice::from_ref(&original));
+        assert_eq!(std::fs::read(paths.connections_file()).unwrap(), contents);
+    }
+    req.username = "bob".into();
+    let (other, written) = stale
+        .insert_with_password(SavedConnection::from_request(&req, "Other"), "")
+        .unwrap();
+    assert!(written);
+    assert_ne!(other.id, original.id);
+    assert_eq!(stale.all().len(), 2);
+}
+
+#[test]
 fn relay_bookmarks_roundtrip_trust_and_keep_credentials_in_secret_store() {
     let dir = tempdir().unwrap();
     let paths = DataPaths {
@@ -288,6 +332,36 @@ fn stale_windows_preserve_edits_deletes_and_other_inserts() {
     assert!(!b.touch(&original.id).unwrap());
     assert!(b.upsert(original).is_err());
     assert_eq!(SavedConnections::load(&paths).unwrap().all().len(), 1);
+}
+
+#[test]
+fn confirmed_deletion_uses_the_latest_record_in_the_transaction() {
+    let dir = tempdir().unwrap();
+    let paths = DataPaths {
+        root: dir.path().to_owned(),
+    };
+    let mut writer = SavedConnections::load(&paths).unwrap();
+    let mut req = request(ConnectionProtocol::Rdp, "work.local", 3389);
+    req.password.clear();
+    req.username = "editor".into();
+    let first = writer
+        .upsert(SavedConnection::from_request(&req, "Work"))
+        .unwrap();
+    let mut reader = SavedConnections::load(&paths).unwrap();
+    let mut changed = first.clone();
+    changed.username = "viewer".into();
+    let current = writer.upsert(changed).unwrap();
+    assert!(!reader.remove_confirmed(&first).unwrap());
+    assert_eq!(reader.all(), std::slice::from_ref(&current));
+    let mut renamed = current.clone();
+    renamed.name = "Studio".into();
+    let renamed = writer.upsert(renamed).unwrap();
+    assert!(!reader.remove_confirmed(&current).unwrap());
+    assert_eq!(reader.all(), std::slice::from_ref(&renamed));
+    writer.touch(&renamed.id).unwrap();
+    assert!(reader.remove_confirmed(&renamed).unwrap());
+    assert!(!writer.remove_confirmed(&renamed).unwrap());
+    assert!(SavedConnections::load(&paths).unwrap().all().is_empty());
 }
 
 #[test]

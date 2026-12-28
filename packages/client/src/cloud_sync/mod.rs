@@ -329,6 +329,12 @@ pub enum Command {
         id: String,
         keep_local: bool,
     },
+    ResolveIfUnchanged {
+        id: String,
+        keep_local: bool,
+        local_revision: String,
+        remote_revision: String,
+    },
 }
 
 pub fn dispatch(paths: &DataPaths, command: Command) -> Result<Value> {
@@ -447,6 +453,34 @@ pub fn dispatch(paths: &DataPaths, command: Command) -> Result<Value> {
                 store.sync.code = code;
             }
             Command::Resolve { id, keep_local } => resolve(store, &id, keep_local)?,
+            Command::ResolveIfUnchanged {
+                id,
+                keep_local,
+                local_revision,
+                remote_revision,
+            } => {
+                // A sync or local edit may have arrived while the user was
+                // reading a deletion prompt. Compare under the storage lock.
+                let state = &store.sync;
+                let current = state
+                    .active
+                    .as_ref()
+                    .and_then(|scope| state.profiles.get(scope))
+                    .and_then(|profile| profile.records.get(&id));
+                if state.enabled
+                    && !state.suspended
+                    && current.is_some_and(|record| {
+                        record.local.revision == local_revision
+                            && record
+                                .conflict
+                                .as_ref()
+                                .is_some_and(|remote| remote.revision == remote_revision)
+                    })
+                {
+                    resolve(store, &id, keep_local)?;
+                }
+                // A stale choice returns the latest status for review.
+            }
             Command::Status | Command::Snapshot { .. } => unreachable!(),
         }
         Ok(status(&store.sync))
@@ -455,9 +489,20 @@ pub fn dispatch(paths: &DataPaths, command: Command) -> Result<Value> {
 
 fn status(state: &SyncState) -> Value {
     let profile = state.active.as_ref().and_then(|s| state.profiles.get(s));
-    let conflicts: Vec<_> = profile.into_iter().flat_map(|p| p.records.iter()).filter(|(_, r)| r.conflict.is_some()).map(|(id, r)| {
-        json!({"id":id, "local":r.local.data, "remote":r.conflict.as_ref().and_then(|p| p.data.clone())})
-    }).collect();
+    let conflicts: Vec<_> = profile
+        .into_iter()
+        .flat_map(|p| p.records.iter())
+        .filter_map(|(id, record)| {
+            let remote = record.conflict.as_ref()?;
+            Some(json!({
+                "id": id,
+                "local": record.local.data,
+                "remote": remote.data,
+                "local_revision": record.local.revision,
+                "remote_revision": remote.revision,
+            }))
+        })
+        .collect();
     json!({"enabled":state.enabled, "account_available":state.active.is_some() && !state.suspended,
         "code":if !state.enabled { "off" } else if !conflicts.is_empty() { "conflict" } else { &state.code },
         "pending":profile.map_or(0, |p| p.records.values().filter(|r| r.pending()).count()),

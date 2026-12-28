@@ -1,4 +1,47 @@
+use super::bookmarks::same_credential_scope;
 use super::*;
+use crate::request::Request;
+use removent_client::saved::SavedConnection;
+
+#[test]
+fn session_failure_reasons_keep_diagnostics_and_leave_unrecognized_errors_alone() {
+    use removent_client::{ConnectError, VncError};
+    let error = anyhow::Error::from(VncError::Io(std::io::ErrorKind::ConnectionRefused.into()))
+        .context("Automatic reconnect stopped");
+    assert_eq!(session_failure_reason(&error), Some("vnc_network"));
+    let auth = anyhow::Error::from(VncError::Authentication);
+    assert_eq!(session_failure_reason(&auth), Some("vnc_authentication"));
+    let input = anyhow::Error::from(ConnectError::Timeout("system account input"));
+    assert_eq!(session_failure_reason(&input), Some("input_timeout"));
+    let saved = ConnectError::Pairing("saved_native_credentials_failed".into());
+    assert_eq!(
+        session_failure_reason(&anyhow::Error::from(saved).context("Reconnect")),
+        Some("saved_native_credentials_failed")
+    );
+    let tls = ConnectError::Net(removent_net::NetError::Tls("VNC network: timeout".into()));
+    assert_eq!(session_failure_reason(&tls.into()), None);
+    assert_eq!(
+        session_failure_reason(&anyhow::anyhow!("VNC network: timeout")),
+        None
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(dir.path().to_str().unwrap(), "test").unwrap();
+    let attempt = Attempt {
+        recovery: Default::default(),
+        shared: engine.shared.clone(),
+        generation: 0,
+        allow_auth_on_resume: false,
+    };
+    let diagnostic = format!("{error:#}");
+    attempt.finish(Err(error));
+    let state = engine.shared.state.lock().unwrap();
+    let event = state.events.back().unwrap();
+    assert_eq!(event["type"], "closed");
+    assert_eq!(event["reason"], "vnc_network");
+    assert_eq!(event["error"], diagnostic);
+}
+
 #[test]
 fn cancelled_attempt_cannot_publish_frames_pins_or_ready() {
     let dir = tempfile::tempdir().unwrap();
@@ -188,6 +231,34 @@ fn client_contract_cannot_start_a_port_scan() {
 }
 
 #[test]
+fn insert_only_reports_the_existing_id_and_preserves_legacy_save_behavior() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut engine = Engine::new(dir.path().to_str().unwrap(), "Mobile").unwrap();
+    let mut command = json!({
+        "op": "save", "name": "Studio", "insert_only": true,
+        "request": { "protocol": "removent", "host": "studio.local", "port": 48688 }
+    });
+    let save = |engine: &mut Engine, value: &Value| {
+        engine.command(serde_json::from_value(value.clone()).unwrap())
+    };
+    let saved = save(&mut engine, &command).unwrap();
+    command["name"] = json!("Replacement");
+    command["request"]["host"] = json!("removent://studio.local:48688");
+    let duplicate = save(&mut engine, &command).unwrap();
+    assert_eq!(duplicate, json!({"existing_id": saved["id"]}));
+    let list = engine.command(Command::List).unwrap();
+    assert_eq!(list["connections"][0]["name"], "Studio");
+    command["id"] = saved["id"].clone();
+    assert!(save(&mut engine, &command).is_err());
+    let object = command.as_object_mut().unwrap();
+    object.remove("id");
+    object.remove("insert_only");
+    let replaced = save(&mut engine, &command).unwrap();
+    assert_eq!(replaced["id"], saved["id"]);
+    assert_eq!(replaced["name"], "Replacement");
+}
+
+#[test]
 fn wake_configure_validates_direct_target_and_roundtrips() {
     let dir = tempfile::tempdir().unwrap();
     let mut engine = Engine::new(dir.path().to_str().unwrap(), "WakeMobile").unwrap();
@@ -202,6 +273,7 @@ fn wake_configure_validates_direct_target_and_roundtrips() {
             name: "Studio Mac".into(),
             id: None,
             credential_id: None,
+            insert_only: false,
         })
         .unwrap();
     let id = saved["id"].as_str().unwrap().to_string();

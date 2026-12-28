@@ -286,6 +286,44 @@ fn acknowledgements_do_not_drop_edits_made_during_upload() {
     );
 }
 #[test]
+fn removal_applies_only_to_the_conflict_the_user_reviewed() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = paths(&dir);
+    let entry = bookmark(&paths, "Before");
+    activate(&paths, "user");
+    let mut remote = pending(&paths, "user").remove(0);
+    ack(&paths, "user");
+    edit(&paths, &entry.id, |e| e.name = "Local".into());
+    remote.payload = Payload::new(None);
+    receive(&paths, "user", vec![remote.clone()]);
+    let choose_remote = |status: &Value| {
+        let conflict = &status["conflicts"][0];
+        serde_json::from_value::<Command>(json!({
+            "op": "resolve_if_unchanged", "id":entry.id, "keep_local":false,
+            "local_revision":conflict["local_revision"], "remote_revision":conflict["remote_revision"]
+        }))
+        .unwrap()
+    };
+    let first = dispatch(&paths, Command::Status).unwrap();
+    assert!(first["conflicts"][0]["remote"].is_null());
+    edit(&paths, &entry.id, |e| e.name = "Edited again".into());
+    let second = dispatch(&paths, choose_remote(&first)).unwrap();
+    assert_eq!(second["conflicts"][0]["local"]["name"], "Edited again");
+    remote.payload = Payload::new(None);
+    receive(&paths, "user", vec![remote]);
+    let third = dispatch(&paths, choose_remote(&second)).unwrap();
+    assert_eq!(third["conflicts"][0]["local"]["name"], "Edited again");
+    assert_ne!(
+        second["conflicts"][0]["remote_revision"],
+        third["conflicts"][0]["remote_revision"]
+    );
+    assert_eq!(SavedConnections::load(&paths).unwrap().all().len(), 1);
+    let result = dispatch(&paths, choose_remote(&third)).unwrap();
+    assert_eq!(result["conflicts"], json!([]));
+    assert!(SavedConnections::load(&paths).unwrap().all().is_empty());
+}
+
+#[test]
 fn offline_delete_is_durable_and_explicit_restore_uses_a_new_id() {
     let dir = tempfile::tempdir().unwrap();
     let paths = paths(&dir);

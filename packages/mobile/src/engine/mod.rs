@@ -1,9 +1,8 @@
-use crate::request::Request;
 use anyhow::{Context, Result, ensure};
 use removent_client::{
     DecodedFrame,
     connection::{ConnectionProgress, ConnectionProtocol, ConnectionRequest},
-    saved::{SavedConnection, SavedConnections},
+    saved::SavedConnections,
 };
 use removent_core::{DataPaths, DeviceIdentity};
 use removent_proto::{Caps, ControlMsg};
@@ -176,44 +175,53 @@ impl Attempt {
     fn finish(&self, result: Result<()>) {
         self.update(|s| {
             s.clear_session();
+            let error = result.err();
             s.event(json!({"generation":self.generation, "type":"closed",
-                "error":result.err().map(|e| format!("{e:#}"))}));
+                "reason":error.as_ref().and_then(session_failure_reason),
+                "error":error.map(|e| format!("{e:#}"))}));
         });
     }
 }
 
-impl Engine {
-    fn request_with_credentials(
-        &self,
-        request: &Request,
-        credential_id: Option<&str>,
-    ) -> Result<ConnectionRequest> {
-        let mut connection = request.connection()?;
-        if let Some(id) = credential_id {
-            ensure!(
-                connection.password.is_empty(),
-                "Choose either a saved or a new password"
-            );
-            let saved = SavedConnections::load(&self.shared.paths)?;
-            let entry = saved
-                .all()
-                .iter()
-                .find(|entry| entry.id == id)
-                .context("Saved connection was removed")?;
-            ensure!(
-                same_credential_scope(entry, &connection),
-                "The computer or account changed. Enter its password again."
-            );
-            connection.password = removent_client::keychain::load(
-                entry
-                    .credential_account()
-                    .context("Saved password unavailable; enter it again")?,
-            )?
-            .context("Saved password unavailable; enter it again")?;
-        }
-        Ok(connection)
-    }
+/// Supply a stable recovery hint alongside the complete diagnostic. Never infer
+/// a network problem from words in a certificate error or a peer's message.
+fn session_failure_reason(error: &anyhow::Error) -> Option<&'static str> {
+    use removent_client::{ConnectError, VncError};
+    use removent_net::NetError;
+    use std::io::ErrorKind;
 
+    if let Some(vnc) = error.downcast_ref::<VncError>() {
+        return match vnc {
+            VncError::Authentication => Some("vnc_authentication"),
+            VncError::Io(_) | VncError::Timeout { .. } => Some("vnc_network"),
+            VncError::Protocol(_) => None,
+        };
+    }
+    if let Some(native) = error.downcast_ref::<ConnectError>() {
+        return match native {
+            ConnectError::Pairing(code) if code == "saved_native_credentials_failed" => {
+                Some("saved_native_credentials_failed")
+            }
+            ConnectError::Timeout("authentication input" | "system account input") => {
+                Some("input_timeout")
+            }
+            ConnectError::Net(
+                NetError::Timeout | NetError::Quinn(removent_net::quinn::ConnectionError::TimedOut),
+            ) => Some("network"),
+            _ => None,
+        };
+    }
+    match error.downcast_ref::<std::io::Error>()?.kind() {
+        ErrorKind::ConnectionRefused
+        | ErrorKind::ConnectionReset
+        | ErrorKind::TimedOut
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::HostUnreachable => Some("network"),
+        _ => None,
+    }
+}
+
+impl Engine {
     pub fn new(path: &str, name: &str) -> Result<Self> {
         ensure!(
             !path.is_empty() && std::path::Path::new(path).is_absolute(),
@@ -442,27 +450,15 @@ impl Engine {
                 name,
                 id,
                 credential_id,
-            } => {
-                ensure!(name.len() <= 256, "Name is too long");
-                ensure!(
-                    credential_id.is_none() || credential_id == id,
-                    "Saved credentials must belong to this bookmark"
-                );
-                let request = self.request_with_credentials(&request, credential_id.as_deref())?;
-                ensure!(
-                    request.pairing_code.is_none(),
-                    "Connection codes are temporary and cannot be saved"
-                );
-                let mut entry = SavedConnection::from_request(&request, name);
-                entry.id = id.unwrap_or_default();
-                let entry = SavedConnections::load(&self.shared.paths)?
-                    .save_with_password(entry, &request.password)?;
-                Ok(serde_json::to_value(entry)?)
-            }
+                insert_only,
+            } => self.save_connection(&request, name, id, credential_id, insert_only),
             Command::Delete { id } => {
                 SavedConnections::load(&self.shared.paths)?.remove_with_password(&id)?;
                 Ok(Value::Null)
             }
+            Command::DeleteConfirmed { bookmark } => Ok(json!(
+                SavedConnections::load(&self.shared.paths)?.remove_confirmed(&bookmark)?
+            )),
             Command::WakeSend {
                 id,
                 mac_address,
@@ -619,14 +615,6 @@ impl Engine {
     }
 }
 
-fn same_credential_scope(entry: &SavedConnection, request: &ConnectionRequest) -> bool {
-    entry.protocol == request.protocol
-        && entry.address() == request.address
-        && entry.username == request.username
-        && entry.domain == request.domain
-        && entry.relay == request.relay
-}
-
 impl Drop for Engine {
     fn drop(&mut self) {
         self.stop();
@@ -639,6 +627,7 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests;
 
+mod bookmarks;
 mod clipboard;
 mod compatibility;
 pub(crate) mod credentials;

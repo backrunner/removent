@@ -307,13 +307,42 @@ impl SavedConnections {
         )
     }
 
-    fn save_with_secret_store(
+    /// Add a new bookmark without replacing another window's settings or Keychain
+    /// item. Returns the matching record and false if the endpoint already exists.
+    pub fn insert_with_password(
         &mut self,
         mut entry: SavedConnection,
         password: &str,
+    ) -> Result<(SavedConnection, bool)> {
+        entry.id.clear();
+        self.write_with_secret_store(
+            entry,
+            password,
+            true,
+            crate::keychain::store,
+            crate::keychain::delete,
+        )
+    }
+
+    fn save_with_secret_store(
+        &mut self,
+        entry: SavedConnection,
+        password: &str,
+        put: impl FnMut(&str, &str) -> Result<()>,
+        delete: impl FnMut(&str) -> Result<()>,
+    ) -> Result<SavedConnection> {
+        self.write_with_secret_store(entry, password, false, put, delete)
+            .map(|(entry, _)| entry)
+    }
+
+    fn write_with_secret_store(
+        &mut self,
+        mut entry: SavedConnection,
+        password: &str,
+        insert_only: bool,
         mut put: impl FnMut(&str, &str) -> Result<()>,
         mut delete: impl FnMut(&str) -> Result<()>,
-    ) -> Result<SavedConnection> {
+    ) -> Result<(SavedConnection, bool)> {
         let mut created = None;
         let mut retired = None;
         let result = self.transaction(|next| {
@@ -324,6 +353,10 @@ impl SavedConnections {
                     e.id == entry.id
                 }
             });
+            // Check after the transaction reload, before touching either secret.
+            if insert_only && let Some(existing) = previous {
+                return Ok((existing.clone(), false));
+            }
             retired = previous
                 .and_then(|e| e.credential_account())
                 .map(str::to_owned);
@@ -336,7 +369,7 @@ impl SavedConnections {
                 put(account, password)?;
                 created = Some(account.to_owned());
             }
-            Ok(stored)
+            Ok((stored, true))
         });
         let cleanup = if result.is_ok() { retired } else { created };
         if let Some(account) = cleanup
@@ -417,20 +450,42 @@ impl SavedConnections {
     }
 
     pub fn remove_with_password(&mut self, id: &str) -> Result<()> {
-        let account = self.transaction(|next| {
-            let account = next
-                .entries
-                .iter()
-                .find(|e| e.id == id)
-                .and_then(|e| e.credential_account())
-                .map(str::to_owned);
-            next.entries.retain(|e| e.id != id);
-            Ok(account)
+        self.remove_matching(id, |_| true).map(|_| ())
+    }
+
+    /// A sync import can change the account or target while the deletion
+    /// prompt is open. Compare the bookmark fields inside the write transaction.
+    /// The caller doesn't need the private Keychain reference or usage times.
+    pub fn remove_confirmed(&mut self, expected: &SavedConnection) -> Result<bool> {
+        self.remove_matching(&expected.id, |entry| {
+            entry.same_endpoint(expected)
+                && entry.name == expected.name
+                && entry.password_hint == expected.password_hint
+                && entry.credentials_review_required == expected.credentials_review_required
+                && entry.video_quality == expected.video_quality
+                && entry.accept_invalid_certificate == expected.accept_invalid_certificate
+        })
+    }
+
+    fn remove_matching(
+        &mut self,
+        id: &str,
+        confirmed: impl FnOnce(&SavedConnection) -> bool,
+    ) -> Result<bool> {
+        let (removed, account) = self.transaction(|next| {
+            let Some(index) = next.entries.iter().position(|e| e.id == id) else {
+                return Ok((false, None));
+            };
+            if !confirmed(&next.entries[index]) {
+                return Ok((false, None));
+            }
+            let entry = next.entries.remove(index);
+            Ok((true, entry.credential_account().map(str::to_owned)))
         })?;
         if let Some(account) = account {
             crate::keychain::delete(&account)?;
         }
-        Ok(())
+        Ok(removed)
     }
 
     fn flush(&self) -> Result<()> {

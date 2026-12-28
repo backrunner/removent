@@ -74,9 +74,14 @@ pub enum Command {
         name: String,
         id: Option<String>,
         credential_id: Option<String>,
+        #[serde(default)]
+        insert_only: bool,
     },
     Delete {
         id: String,
+    },
+    DeleteConfirmed {
+        bookmark: Box<removent_client::saved::SavedConnection>,
     },
     WakeSend {
         id: Option<String>,

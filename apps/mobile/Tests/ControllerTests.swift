@@ -95,7 +95,8 @@ final class ControllerTests: XCTestCase {
         let model = ControllerModel(storageDirectory:directory, startServices:false)
         defer { model.disconnect(); try? FileManager.default.removeItem(at:directory) }
         model.accept(["type":"closed", "generation":0, "error":"pairing failed: saved_native_credentials_failed"])
-        XCTAssertEqual(model.error, L("Saved credentials were rejected. Close this session and edit the connection to update them.", "已保存的凭据未通过验证，请关闭会话并编辑连接以更新凭据。"))
+        XCTAssertEqual(model.error, L("Saved credentials were rejected. Edit the connection to update them.", "已保存的凭据未通过验证，请编辑连接以更新凭据。"))
+        XCTAssertTrue(model.savedCredentialsRejected)
         XCTAssertFalse(model.needsPIN)
     }
 
@@ -185,6 +186,7 @@ final class ControllerTests: XCTestCase {
         let bookmark = try XCTUnwrap(model.bookmarks.first)
         XCTAssertEqual(bookmark.title, "Cloud computer")
         XCTAssertEqual(bookmark.credentials_review_required, true)
+        XCTAssertTrue(ConnectionDraft(bookmark).requiresCredentialReview)
         XCTAssertFalse(bookmark.password_hint)
         XCTAssertFalse(bookmark.accept_invalid_certificate)
         XCTAssertNil(ConnectionDraft(bookmark).credentialID)
@@ -315,7 +317,7 @@ final class ControllerTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let model = ControllerModel(storageDirectory: directory, startServices: false)
         defer {
-            for bookmark in model.bookmarks { model.delete(bookmark) }
+            for bookmark in model.bookmarks { XCTAssertNoThrow(try model.delete(bookmark)) }
             try? FileManager.default.removeItem(at: directory)
         }
         XCTAssertNil(model.error)
@@ -330,7 +332,9 @@ final class ControllerTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(model.bookmarks.first).password_hint)
         try model.validate(edit)
         edit.host = "another.invalid"
-        XCTAssertThrowsError(try model.validate(edit))
+        XCTAssertThrowsError(try model.validate(edit)) { error in
+            XCTAssertEqual(ConnectionIssue.from(error, draft: edit).field, .password)
+        }
         XCTAssertThrowsError(try model.save(edit))
         XCTAssertEqual(model.bookmarks.first?.host, "test.invalid")
         edit.host = "test.invalid"; edit.replaceSavedPassword = true
@@ -579,18 +583,18 @@ final class ControllerTests: XCTestCase {
         draft.protocol = .vnc
         draft.host = "127.0.0.1"
         draft.port = "5999"
-        try model.connect(draft)
-        model.ready = true
-        model.isConnecting = false
+        // Establish the previous session without racing queued live VNC progress
+        // events against the simulated close. Foreground still starts a real retry.
+        model.retryCommand = ["op": "connect", "request": try draft.request(audio: false, clipboard: false)]
+        model.presentingSession = true
+        model.accept(["type": "ready", "generation": 0, "codec": "VNC"])
 
         model.background()
-        // Simulate session terminating while in the background.
-        model.ready = false
-        model.isConnecting = false
-        model.recovering = false
-        model.error = "Connection interrupted"
+        model.accept(["type": "closed", "generation": 0, "error": "Connection interrupted"])
+        XCTAssertEqual(model.error, "Connection interrupted")
 
         model.foreground()
+        XCTAssertGreaterThan(model.generation, 0)
         XCTAssertTrue(model.isConnecting, "A session dropped in background must reconnect automatically on foreground")
         XCTAssertNil(model.error)
     }
@@ -644,6 +648,8 @@ final class ControllerTests: XCTestCase {
         let linuxCursor = RemoteCursorRenderer.defaultCursor(for: .linux)
         let androidCursor = RemoteCursorRenderer.defaultCursor(for: .android)
         for cursor in [macCursor, winCursor, linuxCursor, androidCursor] {
+            XCTAssertGreaterThanOrEqual(cursor.image.scale, 4)
+            XCTAssertEqual(cursor.image.size, cursor.size)
             XCTAssertGreaterThan(cursor.size.width, 16)
             XCTAssertLessThanOrEqual(cursor.size.width, 22)
             XCTAssertGreaterThan(cursor.size.height, 16)

@@ -8,6 +8,11 @@ struct CertificatePrompt: Identifiable, Equatable {
     let relay: Bool
 }
 
+enum ConnectionEditor {
+    case saved(String)
+    case temporary(ConnectionDraft)
+}
+
 @MainActor
 final class ControllerModel: ObservableObject {
     @Published var cloudSync: ConnectionSyncService?
@@ -31,6 +36,20 @@ final class ControllerModel: ObservableObject {
     @Published var status = ""
     @Published var error: String?
     @Published var sessionTitle = ""
+    @Published private(set) var sessionBookmarkID: String?
+    @Published private(set) var sessionFailure: SessionFailure?
+    var savedCredentialsRejected: Bool { sessionFailure == .savedCredentials }
+    var sessionBookmark: Bookmark? {
+        guard let sessionBookmarkID else { return nil }
+        return bookmarks.first { $0.id == sessionBookmarkID }
+    }
+    private var temporaryEditor: ConnectionDraft?
+    var sessionEditor: ConnectionEditor? {
+        if let sessionBookmark { return .saved(sessionBookmark.id) }
+        guard var edit = temporaryEditor else { return nil }
+        if savedCredentialsRejected { edit.allowRejectedCredentialEdit() }
+        return .temporary(edit)
+    }
     @Published var codec = ""
     @Published var remoteClipboard = false
     @Published var remoteAudio = false
@@ -141,7 +160,8 @@ final class ControllerModel: ObservableObject {
                 }.value
                 guard let result = try JSONSerialization.jsonObject(with: response) as? [String: Any],
                       result["ok"] as? Bool == true, let value = result["value"] as? [String: Any] else {
-                    throw MobileError.message("Could not update connection storage")
+                    throw MobileError.message(L("Couldn’t update saved connections. Check available storage and try again.",
+                                                "无法更新已保存的连接，请检查可用储存空间后重试。"))
                 }
                 return value
             }
@@ -190,12 +210,26 @@ final class ControllerModel: ObservableObject {
             from:JSONSerialization.data(withJSONObject:connections))
         fingerprint = result["fingerprint"] as? String ?? ""
     }
-    func save(_ draft: ConnectionDraft) throws {
+    @discardableResult
+    func save(_ draft: ConnectionDraft) throws -> String {
         var command: [String:Any] = ["op":"save", "name":draft.name,
             "request":try draft.request(audio:audioEnabled, clipboard:clipboardEnabled)]
         if let id = draft.bookmarkID { command["id"] = id }
+        else { command["insert_only"] = true }
         if let id = draft.credentialID { command["credential_id"] = id }
-        try call(command); try reload(); if servicesStarted { cloudSync?.wake() }
+        let saved = try call(command) as? [String: Any]
+        try reload()
+        if let id = saved?["existing_id"] as? String {
+            guard let existing = bookmarks.first(where: { $0.id == id }) else {
+                throw MobileError.message(L("The saved connection changed. Please try again.", "已保存的连接有变动，请重试。"))
+            }
+            throw ExistingConnection(bookmark: existing)
+        }
+        if servicesStarted { cloudSync?.wake() }
+        guard let id = saved?["id"] as? String else {
+            throw MobileError.message(L("Check the list of saved computers before trying again.", "请先检查已保存的电脑列表，再重试。"))
+        }
+        return id
     }
     func validate(_ draft: ConnectionDraft) throws {
         var command: [String:Any] = ["op":"validate",
@@ -203,21 +237,40 @@ final class ControllerModel: ObservableObject {
         if let id = draft.credentialID { command["credential_id"] = id }
         try call(command)
     }
-    func delete(_ bookmark: Bookmark) {
-        do { try call(["op":"delete", "id":bookmark.id]); try reload(); if servicesStarted { cloudSync?.wake() } }
-        catch { self.error = error.localizedDescription }
+    func delete(_ bookmark: Bookmark) throws {
+        let confirmed = try JSONSerialization.jsonObject(with: JSONEncoder().encode(bookmark))
+        let removed: Bool?
+        do {
+            removed = try call(["op": "delete_confirmed", "bookmark": confirmed]) as? Bool
+        } catch {
+            // Keychain cleanup can fail after the connection has been removed.
+            try? reload()
+            throw error
+        }
+        try reload()
+        guard removed == true else {
+            if bookmarks.contains(where: { $0.id == bookmark.id }) {
+                throw MobileError.message(L("The connection changed and wasn’t deleted. Review the updated details before deleting it.",
+                                            "连接信息有变动，未删除。请核对最新信息后再删除。"))
+            }
+            return
+        }
+        if servicesStarted { cloudSync?.wake() }
     }
     func connect(_ draft: ConnectionDraft) throws {
-        pendingInvitation = draft.isPairingCode && draft.rememberAfterPairing ? draft : nil
         var command: [String:Any] = ["op":"connect", "request":try draft.request(audio:audioEnabled, clipboard:clipboardEnabled)]
         if let id = draft.credentialID { command["credential_id"] = id }
         try begin(command, title:draft.title)
+        pendingInvitation = draft.isPairingCode && draft.rememberOnConnect ? draft : nil
+        sessionBookmarkID = draft.rememberOnConnect && !draft.isPairingCode ? draft.bookmarkID : nil
+        temporaryEditor = sessionBookmarkID == nil ? draft.temporaryEditor() : nil
     }
-    func connect(_ bookmark: Bookmark) {
+    func connect(_ bookmark: Bookmark) throws {
+        try begin(["op":"connect_saved", "id":bookmark.id, "audio":audioEnabled,
+            "clipboard":clipboardEnabled], title:bookmark.title)
         pendingInvitation = nil
-        do { try begin(["op":"connect_saved", "id":bookmark.id, "audio":audioEnabled,
-            "clipboard":clipboardEnabled], title:bookmark.title) }
-        catch { self.error = error.localizedDescription }
+        temporaryEditor = nil
+        sessionBookmarkID = bookmark.id
     }
     private func begin(_ command: [String:Any], title: String) throws {
         guard let result = try call(command) as? [String:Any], let value = result["generation"] as? NSNumber else {
@@ -225,7 +278,7 @@ final class ControllerModel: ObservableObject {
         }
         generation = value.uint64Value
         clipboardSync.resetForNewSession()
-        retryCommand = command; sessionTitle = title; error = nil
+        retryCommand = command; sessionTitle = title; error = nil; sessionFailure = nil
         recovering = false; cancelReconnectBanner(); networkOverlay = false; networkOffline = false
         suspendedInBackground = false; wasActiveBeforeBackground = false
         ready = false; needsPIN = false; certificatePrompt = nil; isConnecting = true; frameSize = .zero; receivedFrames = 0; fps = 0
@@ -237,7 +290,11 @@ final class ControllerModel: ObservableObject {
     }
     func retry() {
         guard let retryCommand else { return }
-        do { try begin(retryCommand, title:sessionTitle) } catch { self.error = error.localizedDescription }
+        do { try begin(retryCommand, title:sessionTitle) }
+        catch {
+            sessionFailure = nil
+            self.error = error.localizedDescription
+        }
     }
     func disconnect(dismiss: Bool = true) {
         let result = try? call(["op":"disconnect"]) as? [String:Any]
@@ -249,7 +306,10 @@ final class ControllerModel: ObservableObject {
         ready = false; needsPIN = false; certificatePrompt = nil; isConnecting = false; isMobileHost = false; supportsMediaPause = false; audio.stop()
         status = L("Disconnected", "连接已断开")
         UIApplication.shared.isIdleTimerDisabled = false
-        if dismiss { presentingSession = false; error = nil; retryCommand = nil; pendingInvitation = nil }
+        if dismiss {
+            presentingSession = false; error = nil; retryCommand = nil; pendingInvitation = nil
+            sessionBookmarkID = nil; sessionFailure = nil; temporaryEditor = nil
+        }
     }
     func confirmCertificate(_ accept: Bool, promptID: UUID? = nil) {
         guard let prompt = certificatePrompt, promptID == nil || promptID == prompt.id else { return }
@@ -461,7 +521,7 @@ final class ControllerModel: ObservableObject {
                     try self.call(["op":"pairing_address", "generation":current, "host":device.host, "port":device.port])
                 } catch {
                     guard self.generation == current else { return }
-                    try? self.call(["op":"pairing_address", "generation":current, "host":"", "port":0, "error":error.localizedDescription])
+                    _ = try? self.call(["op":"pairing_address", "generation":current, "host":"", "port":0, "error":error.localizedDescription])
                 }
             }
         case "certificate":
@@ -501,6 +561,11 @@ final class ControllerModel: ObservableObject {
             if let resolved = event["resolved"] as? [String:Any], var command = retryCommand, var request = command["request"] as? [String:Any] {
                 request["host"] = resolved["host"]; request["port"] = resolved["port"]; request["relay"] = resolved["relay"]
                 command["request"] = request; command.removeValue(forKey: "credential_id"); retryCommand = command
+                if let host = resolved["host"] as? String, let port = resolved["port"] as? Int {
+                    temporaryEditor?.host = host
+                    if port > 0 { temporaryEditor?.port = String(port) }
+                    temporaryEditor?.hostFingerprint = event["fingerprint"] as? String ?? ""
+                }
             }
             ready = true; needsPIN = false; certificatePrompt = nil; isConnecting = false; error = nil; codec = event["codec"] as? String ?? ""
             if !isBackgrounded { UIApplication.shared.isIdleTimerDisabled = true }
@@ -520,8 +585,19 @@ final class ControllerModel: ObservableObject {
             }
             if var draft = pendingInvitation, let resolved = event["resolved"] as? [String:Any], let host = resolved["host"] as? String, let port = resolved["port"] as? Int {
                 pendingInvitation = nil
+                // "Remember this computer" refers to the resolved host. A code
+                // entered while editing another computer must not replace it.
+                draft.bookmarkID = nil
                 draft.host = host; draft.port = String(port); draft.hostFingerprint = event["fingerprint"] as? String ?? ""
-                do { try save(draft) } catch { self.error = error.localizedDescription }
+                do {
+                    sessionBookmarkID = try save(draft)
+                    sessionTitle = draft.title
+                } catch let existing as ExistingConnection {
+                    // Pairing succeeded and the resolved destination was already remembered.
+                    sessionBookmarkID = existing.bookmark.id
+                    sessionTitle = existing.bookmark.title
+                } catch { self.error = error.localizedDescription }
+                if sessionBookmarkID != nil { temporaryEditor = nil }
             }
             clipboardSync.sessionDidBecomeReady(generation: generation, enabled: remoteClipboard)
         case "audio_activity":
@@ -538,9 +614,12 @@ final class ControllerModel: ObservableObject {
             clipboardSync.sessionDidEnd()
             ready = false; needsPIN = false; certificatePrompt = nil; isConnecting = false; isMobileHost = false; supportsMediaPause = false; audio.stop(); UIApplication.shared.isIdleTimerDisabled = false
             status = L("Disconnected", "连接已断开"); error = event["error"] as? String
-            if error?.contains("saved_native_credentials_failed") == true {
-                error = L("Saved credentials were rejected. Close this session and edit the connection to update them.", "已保存的凭据未通过验证，请关闭会话并编辑连接以更新凭据。")
+            sessionFailure = (event["reason"] as? String).flatMap(SessionFailure.init(rawValue:))
+            // Older closed events only carried this specific diagnostic.
+            if sessionFailure == nil, error == "pairing failed: saved_native_credentials_failed" {
+                sessionFailure = .savedCredentials
             }
+            if savedCredentialsRejected { error = SessionFailure.savedCredentials.advice }
         default: break
         }
     }

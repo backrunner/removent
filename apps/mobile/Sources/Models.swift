@@ -119,7 +119,8 @@ struct Bookmark: Codable, Identifiable {
     var relay: RelayRoute?
     var credentials_review_required: Bool
     var password_hint: Bool
-    var title: String { name.isEmpty ? host : name }
+    var title: String { name.isEmpty ? address : name }
+    var address: String { displayAddress(host, port: port) }
 
     func matches(_ device: NearbyDevice) -> Bool {
         relay == nil && `protocol` == device.protocol && port == device.port
@@ -167,7 +168,8 @@ struct ConnectionDraft: Identifiable {
     var relayFingerprint = ""
     var hostFingerprint = ""
     var replaceSavedPassword = false
-    var rememberAfterPairing = false
+    var rememberOnConnect = true
+    private(set) var isTemporaryCorrection = false
     var nativeCredentials: [NativeCredential] = []
     var nativeCredentialRequest: [String: Any]?
     var nativeCredentialScope: [String] {
@@ -175,6 +177,7 @@ struct ConnectionDraft: Identifiable {
          relayServerName, String(verifyRelayCertificate), relayFingerprint, hostFingerprint]
     }
     private var original: Bookmark?
+    private var editableCredentialScope: [String]?
 
     init() {}
     init(_ device: NearbyDevice) {
@@ -187,38 +190,68 @@ struct ConnectionDraft: Identifiable {
         host = bookmark.host; port = String(bookmark.port); username = bookmark.username
         domain = bookmark.domain; allowUntrustedCertificate = bookmark.accept_invalid_certificate
         if let relay = bookmark.relay {
+            // Relay rooms use port zero on the wire. A switch to direct needs a valid default.
+            port = String(bookmark.protocol.port)
             useRelay = true; relayEndpoint = relay.endpoint; relayTransport = relay.transport
             relayFingerprint = relay.server_fingerprint; hostFingerprint = relay.host_fingerprint
             relayServerName = relay.server_name ?? ""
             verifyRelayCertificate = !(relay.accept_invalid_certificate ?? false)
         }
+        editableCredentialScope = nativeCredentialScope
     }
-    var isPairingCode: Bool {
-        let code = host.filter { !$0.isWhitespace && $0 != "-" }
-        return `protocol` == .removent && code.utf8.count == 12 && code.utf8.allSatisfy { (48...57).contains($0) }
+
+    /// Keep a correction form separate from the actual reconnect command. Reopening
+    /// an unsaved destination cannot implicitly edit its source bookmark or password.
+    func temporaryEditor() -> Self {
+        var edit = self
+        edit.id = UUID()
+        edit.original = nil
+        edit.bookmarkID = nil
+        edit.rememberOnConnect = false
+        edit.isTemporaryCorrection = true
+        edit.replaceSavedPassword = false
+        edit.password = ""
+        edit.nativeCredentials = []
+        edit.nativeCredentialRequest = nil
+        edit.editableCredentialScope = nil
+        if edit.isPairingCode { edit.host = "" }
+        return edit
     }
-    var title: String { name.isEmpty ? host : name }
-    var hasSavedPassword: Bool { original?.password_hint == true }
+
+    mutating func allowRejectedCredentialEdit() {
+        editableCredentialScope = nativeCredentialScope
+    }
+    static func connectionCode(_ value: String) -> String? {
+        let code = value.filter { !$0.isWhitespace && $0 != "-" }
+        guard code.utf8.count == 12 && code.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        return code
+    }
+    var pairingCode: String? { `protocol` == .removent ? Self.connectionCode(host) : nil }
+    var isPairingCode: Bool { pairingCode != nil }
+    var title: String {
+        if !name.isEmpty { return name }
+        return isPairingCode ? L("Remote computer", "远程电脑") : trimmedHost
+    }
+    var canEditNativeCredentials: Bool {
+        `protocol` == .removent && !isPairingCode && !trimmedHost.isEmpty
+            && nativeCredentialScope == editableCredentialScope
+    }
+    var acceptsPassword: Bool { `protocol` != .removent || useRelay }
+    var requiresCredentialReview: Bool { original?.credentials_review_required == true }
+    var hasSavedPassword: Bool { acceptsPassword && original?.password_hint == true }
     var credentialID: String? {
         hasSavedPassword && !replaceSavedPassword && password.isEmpty ? bookmarkID : nil
     }
     func request(audio: Bool, clipboard: Bool) throws -> [String: Any] {
-        let host = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let port = port.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.isEmpty else {
-            throw MobileError.message(L("Enter a hostname or IP address.", "请输入主机名或 IP 地址。"))
-        }
+        let (host, port) = try destination()
         guard !useRelay || `protocol` == .removent else {
             throw MobileError.message(L("Relay requires Removent.", "中继连接需要使用 Removent 协议。"))
         }
-        guard useRelay || isPairingCode || (Int(port).map { (1...65535).contains($0) } ?? false) else {
-            throw MobileError.message(L("Port must be between 1 and 65535", "端口必须为 1–65535"))
-        }
         if `protocol` == .rdp && username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            throw MobileError.message(L("Enter an RDP username.", "请输入 RDP 用户名。"))
+            throw ConnectionIssue(.username, L("Enter an RDP username.", "请输入 RDP 用户名。"))
         }
         var result: [String: Any] = ["protocol":`protocol`.rawValue, "host":host,
-            "port":useRelay ? 0 : (isPairingCode ? 48688 : Int(port)!), "username":username, "password":password,
+            "port":port, "username":username, "password":acceptsPassword ? password : "",
             "domain":domain, "accept_invalid_certificate":allowUntrustedCertificate,
             "audio":audio, "clipboard":clipboard, "video_quality":videoQuality.rawValue]
         if useRelay {

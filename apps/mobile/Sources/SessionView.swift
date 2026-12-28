@@ -2,25 +2,19 @@ import SwiftUI
 
 struct SessionView: View {
     @ObservedObject var model: ControllerModel
+    var editConnection: (ConnectionEditor) -> Void
     @AppStorage("touchMode") private var touchMode = TouchMode.direct
     @State private var sessionTouchMode: TouchMode?
     @State private var fitRequest = 0
     @State private var keyboard = false
     @State private var fnKeys = false
     @State private var stats = false
-    @State private var pin = ""
-    @State private var systemUsername = ""
-    @State private var rememberCredentials = false
     @State private var certificateAlertPresented = false
     @State private var certificateAlert: CertificatePrompt?
     @State private var modifiers = 0
-    @State private var clipboard = false
     @State private var clipboardText = ""
-    @State private var gestures = false
     @State private var actions = false
     @State private var actionsPresented = false
-    private enum PendingSheet { case clipboard, gestures }
-    @State private var pendingSheet: PendingSheet?
     @State private var controlsVisible = true
     @State private var scrollingShortcuts = false
     @State private var activity = UUID()
@@ -30,8 +24,6 @@ struct SessionView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @FocusState private var pinFocused: Bool
-    @FocusState private var systemUsernameFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -56,15 +48,22 @@ struct SessionView: View {
                         RemoteCanvas(model: model, keyboard: $keyboard, modifiers: $modifiers,
                                      touchMode: effectiveTouchMode, fitRequest: fitRequest, typingViewport: typingViewport,
                                      inputAllowed: scenePhase == .active && !model.recovering && !model.networkOverlay
-                                         && !actions && !actionsPresented && !clipboard && !gestures && pendingSheet == nil,
+                                         && !actions && !actionsPresented,
                                      onWindowSizeChange: { windowSize = $0 },
                                      onKeyboardFrameChange: { keyboardFrame = $0 })
                             .frame(width: viewport.width, height: viewport.height)
                             .accessibilityIdentifier("remoteCanvas")
                             .accessibilityLabel(L("Remote desktop", "远程桌面"))
                             .accessibilityValue("\(model.receivedFrames)")
-                        if !model.ready && !model.networkOverlay { connectionState }
-                        if model.ready && (stats || model.error != nil) {
+                            .accessibilityHidden(!model.ready || model.networkOverlay)
+                        if !model.ready && !model.networkOverlay {
+                            if model.needsPIN {
+                                SessionAuthentication(model: model).id(model.authenticationMode)
+                            } else {
+                                connectionState
+                            }
+                        }
+                        if model.ready && !model.networkOverlay && (stats || model.error != nil) {
                             VStack(alignment: .leading, spacing: 8) {
                                 if stats {
                                     VStack(alignment: .leading, spacing: 4) {
@@ -114,7 +113,7 @@ struct SessionView: View {
                             .accessibilityHidden(!controlsVisible || model.networkOverlay)
                             if !controlsVisible && !model.networkOverlay {
                                 Button(action: revealControls) {
-                                    Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
+                                    Image(systemName: "chevron.down").frame(width: 44, height: 44).contentShape(Rectangle())
                                 }
                                     .modifier(SessionGlass())
                                     .padding(.top, safeGeometry.safeAreaInsets.top + 8)
@@ -137,16 +136,9 @@ struct SessionView: View {
                             .accessibilityIdentifier("reconnectingBanner")
                         }
                         if model.networkOverlay {
-                            ZStack {
-                                Color.black.opacity(0.75)
-                                VStack(spacing: 16) {
-                                    Image(systemName: model.networkOffline ? "wifi.slash" : "arrow.clockwise").font(.title)
-                                    Text(model.networkOffline ? L("Network disconnected", "网络已断开") : L("Reconnecting…", "正在重新连接…")).font(.headline)
-                                    Text(L("The session will reconnect automatically when the network is available.", "网络恢复后将自动尝试重新连接。")).font(.subheadline).multilineTextAlignment(.center)
-                                    Button(L("Disconnect", "断开连接")) { model.disconnect() }
-                                }.padding(24).frame(maxWidth: 380)
-                            }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .accessibilityIdentifier("networkDisconnectedOverlay")
+                            networkRecovery
+                                .padding(model.ready ? safeGeometry.safeAreaInsets : EdgeInsets())
+                                .background(.black.opacity(0.75))
                         }
                     }
                     .frame(width: viewport.width, height: viewport.height, alignment: .topLeading)
@@ -158,20 +150,15 @@ struct SessionView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(model.ready ? .hidden : .visible, for: .navigationBar)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { model.disconnect() } label: { Image(systemName: "xmark") }
-                        .accessibilityLabel(L("Disconnect", "断开连接"))
-                        .accessibilityIdentifier("disconnectButton")
-                }
-                ToolbarItem(placement: .principal) {
-                    VStack(spacing: 2) {
-                        Text(model.sessionTitle).font(.headline).lineLimit(1)
-                        Text(model.status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            .accessibilityIdentifier("sessionStatus")
+                if !model.needsPIN {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button { model.disconnect() } label: { Image(systemName: "xmark") }
+                            .accessibilityLabel(L("Disconnect", "断开连接"))
+                            .accessibilityIdentifier("disconnectButton")
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    actionsButton
+                ToolbarItem(placement: .principal) {
+                    Text(model.sessionTitle).font(.headline).lineLimit(1).truncationMode(.middle)
                 }
             }
         }
@@ -181,40 +168,34 @@ struct SessionView: View {
                 scrollingShortcuts = false
                 sessionTouchMode = nil
                 keyboard = false; fnKeys = false; modifiers = 0; keyboardFrame = .zero
-                clipboard = false; gestures = false; actions = false; actionsPresented = false
-                pendingSheet = nil
+                actions = false
             }
             revealControls()
         }
         .onChange(of: model.recovering) { _, recovering in
             if recovering {
                 keyboard = false; fnKeys = false; modifiers = 0; keyboardFrame = .zero
-                clipboard = false; gestures = false; actions = false; actionsPresented = false; pendingSheet = nil
+                actions = false
             }
         }
         .onChange(of: keyboard) { _, _ in scrollingShortcuts = false; revealControls() }
         .onChange(of: fnKeys) { _, _ in scrollingShortcuts = false; revealControls() }
+        .onChange(of: windowSize) {
+            // A rotation or window resize moves every target. Allow a full idle
+            // interval to reach them without reopening controls the user hid.
+            if controlsVisible && model.ready { activity = UUID() }
+        }
         .onChange(of: actions) { _, value in
             if value { actionsPresented = true }
             revealControls()
         }
-        .onChange(of: clipboard) { _, _ in revealControls() }
-        .onChange(of: gestures) { _, _ in revealControls() }
         .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.voiceOverStatusDidChangeNotification)) { _ in revealControls() }
         .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.switchControlStatusDidChangeNotification)) { _ in revealControls() }
         .task(id: activity) {
             guard canHideControls else { return }
             do { try await Task.sleep(for: .seconds(4)) } catch { return }
             guard !Task.isCancelled, canHideControls else { return }
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) { controlsVisible = false }
-        }
-        // Focus the rendered native field so system OTP providers can offer a code.
-        .task(id: "\(model.needsPIN)-\(model.authenticationMode)") {
-            pin = ""
-            systemUsername = ""
-            rememberCredentials = false
-            pinFocused = model.needsPIN && model.authenticationMode != "system_account"
-            systemUsernameFocused = model.needsPIN && model.authenticationMode == "system_account"
+            hideControls()
         }
         .task(id: model.certificatePrompt?.id) {
             certificateAlertPresented = false
@@ -233,8 +214,6 @@ struct SessionView: View {
         } message: { prompt in
             Text(prompt.destination + "\n\n" + L("This is your first connection. Confirm this is the destination you want to trust. Its identity will be remembered for future connections.", "这是首次连接，请确认这是您要连接的目标。确认后将记住其身份，后续连接会自动核验。"))
         }
-        .sheet(isPresented: $clipboard) { clipboardSheet }
-        .sheet(isPresented: $gestures) { gestureSheet }
         .sheet(isPresented: $actions, onDismiss: finishSessionAction) { sessionActionsSheet }
         // The keyboard leaves little vertical room for session controls in
         // landscape. Keep those targets usable; forms retain the user's size.
@@ -265,8 +244,11 @@ struct SessionView: View {
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { controlsVisible = true }
         activity = UUID()
     }
+    private func hideControls() {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { controlsVisible = false }
+    }
     private var canHideControls: Bool {
-        model.ready && !keyboard && !actions && !actionsPresented && !clipboard && !gestures && !scrollingShortcuts
+        model.ready && !keyboard && !actions && !actionsPresented && !scrollingShortcuts
             && !UIAccessibility.isVoiceOverRunning && !UIAccessibility.isSwitchControlRunning
     }
     private func shortcutScrollChanged(_ previous: ScrollPhase, _ current: ScrollPhase) {
@@ -275,15 +257,7 @@ struct SessionView: View {
     }
     private func finishSessionAction() {
         actionsPresented = false
-        let destination = pendingSheet
-        pendingSheet = nil
         revealControls()
-        guard model.ready else { return }
-        switch destination {
-        case .clipboard: clipboard = true
-        case .gestures: gestures = true
-        case nil: break
-        }
     }
     private var actionsButton: some View {
         Button { actions = true } label: {
@@ -301,11 +275,16 @@ struct SessionView: View {
                 .accessibilityIdentifier("disconnectButton")
             Spacer(minLength: 8)
             VStack(spacing: 2) {
-                Text(model.sessionTitle).font(.headline).lineLimit(1)
+                Text(model.sessionTitle).font(.headline).lineLimit(1).truncationMode(.middle)
                 Text(model.status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     .accessibilityIdentifier("sessionStatus")
             }
             Spacer(minLength: 8)
+            Button(action: hideControls) {
+                Image(systemName: "chevron.up").frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel(L("Hide controls", "隐藏操作栏"))
+            .accessibilityIdentifier("hideSessionControls")
             actionsButton
         }
         .padding(6).modifier(SessionGlass()).frame(maxWidth: 780)
@@ -316,75 +295,18 @@ struct SessionView: View {
         GeometryReader { geometry in
             ScrollView {
                 VStack(spacing: 16) {
-                    if model.needsPIN {
-                        Image(systemName: "lock.shield").font(.system(size: 32)).foregroundStyle(.tint)
-                            .accessibilityHidden(true)
-                        Text(model.authenticationMode == "system_account" ? L("System account", "系统账户") : model.authenticationMode == "password" ? L("Access password", "访问口令") : model.authenticationMode == "otp" ? L("OTP verification", "OTP 验证") : L("Pair with computer", "与电脑配对")).font(.title3.bold())
-                        Text(model.status).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                        if model.authenticationMode == "system_account" {
-                            TextField(L("System username", "系统用户名"), text: $systemUsername)
-                                .textContentType(.username).textInputAutocapitalization(.never).autocorrectionDisabled()
-                                .focused($systemUsernameFocused).submitLabel(.next)
-                                .onSubmit { systemUsernameFocused = false; pinFocused = true }
-                                .padding(12).background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                                .accessibilityIdentifier("authenticationUsername")
-                            SecureField(L("Login password", "登录密码"), text: $pin)
-                                .textContentType(.password).focused($pinFocused)
-                                .submitLabel(.go).onSubmit(submitAuthentication)
-                                .padding(12).background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                                .accessibilityIdentifier("authenticationSystemPassword")
-                        } else if model.authenticationMode == "password" {
-                            SecureField(L("Access password", "访问口令"), text: $pin)
-                                .textContentType(.password).focused($pinFocused)
-                                .submitLabel(.go).onSubmit(submitAuthentication)
-                                .padding(12).background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                                .accessibilityIdentifier("authenticationPassword")
-                        } else {
-                        TextField(model.authenticationMode == "otp" ? L("Six-digit OTP", "六位动态验证码") : L("Six-digit PIN", "六位配对码"), text: $pin)
-                            .font(.title2.monospacedDigit()).multilineTextAlignment(.center)
-                            .keyboardType(.numberPad)
-                            .textContentType(model.authenticationMode == "otp" ? .oneTimeCode : nil)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                            .focused($pinFocused)
-                            .padding(12).background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-                            .accessibilityIdentifier(model.authenticationMode == "otp" ? "authenticationOTP" : "pairingPIN")
-                            .onChange(of: pin) { _, value in
-                                pin = String(value.filter { $0.isASCII && $0.isNumber }.prefix(6))
-                            }
-                        }
-                        if model.authenticationMode == "otp" {
-                            Text(L("Use a code suggested above the keyboard, or choose AutoFill in the text field menu to fill from 1Password or another authenticator.", "可使用键盘上方建议的验证码，或在输入框的“自动填充”菜单中选择 1Password 等验证器。"))
-                                .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                                .accessibilityIdentifier("otpAutofillHint")
-                        }
-                        if model.authenticationMode == "system_account" || model.authenticationMode == "password" {
-                            Toggle(L("Remember credentials in Keychain", "记住凭据并存入钥匙串"), isOn: $rememberCredentials)
-                                .accessibilityIdentifier("rememberNativeCredentials")
-                        }
-                        Button(action: submitAuthentication) {
-                            Text(L("Connect", "连接")).frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(PrimaryActionStyle()).controlSize(.large).disabled(!canSubmitAuthentication)
-                        .accessibilityIdentifier("pairingConnect")
-                    } else if model.certificateDestination != nil {
+                    if model.certificateDestination != nil {
                         Image(systemName: "checkmark.shield").font(.system(size: 32)).foregroundStyle(.tint)
                         Text(model.status).font(.headline).multilineTextAlignment(.center)
                     } else if model.isConnecting {
                         ProgressView().controlSize(.large)
                         Text(model.status).font(.headline).multilineTextAlignment(.center)
                     } else {
-                        Image(systemName: "network.slash").font(.system(size: 32)).foregroundStyle(.secondary)
-                            .accessibilityHidden(true)
-                        Text(model.status).font(.title3.bold()).multilineTextAlignment(.center)
-                        Button { model.retry() } label: {
-                            Label(L("Reconnect", "重新连接"), systemImage: "arrow.clockwise")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(PrimaryActionStyle()).controlSize(.large)
+                        disconnected
                     }
-                    if let error = model.error {
+                    if (model.certificateDestination != nil || model.isConnecting), let error = model.error {
                         Label(error, systemImage: "exclamationmark.circle")
-                            .font(.footnote).foregroundStyle(.red).textSelection(.enabled)
+                            .font(.footnote).textSelection(.enabled)
                     }
                 }
                 .frame(maxWidth: 420).padding(24)
@@ -395,27 +317,84 @@ struct SessionView: View {
         }
     }
 
-    private var canSubmitAuthentication: Bool {
-        let hasPassword = !pin.isEmpty && pin.utf8.count <= 1024
-        switch model.authenticationMode {
-        case "system_account":
-            return hasPassword && !systemUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && systemUsername.utf8.count <= 256
-        case "password": return hasPassword
-        default: return pin.count == 6
+    private var networkRecovery: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                Image(systemName: model.networkOffline ? "wifi.slash" : "arrow.clockwise")
+                    .font(.title).accessibilityHidden(true)
+                Text(model.networkOffline ? L("Network disconnected", "网络已断开") : L("Reconnecting…", "正在重新连接…"))
+                    .font(.headline)
+                Text(model.networkOffline
+                     ? L("The session will reconnect automatically when the network is available.", "网络恢复后将自动尝试重新连接。")
+                     : L("Keep this screen open while we reconnect.", "请保持此页面打开，等待重新连接。"))
+                    .font(.subheadline)
+                Button(L("Disconnect", "断开连接")) { model.disconnect() }
+                    .buttonStyle(.glass).controlSize(.large)
+            }
+            .multilineTextAlignment(.center)
+            .padding(24).frame(maxWidth: 420).frame(maxWidth: .infinity)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .defaultScrollAnchor(.center, for: .alignment)
+        .dynamicTypeSize(dynamicTypeSize)
+        .accessibilityIdentifier("networkDisconnectedOverlay")
+    }
+
+    private var disconnected: some View {
+        let editor = model.sessionEditor
+        let updateCredentials = (model.savedCredentialsRejected || model.sessionFailure == .vncAuthentication)
+            && editor != nil
+        return VStack(spacing: 16) {
+            Image(systemName: updateCredentials ? "key" : "network.slash")
+                .font(.system(size: 32)).foregroundStyle(.secondary).accessibilityHidden(true)
+            Text(updateCredentials ? L("Check sign-in details", "请检查登录信息") : model.status)
+                .font(.title3.bold()).multilineTextAlignment(.center)
+            if let failure = model.sessionFailure {
+                Text(failure.advice).font(.subheadline).foregroundStyle(Color(.mobileSecondaryText))
+                    .multilineTextAlignment(.center)
+                    .accessibilityIdentifier("sessionRecoveryHint")
+            } else if let error = model.error {
+                Text(error).font(.subheadline).foregroundStyle(Color(.mobileSecondaryText))
+                    .multilineTextAlignment(.center).textSelection(.enabled)
+            }
+            if updateCredentials, let editor {
+                editButton(editor).buttonStyle(PrimaryActionStyle())
+            } else {
+                reconnectButton.buttonStyle(PrimaryActionStyle())
+            }
+            if updateCredentials {
+                reconnectButton.buttonStyle(.glass)
+            } else if let editor {
+                editButton(editor).buttonStyle(.glass)
+            }
+            if model.sessionFailure != nil, !model.savedCredentialsRejected, let error = model.error {
+                DisclosureGroup {
+                    Text(error).font(.footnote).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("sessionDiagnostic")
+                } label: {
+                    Text(L("Technical details", "技术详情")).font(.subheadline)
+                        .frame(minHeight: 44)
+                }
+                .tint(Color(.mobileLink))
+            }
+        }
+        .controlSize(.large)
+    }
+
+    private var reconnectButton: some View {
+        Button { model.retry() } label: {
+            Label(L("Reconnect", "重新连接"), systemImage: "arrow.clockwise")
+                .frame(maxWidth: .infinity)
         }
     }
 
-    private func submitAuthentication() {
-        guard model.needsPIN, canSubmitAuthentication else { return }
-        pinFocused = false
-        systemUsernameFocused = false
-        if model.authenticationMode == "system_account" {
-            model.submitSystemAccount(username: systemUsername, password: pin, remember: rememberCredentials)
-        } else {
-            model.submitPIN(pin, remember: rememberCredentials)
+    private func editButton(_ editor: ConnectionEditor) -> some View {
+        Button { editConnection(editor) } label: {
+            Label(L("Edit connection", "编辑连接"), systemImage: "pencil")
+                .frame(maxWidth: .infinity)
         }
-        pin = ""; systemUsername = ""; rememberCredentials = false
+        .accessibilityIdentifier("editDisconnectedConnection")
     }
 
     static let functionKeys: [(title: String, code: Int)] = [
@@ -507,47 +486,56 @@ struct SessionView: View {
             .contentShape(Rectangle())
     }
 
-    private var clipboardSheet: some View {
-        NavigationStack {
-            Form {
-                Section(L("Send to computer", "发送到电脑")) {
-                    TextEditor(text: $clipboardText).frame(minHeight: 140)
-                        .accessibilityLabel(L("Clipboard text", "剪贴板文本"))
-                    PasteButton(payloadType: String.self) { strings in clipboardText = strings.joined(separator: "\n") }
-                    Button(L("Send text", "发送文本")) {
-                        if model.sendClipboard(clipboardText) { clipboard = false }
-                    }
-                    .disabled(clipboardText.isEmpty)
-                }
-                Section {
-                    Button(L("Copy computer clipboard", "复制电脑剪贴板")) {
-                        if model.copyRemoteClipboard() { clipboard = false }
+    private var clipboardEditor: some View {
+        Form {
+            Section(L("Send to computer", "发送到电脑")) {
+                TextEditor(text: $clipboardText).frame(minHeight: 140)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .accessibilityLabel(L("Clipboard text", "剪贴板文本"))
+                PasteButton(payloadType: String.self) { strings in clipboardText = strings.joined(separator: "\n") }
+                Button(L("Send text", "发送文本")) {
+                    if model.sendClipboard(clipboardText) {
+                        clipboardText = ""
+                        actions = false
                     }
                 }
-                Section {
-                    if let url = URL(string: UIApplication.openSettingsURLString) {
-                        Button {
-                            UIApplication.shared.open(url)
-                        } label: {
-                            Label(L("Open system settings", "打开系统设置"), systemImage: "gearshape")
-                        }
-                    }
-                } footer: {
-                    Text(L(
-                        "Text clipboard syncs automatically in both directions during the session. To avoid system paste prompts when switching apps, set Paste from Other Apps to Allow in Settings.",
-                        "会话中已开启自动双向文本剪贴板同步。若切换应用时系统反复弹出粘贴确认，可在系统设置中将“从其他 App 粘贴”设为“允许”。"
-                    ))
-                }
-                if let error = model.error {
-                    Section { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red) }
+                .disabled(clipboardText.isEmpty)
+            }
+            Section {
+                Button(L("Copy computer clipboard", "复制电脑剪贴板")) {
+                    if model.copyRemoteClipboard() { actions = false }
                 }
             }
-            .modifier(SessionContentWidth())
-            .navigationTitle(L("Clipboard", "剪贴板")).navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L("Done", "完成")) { clipboard = false } } }
+            Section {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    Button {
+                        UIApplication.shared.open(url)
+                    } label: {
+                        Label(L("Open system settings", "打开系统设置"), systemImage: "gearshape")
+                    }
+                }
+            } footer: {
+                Text(L(
+                    "Text clipboard syncs automatically in both directions during the session. To avoid system paste prompts when switching apps, set Paste from Other Apps to Allow in Settings.",
+                    "会话中已开启自动双向文本剪贴板同步。若切换应用时系统反复弹出粘贴确认，可在系统设置中将“从其他 App 粘贴”设为“允许”。"
+                ))
+            }
+            if let error = model.error {
+                Section { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red) }
+            }
         }
-        .dynamicTypeSize(dynamicTypeSize)
+        .modifier(MobileContentWidth())
+        .navigationTitle(L("Clipboard", "剪贴板")).navigationBarTitleDisplayMode(.inline)
+        .onAppear { keyboard = false }
+        .toolbar { doneAction }
     }
+
+    @ToolbarContentBuilder private var doneAction: some ToolbarContent {
+        ToolbarItem(placement: .confirmationAction) {
+            Button(L("Done", "完成")) { actions = false }
+        }
+    }
+
     private var sessionActionsSheet: some View {
         NavigationStack {
             List {
@@ -556,7 +544,11 @@ struct SessionView: View {
                         mode: touchModeBinding,
                         modes: model.isMobileHost ? TouchMode.allCases : TouchMode.desktopCases
                     )
-                    Button { keyboard = false; pendingSheet = .gestures; actions = false } label: {
+                    NavigationLink {
+                        TouchGestureGuide(mode: effectiveTouchMode)
+                            .onAppear { keyboard = false }
+                            .toolbar { doneAction }
+                    } label: {
                         Label(L("Touch gestures", "触控手势"), systemImage: "hand.draw")
                     }
                 }
@@ -582,7 +574,7 @@ struct SessionView: View {
                             }
                         }
                         if model.remoteClipboard {
-                            Button { keyboard = false; pendingSheet = .clipboard; actions = false } label: {
+                            NavigationLink { clipboardEditor } label: {
                                 Label(L("Clipboard", "剪贴板"), systemImage: "doc.on.clipboard")
                             }
                         }
@@ -590,44 +582,11 @@ struct SessionView: View {
                 }
             }
             .accessibilityIdentifier("sessionActionsList")
-            .modifier(SessionContentWidth())
+            .modifier(MobileContentWidth())
             .navigationTitle(L("Session actions", "会话操作")).navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L("Done", "完成")) { actions = false } } }
+            .toolbar { doneAction }
         }
         .dynamicTypeSize(dynamicTypeSize)
-    }
-    private var gestureSheet: some View {
-        NavigationStack {
-            List {
-                if effectiveTouchMode == .nativeTouch {
-                    Text(L("Tap, swipe or pinch on the remote screen just as you would on the device itself.",
-                           "在远端屏幕上轻点、滑动或双指捏合，操作方式与直接使用该设备相同。"))
-                } else {
-                    desktopGestureGuide
-                }
-            }
-            .modifier(SessionContentWidth())
-            .navigationTitle(L("Touch gestures", "触控手势")).navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L("Done", "完成")) { gestures = false } } }
-        }
-        .dynamicTypeSize(dynamicTypeSize)
-    }
-
-    @ViewBuilder private var desktopGestureGuide: some View {
-        if effectiveTouchMode == .trackpad {
-            LabeledContent(L("Move pointer", "移动指针"), value: L("Slide one finger", "单指滑动"))
-        }
-        LabeledContent(L("Click", "单击"), value: L("Tap", "轻点"))
-        LabeledContent(L("Right-click", "右键"), value: L("Two-finger tap", "双指轻点"))
-        LabeledContent(
-            L("Drag", "拖动"),
-            value: effectiveTouchMode == .trackpad
-                ? L("Touch and hold, or tap twice and drag", "长按后移动，或轻点两次按住拖动")
-                : L("Touch and hold, then move", "长按后移动")
-        )
-        LabeledContent(L("Scroll computer", "滚动电脑页面"), value: L("Two-finger swipe", "双指滑动"))
-        LabeledContent(L("Zoom", "缩放"), value: L("Pinch", "双指捏合"))
-        LabeledContent(L("Pan zoomed picture", "平移放大画面"), value: effectiveTouchMode == .direct ? L("One-finger swipe", "单指滑动") : L("Three-finger swipe", "三指滑动"))
     }
 }
 
@@ -636,12 +595,5 @@ struct SessionGlass: ViewModifier {
         content.foregroundStyle(.white)
             .background(Color.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 24))
             .glassEffect(.regular.tint(.black.opacity(0.3)), in: RoundedRectangle(cornerRadius: 24))
-    }
-}
-
-private struct SessionContentWidth: ViewModifier {
-    func body(content: Content) -> some View {
-        content.frame(maxWidth: 720).frame(maxWidth: .infinity)
-            .background(Color(uiColor: .systemGroupedBackground))
     }
 }

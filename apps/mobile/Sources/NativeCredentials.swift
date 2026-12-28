@@ -1,6 +1,37 @@
 import SwiftUI
 
-struct NativeCredential: Codable, Identifiable {
+/// SwiftUI's sheet onDismiss runs after AutoFill has seen the fields disappear.
+/// Listen for a committed dismissal, keeping the fields intact if the user
+/// pulls the sheet partway down and then changes their mind.
+struct LoginSheetDismissal: UIViewControllerRepresentable {
+    var onDismiss: () -> Void
+
+    func makeUIViewController(context: Context) -> Observer { Observer() }
+
+    func updateUIViewController(_ observer: Observer, context: Context) {
+        observer.onDismiss = onDismiss
+    }
+
+    final class Observer: UIViewController {
+        var onDismiss: (() -> Void)?
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            // The presented controller owns the transition, not its child observer.
+            guard let transitionCoordinator,
+                  transitionCoordinator.viewController(forKey: .from)?.isBeingDismissed == true else { return }
+            if transitionCoordinator.isInteractive {
+                transitionCoordinator.notifyWhenInteractionChanges { [weak self] context in
+                    if !context.isCancelled { self?.onDismiss?() }
+                }
+            } else {
+                onDismiss?()
+            }
+        }
+    }
+}
+
+struct NativeCredential: Codable, Identifiable, Equatable {
     var host: [UInt8]
     var mode: String
     var value: String
@@ -47,9 +78,9 @@ extension ControllerModel {
         let data = try await credentialCall(["op":"load", "request":try draft.request(audio:false, clipboard:false)])
         return try JSONDecoder().decode([NativeCredential].self, from:data)
     }
-    func saveNativeCredentials(_ draft: ConnectionDraft) async throws {
-        guard !draft.nativeCredentials.isEmpty, let original = draft.nativeCredentialRequest else { return }
-        let edits = try JSONSerialization.jsonObject(with:JSONEncoder().encode(draft.nativeCredentials))
+    func saveNativeCredentials(_ draft: ConnectionDraft, changes: [NativeCredential]) async throws {
+        guard !changes.isEmpty, let original = draft.nativeCredentialRequest else { return }
+        let edits = try JSONSerialization.jsonObject(with:JSONEncoder().encode(changes))
         _ = try await credentialCall(["op":"save", "request":try draft.request(audio:false, clipboard:false),
                                       "original_request":original, "edits":edits])
     }

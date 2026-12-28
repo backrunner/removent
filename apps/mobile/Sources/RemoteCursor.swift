@@ -108,7 +108,8 @@ enum RemoteCursorRenderer {
         let canvasSize = CGSize(width: 20, height: 25)
 
         let format = UIGraphicsImageRendererFormat()
-        format.scale = max(UIScreen.main.scale, 4.0)
+        // Cached across windows. Supersample independently of the main display.
+        format.scale = max(format.scale, 4.0)
         format.opaque = false
 
         let image = UIGraphicsImageRenderer(size: canvasSize, format: format).image { ctx in

@@ -147,14 +147,14 @@ final class ConnectionSyncService: ObservableObject {
             } catch { localError = error.localizedDescription }
         }
     }
-    func resolve(_ id: String, keepLocal: Bool) {
-        Task {
-            do {
-                try await update(["op": "resolve", "id": id, "keep_local": keepLocal])
-                didChange?()
-                if running { scheduleRefresh(force: true) }
-            } catch { localError = error.localizedDescription }
-        }
+    func resolve(_ conflict: CloudSyncConflict, keepLocal: Bool) async {
+        do {
+            try await update(["op": "resolve_if_unchanged", "id": conflict.id, "keep_local": keepLocal,
+                              "local_revision": conflict.local_revision, "remote_revision": conflict.remote_revision])
+            localError = nil
+            didChange?()
+            if running { scheduleRefresh(force: true) }
+        } catch { localError = error.localizedDescription }
     }
     private func update(_ command: [String: Any]) async throws {
         let result = try await call(command)

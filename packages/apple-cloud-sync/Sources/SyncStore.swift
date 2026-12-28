@@ -28,11 +28,14 @@ struct CloudSyncConflict: Decodable, Identifiable {
     let id: String
     let local: CloudSyncConnection?
     let remote: CloudSyncConnection?
+    let local_revision: String
+    let remote_revision: String
 }
 struct CloudSyncConnection: Decodable {
     struct Relay: Decodable {
         let endpoint: String
         let transport: String
+        let server_name: String?
         let server_fingerprint: String
         let host_fingerprint: String
     }

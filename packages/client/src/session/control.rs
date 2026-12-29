@@ -26,8 +26,11 @@ pub(super) fn build_session(
         hevc_fallback: cfg!(windows)
             && host_features & removent_proto::feature_bits::HEVC_WITH_FALLBACK != 0,
         supports_network_hint: host_features & removent_proto::feature_bits::NETWORK_HINT != 0,
+        video_datagram: host_features & removent_proto::feature_bits::VIDEO_DATAGRAM != 0,
         ..Default::default()
     }));
+
+    let feedback = Arc::new(VideoFeedback::default());
 
     // Media receive: stream count follows the negotiation result (when audio.enabled is
     // off there is only a video stream).
@@ -40,6 +43,7 @@ pub(super) fn build_session(
         cmd_tx.clone(),
         last_kf.clone(),
         network_state.clone(),
+        feedback.clone(),
     );
 
     // Session-level clipboard state: the pump and poller share the suppress singleton
@@ -122,15 +126,107 @@ pub(super) fn build_session(
         closed: Some(closed_tx),
     };
     let clean_end = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let quic_qos_degraded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let quic_blackholed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let pump_clean_end = clean_end.clone();
+    let pump_qos_degraded = quic_qos_degraded.clone();
+    let pump_blackholed = quic_blackholed.clone();
+    let pump_feedback = feedback;
+    let pump_net_state = network_state.clone();
     let pump_pong = last_pong_us.clone();
+    let pump_conn = conn.clone();
     let pump = tokio::spawn(async move {
         let _cleanup = cleanup;
         let mut writer =
             removent_net::control_writer::ControlWriter::with_clipboard(sink, clipboard_tx);
         let fallback_clip_state = ClipSyncState::new(&removent_core::MemoryClipboard::default());
+        // Zero-protocol-noise transport liveness & ISP UDP QoS watchdog:
+        // 1. Silent UDP blackhole: if >=3 outbound QUIC datagrams go completely unanswered
+        //    for 4.0s, interrupt early instead of waiting 10s idle.
+        // 2. Sustained severe UDP QoS loss/policing: if 4 consecutive 1s windows observe
+        //    >=12% upstream QUIC packet loss or >=15% unrecovered downstream FEC video gaps,
+        //    flag `quic_qos_degraded` and close QUIC so recovery immediately hot-switches
+        //    the live session to native TLS-1.3 TCP using `resume_token`.
+        let init_stats = pump_conn.inner().stats();
+        let mut last_rx_datagrams = init_stats.udp_rx.datagrams;
+        let mut tx_at_last_rx = init_stats.udp_tx.datagrams;
+        let mut last_rx_at = std::time::Instant::now();
+        let mut prev_sent_packets = init_stats.path.sent_packets;
+        let mut prev_lost_packets = init_stats.path.lost_packets;
+        let mut prev_decoded_frames = 0u64;
+        let mut prev_unrecovered_gaps = 0u64;
+        let mut qos_bad_streak = 0u8;
+        let mut liveness_tick = tokio::time::interval(Duration::from_secs(1));
+        liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                _ = liveness_tick.tick(), if !pump_conn.is_tcp() => {
+                    let st = pump_conn.inner().stats();
+                    let now = std::time::Instant::now();
+                    if st.udp_rx.datagrams != last_rx_datagrams {
+                        last_rx_datagrams = st.udp_rx.datagrams;
+                        tx_at_last_rx = st.udp_tx.datagrams;
+                        last_rx_at = now;
+                    } else if now.duration_since(last_rx_at) >= Duration::from_millis(4000)
+                        && st.udp_tx.datagrams >= tx_at_last_rx.saturating_add(3)
+                    {
+                        tracing::warn!(
+                            silent_ms = now.duration_since(last_rx_at).as_millis() as u64,
+                            "transport silent despite outbound QUIC probes; interrupting for fast recovery"
+                        );
+                        pump_blackholed.store(true, std::sync::atomic::Ordering::Release);
+                        pump_conn
+                            .inner()
+                            .close(removent_net::quinn::VarInt::from_u32(0), b"liveness timeout");
+                        break;
+                    }
+
+                    let paused = pump_net_state.lock().unwrap().paused;
+                    let sent_delta = st.path.sent_packets.saturating_sub(prev_sent_packets);
+                    let lost_delta = st.path.lost_packets.saturating_sub(prev_lost_packets);
+                    prev_sent_packets = st.path.sent_packets;
+                    prev_lost_packets = st.path.lost_packets;
+
+                    let cur_decoded = pump_feedback
+                        .decoded_frames
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    let cur_gaps = pump_feedback
+                        .unrecovered_gaps
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    let decoded_delta = cur_decoded.saturating_sub(prev_decoded_frames);
+                    let gap_delta = cur_gaps.saturating_sub(prev_unrecovered_gaps);
+                    prev_decoded_frames = cur_decoded;
+                    prev_unrecovered_gaps = cur_gaps;
+
+                    let severe_upstream_loss = sent_delta >= 8
+                        && lost_delta.saturating_mul(100) >= sent_delta.saturating_mul(12);
+                    let total_video_events = decoded_delta.saturating_add(gap_delta);
+                    let severe_downstream_policing = !paused
+                        && gap_delta >= 1
+                        && gap_delta.saturating_mul(100)
+                            >= total_video_events.max(1).saturating_mul(15);
+
+                    if severe_upstream_loss || severe_downstream_policing {
+                        qos_bad_streak = qos_bad_streak.saturating_add(1);
+                        if qos_bad_streak >= 4 {
+                            tracing::warn!(
+                                sent_delta,
+                                lost_delta,
+                                decoded_delta,
+                                gap_delta,
+                                "sustained QUIC UDP packet loss/policing detected; hot-switching session to TCP"
+                            );
+                            pump_qos_degraded.store(true, std::sync::atomic::Ordering::Release);
+                            pump_conn.inner().close(
+                                removent_net::quinn::VarInt::from_u32(0),
+                                b"quic qos degraded -> tcp fallback",
+                            );
+                            break;
+                        }
+                    } else {
+                        qos_bad_streak = 0;
+                    }
+                }
                 result = writer.progress(), if writer.has_pending() => {
                     if !matches!(result, Ok(false)) { break; }
                 }
@@ -280,6 +376,8 @@ pub(super) fn build_session(
         tasks,
         closed,
         clean_end,
+        quic_qos_degraded,
+        quic_blackholed,
     })
 }
 

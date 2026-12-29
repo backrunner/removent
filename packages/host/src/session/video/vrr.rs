@@ -97,15 +97,25 @@ impl VrrScheduler {
         let demand_fps = if continuous_input || large_dirty {
             budget
         } else if discrete_input {
-            if dirty_ratio.is_some_and(|r| r >= 0.15) {
+            if !wan_constrained || dirty_ratio.is_some_and(|r| r >= 0.15) {
                 budget
             } else {
                 budget.min(30)
             }
         } else if medium_dirty {
-            budget.min(if wan_constrained { 24 } else { 30 })
+            if wan_constrained {
+                budget.min(24)
+            } else {
+                // On unconstrained LAN/high-headroom paths, allow passive windows
+                // (e.g. embedded video playback or animations) to run at full FPS.
+                budget
+            }
         } else if tiny_dirty {
-            budget.min(if wan_constrained { 12 } else { 15 })
+            if wan_constrained {
+                budget.min(12)
+            } else {
+                budget.min(60)
+            }
         } else {
             // Capture backends without dirty-rect metadata retain full budget FPS
             // so motion and deterministic tests are never unexpectedly throttled.

@@ -150,7 +150,7 @@ struct NearbyDevice: Identifiable, Equatable {
 
 struct ConnectionDraft: Identifiable {
     var id = UUID()
-    var videoQuality = VideoQuality.standard
+    var videoQuality = VideoQuality.ultra
     var bookmarkID: String?
     var name = ""
     var `protocol` = ConnectionProtocol.removent
@@ -185,7 +185,7 @@ struct ConnectionDraft: Identifiable {
     }
     init(_ bookmark: Bookmark) {
         original = bookmark
-        videoQuality = bookmark.video_quality ?? .standard
+        videoQuality = bookmark.video_quality ?? .ultra
         bookmarkID = bookmark.id; name = bookmark.name; `protocol` = bookmark.protocol
         host = bookmark.host; port = String(bookmark.port); username = bookmark.username
         domain = bookmark.domain; allowUntrustedCertificate = bookmark.accept_invalid_certificate

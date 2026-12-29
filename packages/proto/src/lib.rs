@@ -3,7 +3,13 @@
 pub mod constants;
 pub mod frames;
 pub mod msg;
+pub mod video_datagram;
 pub mod video_quality;
+pub use video_datagram::{
+    MAX_FEC_GROUP_SIZE, MAX_PENDING_DATAGRAM_FRAMES, MIN_DATAGRAM_SHARD_STRIDE,
+    VideoDatagramAssembler, VideoDatagramHeader, choose_fec_group_size, packetize_video_datagrams,
+    parse_video_datagram, write_video_datagram_header,
+};
 pub use video_quality::{MAX_VIDEO_BITRATE_KBPS, MAX_VIDEO_FPS, VideoQuality};
 
 pub use constants::*;

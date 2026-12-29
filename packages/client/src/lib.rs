@@ -22,7 +22,8 @@ pub use jitter::{AudioPacketIn, JitterBuffer, PopOutcome};
 pub use removent_media_codec::NativePixelBuffer;
 pub use session::{
     ClientConfig, ClientSession, ConnectError, DecodedFrame, PinRequest, connect_session,
-    connect_session_with_confirmation, quick_resume,
+    connect_session_dual_path, connect_session_happy_eyeballs, connect_session_with_confirmation,
+    quick_resume,
 };
 pub use vnc::{VncError, VncSession, connect_vnc, connect_vnc_with_credentials};
 

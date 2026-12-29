@@ -50,6 +50,141 @@ pub async fn confirm_quic_peer(
     Ok(connection)
 }
 
+/// Confirm a first-use peer certificate across QUIC with automatic staggered
+/// fallback to native TLS-1.3 TCP when UDP is blocked by the network/ISP.
+pub async fn confirm_rvp_peer(
+    endpoint: &quinn::Endpoint,
+    addresses: &[SocketAddr],
+    server_name: &str,
+    identity: &removent_core::DeviceIdentity,
+    pin: crate::PinState,
+    prefer_tcp: bool,
+    confirmation: CertificateConfirmation,
+) -> Result<(RvpConnection, SocketAddr), NetError> {
+    let primary = *addresses
+        .first()
+        .ok_or_else(|| NetError::Endpoint("no target addresses resolved".into()))?;
+    async fn dial_dual(
+        endpoint: &quinn::Endpoint,
+        primary: SocketAddr,
+        addresses: &[SocketAddr],
+        name: &str,
+        identity: &removent_core::DeviceIdentity,
+        pin: crate::PinState,
+        prefer_tcp: bool,
+    ) -> Result<(RvpConnection, SocketAddr), NetError> {
+        if prefer_tcp
+            && let Ok(res) = crate::transport::connect_tcp_rvp(
+                addresses,
+                name,
+                identity,
+                pin.clone(),
+                Duration::from_secs(8),
+            )
+            .await
+        {
+            return Ok(res);
+        }
+        let quic_fut = async {
+            let connecting = endpoint
+                .connect(primary, name)
+                .map_err(|e| NetError::Tls(e.to_string()))?;
+            let q = tokio::time::timeout(Duration::from_secs(10), connecting)
+                .await
+                .map_err(|_| NetError::Tls("Certificate connection timed out".into()))?
+                .map_err(|e| NetError::Tls(e.to_string()))?;
+            Ok::<_, NetError>((RvpConnection::new(q), primary))
+        };
+        let tcp_fut = async {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            crate::transport::connect_tcp_rvp(
+                addresses,
+                name,
+                identity,
+                pin,
+                Duration::from_secs(10),
+            )
+            .await
+        };
+        tokio::pin!(quic_fut);
+        tokio::pin!(tcp_fut);
+        let mut quic_done = false;
+        let mut tcp_done = false;
+        let mut first_err: Option<NetError> = None;
+        loop {
+            tokio::select! {
+                biased;
+                res = &mut quic_fut, if !quic_done => {
+                    quic_done = true;
+                    match res {
+                        Ok(winner) => return Ok(winner),
+                        Err(e) => {
+                            if tcp_done { return Err(e); }
+                            first_err = Some(e);
+                        }
+                    }
+                }
+                res = &mut tcp_fut, if !tcp_done => {
+                    tcp_done = true;
+                    match res {
+                        Ok(winner) => return Ok(winner),
+                        Err(e) => {
+                            if quic_done { return Err(first_err.unwrap_or(e)); }
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (probe, _) = dial_dual(
+        endpoint,
+        primary,
+        addresses,
+        server_name,
+        identity,
+        pin.clone(),
+        prefer_tcp,
+    )
+    .await?;
+    let used_tcp = probe.is_tcp();
+    let fingerprint = probe
+        .peer_fingerprint()
+        .ok_or_else(|| NetError::Tls("Peer certificate missing".into()))?;
+    probe
+        .inner()
+        .close(0u32.into(), b"certificate probe complete");
+    let (tx, rx) = oneshot::channel();
+    confirmation(fingerprint, tx);
+    let accepted = tokio::time::timeout(Duration::from_secs(120), rx)
+        .await
+        .map_err(|_| NetError::Tls("Certificate confirmation expired".into()))?
+        .map_err(|_| NetError::Tls("Certificate confirmation cancelled".into()))?;
+    if !accepted {
+        return Err(NetError::Tls("Certificate was not trusted".into()));
+    }
+    let (connection, chosen) = dial_dual(
+        endpoint,
+        primary,
+        addresses,
+        server_name,
+        identity,
+        pin,
+        prefer_tcp || used_tcp,
+    )
+    .await?;
+    if connection.peer_fingerprint() != Some(fingerprint) {
+        connection
+            .inner()
+            .close(0u32.into(), b"certificate changed");
+        return Err(NetError::Tls(
+            "Certificate changed after confirmation".into(),
+        ));
+    }
+    Ok((connection, chosen))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

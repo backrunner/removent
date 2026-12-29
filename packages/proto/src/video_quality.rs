@@ -9,14 +9,39 @@ pub const MAX_VIDEO_BITRATE_KBPS: u32 = 256_000;
 #[serde(rename_all = "snake_case")]
 pub enum VideoQuality {
     Low,
-    #[default]
     Standard,
     High,
+    #[default]
     Ultra,
 }
 
 impl VideoQuality {
     pub const ALL: [Self; 4] = [Self::Low, Self::Standard, Self::High, Self::Ultra];
+
+    /// Encode `FAST_START` plus this `VideoQuality` tier into `HandshakeClient::feature_bits`.
+    pub const fn to_fast_feature_bits(self) -> u64 {
+        let code: u64 = match self {
+            Self::Low => 0,
+            Self::Standard => 1,
+            Self::High => 2,
+            Self::Ultra => 3,
+        };
+        crate::constants::feature_bits::FAST_START
+            | (code << crate::constants::feature_bits::FAST_QUALITY_SHIFT)
+    }
+
+    /// Decode `VideoQuality` from `HandshakeClient::feature_bits` when `FAST_START` is set.
+    pub const fn from_fast_feature_bits(bits: u64) -> Option<Self> {
+        if bits & crate::constants::feature_bits::FAST_START == 0 {
+            return None;
+        }
+        match (bits >> crate::constants::feature_bits::FAST_QUALITY_SHIFT) & 0b11 {
+            0 => Some(Self::Low),
+            1 => Some(Self::Standard),
+            2 => Some(Self::High),
+            _ => Some(Self::Ultra),
+        }
+    }
 
     pub fn min_height(self) -> u32 {
         if self == Self::Low { 480 } else { 540 }
@@ -110,6 +135,15 @@ mod tests {
         assert_eq!((video.max_fps, video.max_bitrate_kbps), (60, 99_532));
         video.limit_h264(1920, 1080);
         assert_eq!(video.max_fps, 60);
+    }
+
+    #[test]
+    fn fast_feature_bits_round_trip_all_tiers() {
+        assert_eq!(VideoQuality::from_fast_feature_bits(0), None);
+        for q in VideoQuality::ALL {
+            let bits = q.to_fast_feature_bits() | crate::constants::feature_bits::DYNAMIC_VIDEO;
+            assert_eq!(VideoQuality::from_fast_feature_bits(bits), Some(q));
+        }
     }
 
     #[test]

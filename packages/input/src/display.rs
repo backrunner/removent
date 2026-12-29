@@ -254,8 +254,25 @@ impl DisplayGeometry {
 }
 
 #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
-pub fn capture_frame_rate(_id: u32) -> u8 {
-    30
+pub fn capture_frame_rate(id: u32) -> u8 {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DISPLAY").is_none() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return 60;
+    }
+    let monitors = xcap::Monitor::all().unwrap_or_default();
+    let freq = monitors
+        .iter()
+        .find(|m| m.id().ok() == Some(id))
+        .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
+        .or_else(|| monitors.first())
+        .and_then(|m| m.frequency().ok())
+        .unwrap_or(0.0);
+    if freq.is_finite() && freq > 0.0 {
+        freq.ceil()
+            .clamp(1.0, f64::from(removent_proto::MAX_VIDEO_FPS)) as u8
+    } else {
+        60
+    }
 }
 #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
 impl DisplayGeometry {

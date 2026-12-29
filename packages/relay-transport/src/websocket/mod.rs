@@ -2,8 +2,10 @@
 //! TLS terminates at the edge; native device authentication stays inside RVP.
 mod client;
 mod server;
+pub(crate) use client::{bridge_client_tunnel, connect_quic_fallback, probe_tls_fingerprint};
 pub use client::{connect, connect_with_invitation, host_loop, start_client};
 pub use server::serve;
+pub(crate) use server::serve_stream;
 
 use anyhow::{Result, bail, ensure};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -45,7 +47,7 @@ pub(crate) struct Sender {
 }
 
 impl Sender {
-    fn acknowledge(&self, bytes: Bytes) -> Result<()> {
+    pub(crate) fn acknowledge(&self, bytes: Bytes) -> Result<()> {
         self.tx
             .try_send(bytes)
             .map_err(|_| anyhow::anyhow!("Could not enqueue relay registration acknowledgement"))
@@ -53,10 +55,10 @@ impl Sender {
 
     /// One blocked controller must not hold up forwarding from the host to
     /// other routes. The inner QUIC connection recovers dropped datagrams.
-    fn try_forward(&self, bytes: Bytes) -> bool {
+    pub(crate) fn try_forward(&self, bytes: Bytes) -> bool {
         !self.stop.is_cancelled() && self.tx.try_send(bytes).is_ok()
     }
-    async fn raw(&self, bytes: Bytes) -> Result<()> {
+    pub(crate) async fn raw(&self, bytes: Bytes) -> Result<()> {
         ensure!(!self.stop.is_cancelled(), "WebSocket relay disconnected");
         if let Ok(result) =
             tokio::time::timeout(Duration::from_millis(50), self.tx.send(bytes)).await

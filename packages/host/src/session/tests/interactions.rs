@@ -10,7 +10,7 @@ async fn pump_with_input(
 ) -> (
     ControlSink,
     tokio::task::JoinHandle<()>,
-    (mpsc::Sender<ControlMsg>, removent_net::quinn::RecvStream),
+    (mpsc::Sender<ControlMsg>, removent_net::RvpRecvStream),
 ) {
     let (send, recv_client) = client.inner().open_bi().await.unwrap();
     let mut sink = ControlSink::new(send, removent_net::ControlCodec);

@@ -92,9 +92,17 @@ async fn run() -> Result<Option<std::path::PathBuf>> {
             "Removent relay",
         )?;
         let endpoint = removent_relay::server_endpoint(config.listen, &identity)?;
-        tracing::info!(address = %endpoint.local_addr()?, fingerprint = %identity.fingerprint_hex(), "Relay listening");
-        tokio::spawn(removent_relay::server::serve(
+        let listen_addr = endpoint.local_addr()?;
+        let tcp_listener = tokio::net::TcpListener::bind(listen_addr).await?;
+        tracing::info!(
+            address = %listen_addr,
+            fingerprint = %identity.fingerprint_hex(),
+            "Dual-carrier relay listening (QUIC + TLS WebSocket)"
+        );
+        tokio::spawn(removent_relay::server::serve_dual(
             endpoint,
+            tcp_listener,
+            identity,
             config,
             stop.clone(),
         ))

@@ -141,10 +141,11 @@ pub(super) async fn run_requested_client(
                     && relay_trust.needs_confirmation
                     && !config.accept_invalid_certificate)
                     .then(|| attempt.certificate_confirmation(config.server.clone(), true));
-                let bridge = removent_relay::client::ClientBridge::start_with_confirmation(
+                let bridge = removent_relay::client::ClientBridge::start_with_options(
                     &config,
                     &identity,
                     confirmation,
+                    attempt.recovery.prefers_tcp(),
                 )
                 .await?;
                 if !config.accept_invalid_certificate
@@ -166,7 +167,7 @@ pub(super) async fn run_requested_client(
                     identity,
                     native::NativeDestination {
                         video_quality,
-                        address: bridge.address,
+                        addresses: vec![bridge.address],
                         expected_host: route.optional_host_pin(),
                         key: Some(pin_key),
                         invitation,
@@ -177,28 +178,33 @@ pub(super) async fn run_requested_client(
                 )
                 .await;
             }
-            let addr = if let Some(code) = &request.pairing_code {
-                removent_net::discovery::resolve_pairing_locator(code.locator()).await?
+            let addrs = if let Some(code) = &request.pairing_code {
+                vec![removent_net::discovery::resolve_pairing_locator(code.locator()).await?]
             } else {
-                tokio::time::timeout(
+                let resolved: Vec<_> = tokio::time::timeout(
                     std::time::Duration::from_secs(10),
                     tokio::net::lookup_host((request.address.host.as_str(), request.address.port)),
                 )
                 .await??
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("No addresses found for {}", request.address.host))?
+                .collect();
+                let ordered = removent_net::interleave_happy_eyeballs(resolved);
+                if ordered.is_empty() {
+                    anyhow::bail!("No addresses found for {}", request.address.host);
+                }
+                ordered
             };
             if request.pairing_code.is_some() {
-                request.address = removent_client::connection::ConnectionAddress::from_socket(addr);
+                request.address =
+                    removent_client::connection::ConnectionAddress::from_socket(addrs[0]);
             }
-            attempt.claim_addresses(&[addr])?;
+            attempt.claim_addresses(&addrs)?;
             let video_quality = request.video_quality;
             let invitation = request.pairing_code.is_some().then_some(request);
             run_client(
                 identity.ok_or_else(|| anyhow::anyhow!("Device identity missing"))?,
                 native::NativeDestination {
                     video_quality,
-                    address: addr,
+                    addresses: addrs,
                     expected_host: None,
                     key: None,
                     invitation,

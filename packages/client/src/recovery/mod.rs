@@ -4,7 +4,7 @@ use std::{
     future::Future,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -57,47 +57,55 @@ impl NativeResume {
         &self,
         address: std::net::SocketAddr,
         identity: &removent_core::DeviceIdentity,
-        mut config: crate::ClientConfig,
+        config: crate::ClientConfig,
         pin_request: Option<crate::PinRequest>,
     ) -> anyhow::Result<crate::ClientSession> {
-        let bind = if address.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
-        }
-        .parse()?;
-        let (endpoint, _) = removent_net::make_client_endpoint(
-            bind,
-            identity,
-            removent_net::PinState::new([self.fingerprint], false),
-        )?;
+        self.reconnect_addrs_with_pin(&[address], identity, config, pin_request)
+            .await
+    }
+
+    /// Reconnect across one or more candidate addresses (Happy Eyeballs dual-stack
+    /// racing + 350ms staggered QUIC-to-TCP fallback) using the pinned host
+    /// certificate and quick-resume token.
+    pub async fn reconnect_addrs_with_pin(
+        &self,
+        addresses: &[std::net::SocketAddr],
+        identity: &removent_core::DeviceIdentity,
+        config: crate::ClientConfig,
+        pin_request: Option<crate::PinRequest>,
+    ) -> anyhow::Result<crate::ClientSession> {
+        self.reconnect_addrs_dual_path(addresses, identity, config, pin_request, true, false)
+            .await
+    }
+
+    /// Reconnect with explicit control over direct native TLS-1.3 TCP fallback
+    /// (`allow_tcp_fallback`) and immediate TCP preference (`prefer_tcp`).
+    pub async fn reconnect_addrs_dual_path(
+        &self,
+        addresses: &[std::net::SocketAddr],
+        identity: &removent_core::DeviceIdentity,
+        mut config: crate::ClientConfig,
+        pin_request: Option<crate::PinRequest>,
+        allow_tcp_fallback: bool,
+        prefer_tcp: bool,
+    ) -> anyhow::Result<crate::ClientSession> {
         config.pairing_code = None;
         let token = *self.token.lock().unwrap();
-        Ok(if let Some(token) = token {
-            crate::connect_session_with_confirmation(
-                endpoint,
-                address,
-                identity,
-                config,
-                Some(token),
-                Some(self.negotiated.clone()),
-                pin_request,
-                None,
-            )
-            .await?
-        } else {
-            crate::connect_session_with_confirmation(
-                endpoint,
-                address,
-                identity,
-                config,
-                None,
-                None,
-                pin_request,
-                None,
-            )
-            .await?
-        })
+        let prev_ack = token.map(|_| self.negotiated.clone());
+        let (session, _) = crate::connect_session_dual_path(
+            addresses,
+            removent_net::PinState::new([self.fingerprint], false),
+            identity,
+            config,
+            token,
+            prev_ack,
+            pin_request,
+            None,
+            allow_tcp_fallback,
+            prefer_tcp,
+        )
+        .await?;
+        Ok(session)
     }
 }
 
@@ -106,6 +114,8 @@ pub struct Recovery {
     state: watch::Sender<State>,
     connections: Arc<AtomicU64>,
     connected_at: Arc<Mutex<Option<Instant>>>,
+    prefer_tcp: Arc<AtomicBool>,
+    quic_blackholes: Arc<AtomicU64>,
     pub native: Arc<Mutex<Option<NativeResume>>>,
     /// An invitation must resolve only once; retry the authenticated destination.
     pub destination: Arc<Mutex<Option<crate::connection::ConnectionRequest>>>,
@@ -117,6 +127,8 @@ impl Default for Recovery {
             state: watch::channel(State::Connecting).0,
             connections: Arc::new(AtomicU64::new(0)),
             connected_at: Arc::new(Mutex::new(None)),
+            prefer_tcp: Arc::new(AtomicBool::new(false)),
+            quic_blackholes: Arc::new(AtomicU64::new(0)),
             native: Arc::new(Mutex::new(None)),
             destination: Arc::new(Mutex::new(None)),
         }
@@ -129,6 +141,32 @@ impl Recovery {
     }
     pub fn state(&self) -> State {
         self.state.borrow().clone()
+    }
+    pub fn prefers_tcp(&self) -> bool {
+        self.prefer_tcp.load(Ordering::Acquire)
+    }
+    pub fn request_tcp_fallback(&self) {
+        self.prefer_tcp.store(true, Ordering::Release);
+    }
+    /// Inspect an ending session to decide whether immediate recovery should
+    /// hot-switch to TCP (sustained ISP UDP QoS loss or repeated UDP blackholes).
+    pub fn observe_session_outcome(&self, session: &crate::ClientSession) {
+        if session.quic_qos_degraded() {
+            self.prefer_tcp.store(true, Ordering::Release);
+        } else if session.quic_blackholed() {
+            let streak = self.quic_blackholes.fetch_add(1, Ordering::AcqRel) + 1;
+            if streak >= 2 {
+                self.prefer_tcp.store(true, Ordering::Release);
+            }
+        } else if !session.is_tcp()
+            && self
+                .connected_at
+                .lock()
+                .unwrap()
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(25))
+        {
+            self.quic_blackholes.store(0, Ordering::Release);
+        }
     }
     pub fn connected(&self) {
         *self.connected_at.lock().unwrap() = Some(Instant::now());
@@ -164,7 +202,9 @@ impl Recovery {
     {
         const LIMIT: Duration = Duration::from_secs(45);
         const ATTEMPT_LIMIT: Duration = Duration::from_secs(12);
-        const DELAYS: [u64; 5] = [0, 1, 2, 4, 8];
+        // Sub-second initial retries recover rapidly after Wi-Fi/5G handoffs or
+        // brief NAT blips while preserving the exact 15s cumulative backoff sum.
+        const DELAY_MS: [u64; 6] = [0, 250, 750, 2000, 4000, 8000];
         let mut retries = 0;
         let mut deadline = None;
         let mut after_offline = false;
@@ -173,7 +213,7 @@ impl Recovery {
             if !online() {
                 self.state.send_replace(State::Offline);
                 while !online() {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 // A fresh online window, including when the first connection
                 // was interrupted. Do not expire while the user is offline.
@@ -182,13 +222,13 @@ impl Recovery {
                 deadline = Some(Instant::now() + LIMIT);
             }
             if let Some(end) = deadline {
-                if retries == DELAYS.len() || Instant::now() >= end {
+                if retries == DELAY_MS.len() || Instant::now() >= end {
                     return Err(last_error
                         .context("Automatic reconnect exhausted its retry limit or timeout"));
                 }
                 self.state
                     .send_replace(State::Reconnecting { after_offline });
-                let delay = Duration::from_secs(DELAYS[retries]);
+                let delay = Duration::from_millis(DELAY_MS[retries]);
                 tokio::select! {
                     biased;
                     _ = wait_offline(&online) => continue,
@@ -262,6 +302,6 @@ impl Recovery {
 
 async fn wait_offline(online: &impl Fn() -> bool) {
     while online() {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

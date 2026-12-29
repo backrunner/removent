@@ -13,10 +13,17 @@ fn transport_config() -> Result<quinn::TransportConfig> {
     let idle = quinn::IdleTimeout::try_from(Duration::from_secs(10))
         .map_err(|e| NetError::Endpoint(e.to_string()))?;
     tc.max_idle_timeout(Some(idle));
-    tc.keep_alive_interval(Some(Duration::from_secs(2)));
+    tc.keep_alive_interval(Some(Duration::from_millis(1500)));
+    // Reduce Quinn's default 333ms initial RTT estimate (1000ms initial PTO) to
+    // 100ms (300ms initial PTO) so a dropped Initial/Handshake UDP packet on an
+    // unstable network recovers 3.3x faster; updates on the first measured ACK.
+    tc.initial_rtt(Duration::from_millis(100));
     // Default Quinn permits ~10 MB of unacknowledged application data. On a
     // 2 Mbps uplink that can hide tens of seconds of stale video from adaptation.
     tc.send_window(512 * 1024);
+    // Bounded RFC 9221 QUIC DATAGRAM buffers for real-time FEC video delta frames.
+    tc.datagram_receive_buffer_size(Some(512 * 1024));
+    tc.datagram_send_buffer_size(256 * 1024);
     // Loss-based congestion control compounds badly inside a lossy relay
     // tunnel. Estimate delivery rate/RTT while retaining QUIC pacing and bounds.
     tc.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
@@ -58,4 +65,79 @@ pub fn make_server_endpoint(
     let ep =
         quinn::Endpoint::server(sc, listen_addr).map_err(|e| NetError::Endpoint(e.to_string()))?;
     Ok((ep, pin))
+}
+
+/// Bind a same-port mutual-TLS 1.3 TCP listener for native RVP-over-TCP fallback
+/// when UDP/QUIC is blocked or throttled by ISP QoS.
+pub async fn make_tcp_server_listener(
+    listen_addr: SocketAddr,
+    identity: &DeviceIdentity,
+    pin: PinState,
+) -> Result<(tokio::net::TcpListener, tokio_rustls::TlsAcceptor, PinState)> {
+    let tls_cfg = server_config(identity, pin.clone())?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+    let listener = tokio::net::TcpListener::bind(listen_addr)
+        .await
+        .map_err(NetError::Io)?;
+    Ok((listener, acceptor, pin))
+}
+
+/// Accept an inbound TCP connection, enable `TCP_NODELAY`, complete mutual-TLS 1.3
+/// (`ALPN_RVP1`), and wrap it in a priority-multiplexed [`crate::RvpConnection`].
+pub async fn accept_tcp_connection(
+    tcp: tokio::net::TcpStream,
+    acceptor: &tokio_rustls::TlsAcceptor,
+) -> Result<crate::RvpConnection> {
+    let _ = tcp.set_nodelay(true);
+    let tls_stream = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp))
+        .await
+        .map_err(|_| NetError::Timeout)?
+        .map_err(|e| NetError::Tls(e.to_string()))?;
+    let (_, server_conn) = tls_stream.get_ref();
+    if server_conn.alpn_protocol() != Some(crate::tls::ALPN_RVP1) {
+        return Err(NetError::Tls(
+            "unexpected ALPN on RVP TCP connection".into(),
+        ));
+    }
+    let certs = server_conn
+        .peer_certificates()
+        .map(|c| c.to_vec())
+        .unwrap_or_default();
+    let mux = crate::tcp_mux::TcpMuxConnection::new(tls_stream, true, certs);
+    Ok(crate::RvpConnection::from_tcp(mux))
+}
+
+/// Dial an outbound RVP connection over native mutual-TLS 1.3 TCP using RFC 8305
+/// Happy Eyeballs dual-stack racing and `TCP_NODELAY`.
+pub async fn connect_tcp_rvp(
+    addrs: &[SocketAddr],
+    server_name: &str,
+    identity: &DeviceIdentity,
+    pin: PinState,
+    timeout: Duration,
+) -> Result<(crate::RvpConnection, SocketAddr)> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let (tcp, chosen_addr) = crate::happy_eyeballs::dial_tcp_happy_eyeballs(addrs, timeout)
+        .await
+        .map_err(NetError::Io)?;
+    let _ = tcp.set_nodelay(true);
+    let tls_cfg = client_config(identity, pin)?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+    let sni = rustls::pki_types::ServerName::try_from(server_name.to_owned())
+        .map_err(|e| NetError::Tls(e.to_string()))?;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(NetError::Timeout);
+    }
+    let tls_stream = tokio::time::timeout(remaining, connector.connect(sni, tcp))
+        .await
+        .map_err(|_| NetError::Timeout)?
+        .map_err(|e| NetError::Tls(e.to_string()))?;
+    let (_, client_conn) = tls_stream.get_ref();
+    let certs = client_conn
+        .peer_certificates()
+        .map(|c| c.to_vec())
+        .unwrap_or_default();
+    let mux = crate::tcp_mux::TcpMuxConnection::new(tls_stream, false, certs);
+    Ok((crate::RvpConnection::from_tcp(mux), chosen_addr))
 }

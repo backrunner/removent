@@ -159,6 +159,7 @@ fn spawn_clip_poller(
 
 pub struct EstablishedSession {
     pub allow_hevc_fallback: bool,
+    pub video_datagram: bool,
     pub video_quality: Option<removent_proto::VideoQuality>,
     pub peer_name: String,
     pub peer_fp_hex: String,
@@ -199,14 +200,19 @@ pub use audio::{spawn_audio_loop, spawn_audio_loop_with_pause};
 pub use control::{
     ControlPumpDeps, TokenBucket, spawn_control_pump, spawn_control_pump_with_pause,
 };
-pub use handshake::{serve_connection, serve_connection_with_display};
+pub(crate) use handshake::evaluate_quick_resume;
+pub use handshake::{
+    serve_connection, serve_connection_with_display, serve_connection_with_pre_read,
+};
 #[cfg(test)]
 use resume::{PAIRING_BEGIN_MIN_INTERVAL, PairingBeginLimiter, resume_store};
 pub use resume::{clear_resume_registry, refresh_resume, validate_resume};
 use resume::{
-    invalidate_resume, now_unix, pairing_begin_limiter, remember_resume, remember_resume_policy,
-    resume_policy_matches, validate_resume_full,
+    confirm_resume, now_unix, pairing_begin_limiter, remember_resume, remember_resume_policy,
+    resume_policy_matches, stage_resume_rotation, validate_resume_state,
 };
+#[cfg(test)]
+use resume::{invalidate_resume, validate_resume_full};
 pub use video::{
     MAX_CAPTURE_H, MAX_CAPTURE_W, fit_capture_dims, spawn_video_loop, spawn_video_loop_with_pause,
 };

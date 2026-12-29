@@ -5,7 +5,6 @@
 //! events) are bridged to the host environment via [`HostCallbacks`].
 
 use anyhow::Result;
-use futures::SinkExt;
 use removent_core::{DataPaths, PeersStore, Settings, TextClipboard, identity};
 use removent_net::{Advertiser, PinState, RvpConnection, make_server_endpoint};
 use removent_proto::{Caps, ControlMsg, HandshakeServer, PROTO_VERSION};
@@ -98,31 +97,51 @@ pub fn reject_busy(conn: RvpConnection, device_name: String, paths: DataPaths) {
 }
 
 async fn reject_busy_inner(conn: RvpConnection, device_name: String, _paths: DataPaths) {
+    match conn.read_client_hello().await {
+        Ok(pre) => {
+            reject_busy_pre_read(&conn, pre.send, pre.recv, device_name).await;
+        }
+        Err(e) => tracing::warn!(err=%e, "busy-reject handshake failed"),
+    }
+}
+
+async fn reject_busy_pre_read(
+    conn: &RvpConnection,
+    send: removent_net::RvpSendStream,
+    recv: removent_net::RvpRecvStream,
+    device_name: String,
+) {
     // Busy rejects this attempt without authenticating it. Suppress credentials
     // even on unknown devices or a quick resume with no input callback.
     let hs = HandshakeServer {
         proto_version: PROTO_VERSION,
-        // Honest declaration, same as serve_connection.
-        feature_bits: 0,
+        feature_bits: removent_proto::feature_bits::FAST_START,
         device_name,
         resume_accepted: None,
         peer_known: true,
     };
-    match conn.accept_handshake(|_| hs).await {
-        Ok((_hello, mut sink, _source)) => {
-            let _ = sink
-                .send(ControlMsg::SessionReject {
-                    reason: removent_proto::RejectReason::Busy,
-                })
-                .await;
-            // Hold the connection until the peer closes (bounded): an immediate
-            // drop sends CONNECTION_CLOSE, which can race ahead of the reject
-            // frame and leave the client with a bare "application closed".
-            let _ = tokio::time::timeout(Duration::from_secs(2), conn.inner().closed()).await;
-        }
-        Err(e) => tracing::warn!(err=%e, "busy-reject handshake failed"),
+    if let Ok((_sink, _source)) = removent_net::reply_handshake_with_frames(
+        send,
+        recv,
+        hs,
+        &[ControlMsg::SessionReject {
+            reason: removent_proto::RejectReason::Busy,
+        }],
+    )
+    .await
+    {
+        // Retain `_sink` and `_source` while waiting for the peer to observe
+        // `SessionReject{Busy}` and close: dropping `RecvStream` early would
+        // emit `STOP_SENDING`, failing a legacy client's `SessionRequest` write
+        // before it reads `SessionReject`.
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.inner().closed()).await;
     }
-    // The connection closes when dropped.
+}
+
+pub(super) struct ActiveSession {
+    pub id: u64,
+    pub peer_fp_hex: String,
+    pub cancel: CancellationToken,
 }
 
 struct CloseConnection(RvpConnection);
@@ -143,8 +162,8 @@ struct ConnectionCtx {
     local_clip: Option<Arc<dyn TextClipboard>>,
     cbs: Arc<HostCallbacks>,
     advertiser: Arc<Advertiser>,
-    /// Slot for the active session's stop token (read by the shutdown path).
-    active_session: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    /// Slot for the active session's metadata and stop token.
+    active_session: Arc<std::sync::Mutex<Option<ActiveSession>>>,
 }
 
 /// Resident host service: listen + advertise + spawn a task per connection until
@@ -164,6 +183,13 @@ pub async fn serve_forever(
     let fp_short = identity.short_fingerprint_hex();
     let port = settings.host_port;
     let known = known_fingerprints(&cfg.paths);
+    let (tcp_listener, tcp_acceptor, _tcp_pin) = removent_net::make_tcp_server_listener(
+        SocketAddr::from(([0, 0, 0, 0], port)),
+        &identity,
+        PinState::new(known.clone(), !settings.paired_only),
+    )
+    .await?;
+    let port = tcp_listener.local_addr()?.port();
     let (ep_server, _pin) = make_server_endpoint(
         SocketAddr::from(([0, 0, 0, 0], port)),
         &identity,
@@ -208,7 +234,7 @@ pub async fn serve_forever(
 
     // Further RVP connections get SessionReject{Busy}; additional VNC clients
     // are rejected by their own listener's slot.
-    let active_session: Arc<std::sync::Mutex<Option<CancellationToken>>> =
+    let active_session: Arc<std::sync::Mutex<Option<ActiveSession>>> =
         Arc::new(std::sync::Mutex::new(None));
 
     (cbs.on_event)(HostEvent::Listening);
@@ -259,27 +285,47 @@ pub async fn serve_forever(
             }
         });
     }
-    // Accept connections until the service is stopped.
+    // Accept both QUIC (UDP :port) and native mutual-TLS 1.3 TCP (TCP :port)
+    // connections until the service is stopped.
+    enum AcceptedInbound {
+        Quic(Box<removent_net::quinn::Incoming>),
+        Tcp(tokio::net::TcpStream),
+    }
     loop {
         if !running.load(Ordering::SeqCst) {
             break;
         }
-        let incoming = tokio::select! {
+        let inbound = tokio::select! {
             _ = shutdown.cancelled() => break,
             _ = connections.join_next(), if !connections.is_empty() => continue,
-            incoming = ep_server.accept() => incoming,
-        };
-        let Some(incoming) = incoming else {
-            break;
+            incoming = ep_server.accept() => {
+                let Some(incoming) = incoming else {
+                    break;
+                };
+                AcceptedInbound::Quic(Box::new(incoming))
+            }
+            tcp_res = tcp_listener.accept() => {
+                match tcp_res {
+                    Ok((stream, _peer)) => AcceptedInbound::Tcp(stream),
+                    Err(e) => {
+                        tracing::warn!(err = %e, "TCP accept error on RVP listener");
+                        continue;
+                    }
+                }
+            }
         };
         // Bound handshake/busy-reject tasks as well as established sessions.
         // A slow TLS peer must not serialize acceptance of healthy peers.
         if connections.len() >= 16 {
-            incoming.refuse();
+            if let AcceptedInbound::Quic(incoming) = inbound {
+                incoming.refuse();
+            }
             continue;
         }
         let Ok(activity) = removent_core::update_gate::ActivityLease::acquire(&cfg.paths) else {
-            incoming.refuse();
+            if let AcceptedInbound::Quic(incoming) = inbound {
+                incoming.refuse();
+            }
             continue;
         };
         let ctx = ConnectionCtx {
@@ -294,23 +340,105 @@ pub async fn serve_forever(
         };
         let stop = shutdown.clone();
         let slot = slots.native.clone();
+        let acceptor = tcp_acceptor.clone();
         connections.spawn(async move {
             let work = async move {
                 let _activity = activity;
-                let quinn_conn = match incoming.await {
-                    Ok(c) => c,
-                    Err(e) => {
-                        tracing::warn!(err=%e, "connection handshake failed");
-                        return;
+                let conn = match inbound {
+                    AcceptedInbound::Quic(incoming) => match (*incoming).await {
+                        Ok(c) => RvpConnection::new(c),
+                        Err(e) => {
+                            tracing::warn!(err=%e, "connection handshake failed");
+                            return;
+                        }
+                    },
+                    AcceptedInbound::Tcp(tcp_stream) => {
+                        match removent_net::accept_tcp_connection(tcp_stream, &acceptor).await {
+                            Ok(c) => c,
+                            Err(e) => {
+                                tracing::warn!(err=%e, "TCP RVP handshake failed");
+                                return;
+                            }
+                        }
                     }
                 };
-                let conn = RvpConnection::new(quinn_conn);
                 let _close = CloseConnection(conn.clone());
-                let Ok(permit) = slot.try_acquire_owned() else {
-                    reject_busy_inner(conn, ctx.settings.device_name, ctx.paths).await;
-                    return;
+                let mut pre_read = None;
+                let permit = match slot.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        // A live or half-open zombie session holds the slot. Read
+                        // HandshakeClient first: if the exact same authenticated peer
+                        // presents the active session's valid quick-resume token
+                        // (e.g. after a Wi-Fi/5G handoff or NAT rebind before the old
+                        // 10s QUIC idle timeout fires), immediately preempt the stale
+                        // session instead of trapping the client in a Busy backoff loop.
+                        let Ok(pre) = conn.read_client_hello().await else {
+                            return;
+                        };
+                        let peer_fp = conn.peer_fingerprint().map(hex::encode).unwrap_or_default();
+                        let stale_cancel = (!peer_fp.is_empty())
+                            .then(|| {
+                                ctx.active_session
+                                    .lock()
+                                    .unwrap()
+                                    .as_ref()
+                                    .filter(|a| a.peer_fp_hex == peer_fp)
+                                    .map(|a| a.cancel.clone())
+                            })
+                            .flatten();
+                        let can_preempt = stale_cancel.is_some()
+                            && PeersStore::load(&ctx.paths).ok().is_some_and(|peers| {
+                                (!ctx.settings.paired_only
+                                    || peers.by_fingerprint(&peer_fp).is_some_and(|p| p.trusted))
+                                    && crate::session::evaluate_quick_resume(
+                                        &peer_fp,
+                                        &pre.hello,
+                                        &peers,
+                                        &connection::build_host_config(&ctx),
+                                    )
+                                    .is_some()
+                            });
+                        if let Some(old_cancel) = stale_cancel.filter(|_| can_preempt) {
+                            tracing::info!(
+                                %peer_fp,
+                                "preempting stale session for validated quick-resume reconnect"
+                            );
+                            old_cancel.cancel();
+                            match tokio::time::timeout(
+                                Duration::from_secs(2),
+                                slot.clone().acquire_owned(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(permit)) => {
+                                    pre_read = Some(pre);
+                                    permit
+                                }
+                                _ => {
+                                    reject_busy_pre_read(
+                                        &conn,
+                                        pre.send,
+                                        pre.recv,
+                                        ctx.settings.device_name,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            }
+                        } else {
+                            reject_busy_pre_read(
+                                &conn,
+                                pre.send,
+                                pre.recv,
+                                ctx.settings.device_name,
+                            )
+                            .await;
+                            return;
+                        }
+                    }
                 };
-                run_connection(ctx, conn, permit).await;
+                run_connection(ctx, conn, permit, pre_read).await;
             };
             tokio::select! {
                 biased;
@@ -322,6 +450,7 @@ pub async fn serve_forever(
 
     // Cancellation reaches pairing/admission as well as media sessions.
     shutdown.cancel();
+    drop(tcp_listener);
     ep_server.close(0u32.into(), b"host stopped");
     vnc_shutdown.cancel();
     if tokio::time::timeout(Duration::from_secs(1), async {

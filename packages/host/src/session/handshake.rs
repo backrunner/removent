@@ -65,12 +65,69 @@ pub async fn serve_connection(
     .await
 }
 
+/// Check whether `hello` presents a valid quick-resume token for `peer_fp`
+/// under the current authentication, pairing, and capability-grant policies.
+pub(crate) fn evaluate_quick_resume(
+    peer_fp: &str,
+    hello: &removent_proto::HandshakeClient,
+    peers: &PeersStore,
+    cfg: &HostConfig,
+) -> Option<(NegotiateAck, Caps, bool, bool)> {
+    hello
+        .hello
+        .resume_token
+        .as_ref()
+        .and_then(|t| validate_resume_state(peer_fp, t))
+        .filter(|(_, caps, _, _)| {
+            cfg.admission != AdmissionMode::DenyAll
+                && (cfg.authentication.mode != removent_core::AuthenticationMode::PairingCode
+                    || cfg.authentication.pairing_policy
+                        != removent_core::authentication::PairingPolicy::EveryConnection)
+                && hello.feature_bits & removent_proto::feature_bits::PAIRING_INVITATION == 0
+                && resume_policy_matches(peer_fp, &cfg.authentication)
+                && (!(cfg.preapproved_only
+                    || cfg.authentication.mode == removent_core::AuthenticationMode::PairingCode)
+                    || decide(cfg.admission, peers, peer_fp, cfg.available_caps(*caps))
+                        == AdmissionDecision::Allow)
+        })
+}
+
 /// Resolve the capture display after authentication and admission. Advertise
 /// the automation protocol only for a host with a backend. The control pump
 /// independently enforces the input capability and per-certificate grant.
 /// The provider may wake the display and wait for WindowServer to expose it.
 pub async fn serve_connection_with_display<F, Fut>(
     conn: RvpConnection,
+    identity: &DeviceIdentity,
+    peers: &mut PeersStore,
+    cfg: &HostConfig,
+    interactions: HostInteractions,
+    automation_supported: bool,
+    prepare_display: F,
+) -> Result<ServedConnection, HostError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<removent_proto::DisplayInfo, HostError>>,
+{
+    serve_connection_with_pre_read(
+        conn,
+        None,
+        identity,
+        peers,
+        cfg,
+        interactions,
+        automation_supported,
+        prepare_display,
+    )
+    .await
+}
+
+/// Like [`serve_connection_with_display`], optionally consuming an already-read
+/// [`removent_net::PreReadHandshake`] (used when preempting a stale session).
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_connection_with_pre_read<F, Fut>(
+    conn: RvpConnection,
+    pre_read: Option<removent_net::PreReadHandshake>,
     identity: &DeviceIdentity,
     peers: &mut PeersStore,
     cfg: &HostConfig,
@@ -93,100 +150,120 @@ where
         ));
     }
 
-    // The resume token is validated exactly once, inside the handshake closure, and
-    // the verdict is reused for the branch below: two independent validations could
-    // straddle the 30s window boundary and desynchronise the two ends (the host
-    // taking the resume path while the client was told resume_accepted=false, or
-    // vice versa).
-    let resume_verdict: std::sync::Mutex<Option<(NegotiateAck, Caps, bool)>> =
-        std::sync::Mutex::new(None);
+    let removent_net::PreReadHandshake { hello, send, recv } = match pre_read {
+        Some(pre) => pre,
+        None => conn.read_client_hello().await?,
+    };
+
     let host_features =
         super::negotiation::server_feature_bits(cfg.mobile_host, automation_supported);
-    let (hello, mut sink, mut source) = conn
-        .accept_handshake(|hello| {
-            let verdict = hello
-                .hello
-                .resume_token
-                .as_ref()
-                .and_then(|t| validate_resume_full(&peer_fp, t))
-                .filter(|(_, caps, _)| {
-                    cfg.admission != AdmissionMode::DenyAll
-                        && (cfg.authentication.mode
-                            != removent_core::AuthenticationMode::PairingCode
-                            || cfg.authentication.pairing_policy
-                                != removent_core::authentication::PairingPolicy::EveryConnection)
-                        && hello.feature_bits & removent_proto::feature_bits::PAIRING_INVITATION
-                            == 0
-                        && resume_policy_matches(&peer_fp, &cfg.authentication)
-                        && (!(cfg.preapproved_only
-                            || cfg.authentication.mode
-                                == removent_core::AuthenticationMode::PairingCode)
-                            || decide(cfg.admission, peers, &peer_fp, cfg.available_caps(*caps))
-                                == AdmissionDecision::Allow)
-                });
-            let accepted = verdict.is_some();
-            *resume_verdict.lock().unwrap() = verdict;
-            HandshakeServer {
-                proto_version: PROTO_VERSION,
-                feature_bits: host_features,
-                device_name: cfg.device_name.clone(),
-                // Honest resume verdict (§7.4): Some(true) only when the presented token
-                // validated; Some(false) tells the client to fall back to full
-                // negotiation instead of desynchronising the two ends.
-                resume_accepted: hello.hello.resume_token.as_ref().map(|_| accepted),
-                // A trusted client skips pairing (and its PIN prompt) entirely.
-                peer_known: cfg.admission == AdmissionMode::DenyAll
-                    || match cfg.authentication.mode {
-                        removent_core::AuthenticationMode::PairingCode => {
-                            cfg.authentication.pairing_policy
-                                == removent_core::authentication::PairingPolicy::RememberDevice
-                                && hello.feature_bits
-                                    & removent_proto::feature_bits::PAIRING_INVITATION
-                                    == 0
-                                && peers.by_fingerprint(&peer_fp).is_some_and(|p| p.trusted)
-                        }
-                        removent_core::AuthenticationMode::None => true,
-                        _ => false,
-                    },
+    let fast_start =
+        (hello.feature_bits & host_features & removent_proto::feature_bits::FAST_START) != 0;
+
+    // Validate the resume token exactly once against a consistent timestamp snapshot.
+    let resume_verdict = evaluate_quick_resume(&peer_fp, &hello, peers, cfg);
+    let resume_accepted = resume_verdict.is_some();
+    let peer_known = cfg.admission == AdmissionMode::DenyAll
+        || match cfg.authentication.mode {
+            removent_core::AuthenticationMode::PairingCode => {
+                cfg.authentication.pairing_policy
+                    == removent_core::authentication::PairingPolicy::RememberDevice
+                    && hello.feature_bits & removent_proto::feature_bits::PAIRING_INVITATION == 0
+                    && peers.by_fingerprint(&peer_fp).is_some_and(|p| p.trusted)
             }
-        })
-        .await?;
+            removent_core::AuthenticationMode::None => true,
+            _ => false,
+        };
+    let hs_ack = HandshakeServer {
+        proto_version: PROTO_VERSION,
+        feature_bits: host_features,
+        device_name: cfg.device_name.clone(),
+        resume_accepted: hello.hello.resume_token.as_ref().map(|_| resume_accepted),
+        peer_known,
+    };
 
     if cfg.admission == AdmissionMode::DenyAll
         || (hello.feature_bits & removent_proto::feature_bits::PAIRING_INVITATION != 0
             && cfg.authentication.mode != removent_core::AuthenticationMode::PairingCode)
     {
-        sink.send(ControlMsg::SessionReject {
-            reason: removent_proto::RejectReason::Denied,
-        })
+        let _ = removent_net::reply_handshake_with_frames(
+            send,
+            recv,
+            hs_ack,
+            &[ControlMsg::SessionReject {
+                reason: removent_proto::RejectReason::Denied,
+            }],
+        )
         .await?;
         return Err(HostError::Rejected(
             "Connections are disabled or invitation authentication is unavailable".into(),
         ));
     }
 
-    let video_quality = if hello.feature_bits & removent_proto::feature_bits::DYNAMIC_VIDEO != 0 {
-        let msg = expect_msg(&mut source, "VideoPreferences", |m| {
-            matches!(m, ControlMsg::VideoPreferences { .. })
-        })
-        .await?;
-        let ControlMsg::VideoPreferences { quality } = msg else {
-            unreachable!()
-        };
-        Some(quality)
+    let allow_hevc_fallback =
+        hello.feature_bits & host_features & removent_proto::feature_bits::HEVC_WITH_FALLBACK != 0;
+    let video_datagram =
+        hello.feature_bits & host_features & removent_proto::feature_bits::VIDEO_DATAGRAM != 0;
+    let dynamic_video = hello.feature_bits & removent_proto::feature_bits::DYNAMIC_VIDEO != 0;
+
+    // On FAST_START, VideoQuality was already encoded inline in HandshakeClient.feature_bits,
+    // allowing quick-resume and trusted fast-open to reply in a single 1-RTT flight!
+    let inline_video_quality = if !dynamic_video {
+        None
+    } else if fast_start {
+        removent_proto::VideoQuality::from_fast_feature_bits(hello.feature_bits)
     } else {
         None
     };
 
-    let allow_hevc_fallback =
-        hello.feature_bits & host_features & removent_proto::feature_bits::HEVC_WITH_FALLBACK != 0;
-    // Quick-resume path: skips pairing/admission and reuses the last negotiation
-    // parameters; the old token is single-use and rotated after consumption (§7.4).
+    // Quick-resume path: skips pairing/admission and reuses/updates the negotiation
+    // parameters, rotating the token via two-phase commit (§7.4).
     if let Some(token) = hello.hello.resume_token
-        && let Some((prev_ack, peer_caps, matched_prev)) = resume_verdict.into_inner().unwrap()
+        && let Some((prev_ack, peer_caps, matched_prev, was_confirmed)) = resume_verdict
     {
-        let main_display = prepare_session_display(&mut sink, prepare_display).await?;
-        invalidate_resume(&peer_fp);
+        enum ResumeChannels {
+            Fast(removent_net::RvpSendStream, removent_net::RvpRecvStream),
+            Legacy(ControlSink, ControlSource),
+        }
+        let (video_quality, main_display, channels) = if fast_start {
+            match prepare_display().await {
+                Ok(display) => (
+                    inline_video_quality,
+                    display,
+                    ResumeChannels::Fast(send, recv),
+                ),
+                Err(error) => {
+                    let _ = removent_net::reply_handshake_with_frames(
+                        send,
+                        recv,
+                        hs_ack,
+                        &[ControlMsg::Error {
+                            code: removent_proto::ErrorCode::DisplayGone,
+                        }],
+                    )
+                    .await?;
+                    return Err(error);
+                }
+            }
+        } else {
+            let (mut sink, mut source) =
+                removent_net::reply_handshake_with_frames(send, recv, hs_ack.clone(), &[]).await?;
+            let video_quality = if dynamic_video {
+                let msg = expect_msg(&mut source, "VideoPreferences", |m| {
+                    matches!(m, ControlMsg::VideoPreferences { .. })
+                })
+                .await?;
+                let ControlMsg::VideoPreferences { quality } = msg else {
+                    unreachable!()
+                };
+                Some(quality)
+            } else {
+                None
+            };
+            let display = prepare_session_display(&mut sink, prepare_display).await?;
+            (video_quality, display, ResumeChannels::Legacy(sink, source))
+        };
+
         let new_token = new_token();
         let peer_caps = cfg.available_caps(peer_caps);
         let mut ack = prev_ack;
@@ -206,19 +283,40 @@ where
         ack.video.initial_scale = 1.;
         ack.audio.enabled &= peer_caps.audio;
         ack.resume_token = Some(new_token);
-        // Tolerate one lost rotation reply: the just-consumed current token stays
-        // valid once more as the previous generation, so a client that never
-        // received the new token can still resume; a consumed previous-generation
-        // token is retired for good.
-        let prev_token = if matched_prev { None } else { Some(token) };
-        remember_resume(&peer_fp, &new_token, &ack, peer_caps, prev_token);
+        stage_resume_rotation(
+            &peer_fp,
+            &new_token,
+            &ack,
+            peer_caps,
+            &token,
+            matched_prev,
+            was_confirmed,
+        );
         remember_resume_policy(&peer_fp, &cfg.authentication);
-        sink.send(ControlMsg::SessionAccept).await?;
-        // Deliver the rotated new token to the client (the resume path has no full negotiation).
-        sink.send(ControlMsg::NegotiateReply {
-            ack: Box::new(ack.clone()),
-        })
-        .await?;
+        let (sink, source) = match channels {
+            ResumeChannels::Legacy(mut sink, source) => {
+                sink.send(ControlMsg::SessionAccept).await?;
+                sink.send(ControlMsg::NegotiateReply {
+                    ack: Box::new(ack.clone()),
+                })
+                .await?;
+                (sink, source)
+            }
+            ResumeChannels::Fast(send, recv) => {
+                removent_net::reply_handshake_with_frames(
+                    send,
+                    recv,
+                    hs_ack,
+                    &[
+                        ControlMsg::SessionAccept,
+                        ControlMsg::NegotiateReply {
+                            ack: Box::new(ack.clone()),
+                        },
+                    ],
+                )
+                .await?
+            }
+        };
         let cancel = CancellationToken::new();
         let (cmd_tx, cmd_rx, controller, kf_tx, kf_rx, quality_tx, quality_rx) =
             build_session_channels(
@@ -236,6 +334,7 @@ where
         return Ok((
             EstablishedSession {
                 allow_hevc_fallback,
+                video_datagram,
                 video_quality,
                 peer_name: hello.hello.device_name.clone(),
                 peer_fp_hex: peer_fp,
@@ -256,6 +355,133 @@ where
             source,
         ));
     }
+
+    // 1-RTT Fast Trusted Open: when FAST_START is negotiated and no interactive
+    // pairing/authentication is required (`peer_known == true`), evaluate admission
+    // directly from `hello.hello.caps` and coalesce the entire response flight.
+    let no_interactive_auth = peer_known
+        && hello.feature_bits & removent_proto::feature_bits::PAIRING_INVITATION == 0
+        && matches!(
+            cfg.authentication.mode,
+            removent_core::AuthenticationMode::None
+                | removent_core::AuthenticationMode::PairingCode
+        );
+    if fast_start && no_interactive_auth {
+        let caps = cfg.available_caps(hello.hello.caps);
+        if !caps.video {
+            let _ = removent_net::reply_handshake_with_frames(
+                send,
+                recv,
+                hs_ack,
+                &[ControlMsg::SessionReject {
+                    reason: removent_proto::RejectReason::Denied,
+                }],
+            )
+            .await?;
+            return Err(HostError::Rejected("video capability is required".into()));
+        }
+        let fast_admission = if cfg.authentication.mode
+            != removent_core::AuthenticationMode::PairingCode
+            && cfg.admission != AdmissionMode::DenyAll
+            && !cfg.preapproved_only
+        {
+            AdmissionDecision::Allow
+        } else {
+            decide(cfg.admission, peers, &peer_fp, caps)
+        };
+        match fast_admission {
+            AdmissionDecision::Allow => {
+                let main_display = match prepare_display().await {
+                    Ok(display) => display,
+                    Err(error) => {
+                        let _ = removent_net::reply_handshake_with_frames(
+                            send,
+                            recv,
+                            hs_ack,
+                            &[ControlMsg::Error {
+                                code: removent_proto::ErrorCode::DisplayGone,
+                            }],
+                        )
+                        .await?;
+                        return Err(error);
+                    }
+                };
+                let video_quality = inline_video_quality;
+                let (negotiate, mut ack, token, cap_w, cap_h) = build_fast_negotiation(
+                    cfg,
+                    hello.feature_bits,
+                    video_quality,
+                    caps,
+                    main_display,
+                );
+                remember_resume(&peer_fp, &token, &ack, caps, None);
+                remember_resume_policy(&peer_fp, &cfg.authentication);
+                ack.resume_token = Some(token);
+                let (sink, source) = removent_net::reply_handshake_with_frames(
+                    send,
+                    recv,
+                    hs_ack,
+                    &[
+                        ControlMsg::SessionAccept,
+                        ControlMsg::NegotiateOffer {
+                            n: Box::new(negotiate),
+                        },
+                        ControlMsg::NegotiateReply {
+                            ack: Box::new(ack.clone()),
+                        },
+                    ],
+                )
+                .await?;
+                return Ok(finalize_established_session(
+                    allow_hevc_fallback,
+                    video_datagram,
+                    video_quality,
+                    hello.hello.device_name,
+                    peer_fp,
+                    ack,
+                    token,
+                    caps,
+                    cap_w,
+                    cap_h,
+                    cfg,
+                    sink,
+                    source,
+                ));
+            }
+            AdmissionDecision::Deny(reason) => {
+                let _ = removent_net::reply_handshake_with_frames(
+                    send,
+                    recv,
+                    hs_ack,
+                    &[ControlMsg::SessionReject {
+                        reason: removent_proto::RejectReason::Denied,
+                    }],
+                )
+                .await?;
+                return Err(HostError::Rejected(reason.into()));
+            }
+            AdmissionDecision::Ask => {
+                // Fall through to interactive prompt after sending HandshakeServer.
+            }
+        }
+    }
+
+    let (mut sink, mut source) =
+        removent_net::reply_handshake_with_frames(send, recv, hs_ack, &[]).await?;
+    let video_quality = if !dynamic_video {
+        None
+    } else if fast_start {
+        inline_video_quality
+    } else {
+        let msg = expect_msg(&mut source, "VideoPreferences", |m| {
+            matches!(m, ControlMsg::VideoPreferences { .. })
+        })
+        .await?;
+        let ControlMsg::VideoPreferences { quality } = msg else {
+            unreachable!()
+        };
+        Some(quality)
+    };
 
     let mut invitation_authorized = false;
     // First connection: an unknown peer completes pairing inline first (the client opens
@@ -317,17 +543,23 @@ where
         }
     }
 
-    // First connection: wait for SessionRequest.
-    let req = expect_msg(&mut source, "SessionRequest", |m| {
-        matches!(m, ControlMsg::SessionRequest { .. })
-    })
-    .await?;
-    let ControlMsg::SessionRequest { caps } = req else {
-        unreachable!()
+    // First connection: on FAST_START, requested capabilities arrived in `hello.hello.caps`;
+    // legacy peers send an explicit SessionRequest message.
+    let requested_caps = if fast_start {
+        hello.hello.caps
+    } else {
+        let req = expect_msg(&mut source, "SessionRequest", |m| {
+            matches!(m, ControlMsg::SessionRequest { .. })
+        })
+        .await?;
+        let ControlMsg::SessionRequest { caps } = req else {
+            unreachable!()
+        };
+        caps
     };
     // Unsupported services must neither expand trust nor block unattended
     // video/input behind a prompt for unavailable audio/clipboard/file access.
-    let caps = cfg.available_caps(caps);
+    let caps = cfg.available_caps(requested_caps);
     // This session always produces a video stream. A request omitting video
     // must not evade the corresponding stored capability grant.
     if !caps.video {
@@ -402,7 +634,40 @@ where
 
     // Never advertise a fabricated display while the physical display sleeps.
     let main_display = prepare_session_display(&mut sink, prepare_display).await?;
-    // Accept and negotiate.
+    if fast_start {
+        let (negotiate, mut ack, token, cap_w, cap_h) =
+            build_fast_negotiation(cfg, hello.feature_bits, video_quality, caps, main_display);
+        remember_resume(&peer_fp, &token, &ack, caps, None);
+        remember_resume_policy(&peer_fp, &cfg.authentication);
+        ack.resume_token = Some(token);
+        sink.feed(ControlMsg::SessionAccept).await?;
+        sink.feed(ControlMsg::NegotiateOffer {
+            n: Box::new(negotiate),
+        })
+        .await?;
+        sink.feed(ControlMsg::NegotiateReply {
+            ack: Box::new(ack.clone()),
+        })
+        .await?;
+        sink.flush().await?;
+        return Ok(finalize_established_session(
+            allow_hevc_fallback,
+            video_datagram,
+            video_quality,
+            hello.hello.device_name,
+            peer_fp,
+            ack,
+            token,
+            caps,
+            cap_w,
+            cap_h,
+            cfg,
+            sink,
+            source,
+        ));
+    }
+
+    // Legacy negotiation path (client without FAST_START).
     sink.send(ControlMsg::SessionAccept).await?;
     let display_w = main_display.w_px;
     let display_h = main_display.h_px;
@@ -472,10 +737,85 @@ where
     })
     .await?;
 
-    let cancel = CancellationToken::new();
-    let (cap_w, cap_h) = video_quality
+    Ok(finalize_established_session(
+        allow_hevc_fallback,
+        video_datagram,
+        video_quality,
+        hello.hello.device_name,
+        peer_fp,
+        ack,
+        token,
+        caps,
+        capture_w,
+        capture_h,
+        cfg,
+        sink,
+        source,
+    ))
+}
+
+fn build_fast_negotiation(
+    cfg: &HostConfig,
+    peer_features: u64,
+    video_quality: Option<removent_proto::VideoQuality>,
+    caps: Caps,
+    main_display: removent_proto::DisplayInfo,
+) -> (Negotiate, NegotiateAck, [u8; 16], u32, u32) {
+    let (capture_w, capture_h) = video_quality
         .unwrap_or_default()
-        .fit_dimensions(display_w, display_h);
+        .fit_dimensions(main_display.w_px, main_display.h_px);
+    let (max_fps, max_bitrate) =
+        super::negotiation::video_limits(cfg, &main_display, video_quality);
+    let selected = main_display.id;
+    let codec = preferred_video_codec(
+        peer_features,
+        cfg.mobile_host,
+        capture_w,
+        capture_h,
+        max_bitrate,
+        max_fps,
+    );
+    let mut negotiate = Negotiate {
+        displays: vec![main_display],
+        selected_display: selected,
+        video: VideoParams {
+            codec,
+            max_fps,
+            max_bitrate_kbps: max_bitrate,
+            initial_scale: 1.0,
+        },
+        audio: removent_proto::AudioParams {
+            enabled: caps.audio,
+            ..Default::default()
+        },
+    };
+    negotiate.video.limit_h264(capture_w, capture_h);
+    let token = new_token();
+    let ack = NegotiateAck {
+        video: negotiate.video,
+        audio: negotiate.audio,
+        resume_token: Some(token),
+    };
+    (negotiate, ack, token, capture_w, capture_h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_established_session(
+    allow_hevc_fallback: bool,
+    video_datagram: bool,
+    video_quality: Option<removent_proto::VideoQuality>,
+    peer_name: String,
+    peer_fp: String,
+    ack: NegotiateAck,
+    token: [u8; 16],
+    caps: Caps,
+    cap_w: u32,
+    cap_h: u32,
+    cfg: &HostConfig,
+    sink: ControlSink,
+    source: ControlSource,
+) -> ServedConnection {
+    let cancel = CancellationToken::new();
     let (cmd_tx, cmd_rx, controller, kf_tx, kf_rx, quality_tx, quality_rx) = build_session_channels(
         ack.video.max_bitrate_kbps,
         ack.video.max_fps,
@@ -488,11 +828,12 @@ where
         .clone()
         .filter(|_| caps.clipboard)
         .map(|clip| spawn_clip_poller(clip, cmd_tx.clone(), &cancel));
-    Ok((
+    (
         EstablishedSession {
             allow_hevc_fallback,
+            video_datagram,
             video_quality,
-            peer_name: hello.hello.device_name.clone(),
+            peer_name,
             peer_fp_hex: peer_fp,
             ack,
             resume_token: token,
@@ -509,7 +850,7 @@ where
         cmd_rx,
         sink,
         source,
-    ))
+    )
 }
 
 async fn prepare_session_display<F, Fut>(

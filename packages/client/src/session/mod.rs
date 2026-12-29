@@ -105,11 +105,30 @@ pub struct ClientSession {
     /// Completed after the control pump flushes SessionEnd and tears down media.
     closed: oneshot::Receiver<()>,
     clean_end: Arc<std::sync::atomic::AtomicBool>,
+    quic_qos_degraded: Arc<std::sync::atomic::AtomicBool>,
+    quic_blackholed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ClientSession {
     pub fn video_diagnostics(&self) -> crate::VideoDiagnostics {
         crate::VideoDiagnostics(self.network_state.clone())
+    }
+
+    pub fn is_tcp(&self) -> bool {
+        self.conn.is_tcp()
+    }
+
+    /// True if this QUIC session was terminated specifically due to sustained severe
+    /// ISP UDP QoS packet loss / policing so recovery should hot-switch to TCP.
+    pub fn quic_qos_degraded(&self) -> bool {
+        self.quic_qos_degraded
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// True if this QUIC session was interrupted by the silent UDP blackhole watchdog.
+    pub fn quic_blackholed(&self) -> bool {
+        self.quic_blackholed
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Stream EOF/errors also interrupt a session, even if pump cleanup then
@@ -396,7 +415,10 @@ mod tests;
 use control::build_session;
 #[cfg(test)]
 use handshake::expect_msg;
-pub use handshake::{connect_session, connect_session_with_confirmation};
+pub use handshake::{
+    connect_session, connect_session_dual_path, connect_session_happy_eyeballs,
+    connect_session_with_confirmation,
+};
 use media::{AbortOnDrop, spawn_media_loops};
 pub use pairing::quick_resume;
 use pairing::{hex_encode, platform_version, spawn_pairing_initiator};

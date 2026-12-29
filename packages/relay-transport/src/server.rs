@@ -5,14 +5,18 @@ use crate::{
     wire,
 };
 use anyhow::{Result, bail, ensure};
+use bytes::{BufMut, Bytes, BytesMut};
 use quinn::{Connection, Endpoint};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+    },
     time::Instant,
 };
-use tokio::sync::Semaphore;
+use tokio::{net::TcpListener, sync::Semaphore};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Serialize, Deserialize)]
@@ -26,17 +30,42 @@ pub(crate) struct Hello {
     pub pairing: Option<removent_core::pairing_invitation::Advertisement>,
 }
 
-struct RoomState {
-    name: String,
-    host_auth: Policy,
-    client_auth: Policy,
-    routes: Mutex<Routes>,
+#[derive(Clone)]
+pub(crate) enum PeerLink {
+    Quic {
+        conn: Connection,
+        seq: Arc<AtomicU32>,
+    },
+    WebSocket(crate::websocket::Sender),
+}
+
+impl PeerLink {
+    pub(crate) fn quic(conn: Connection) -> Self {
+        Self::Quic {
+            conn,
+            seq: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    pub(crate) fn close(&self, reason: &'static [u8]) {
+        match self {
+            Self::Quic { conn, .. } => conn.close(0u32.into(), reason),
+            Self::WebSocket(sender) => sender.stop.cancel(),
+        }
+    }
+}
+
+pub(crate) struct RoomState {
+    pub(crate) name: String,
+    pub(crate) host_auth: Policy,
+    pub(crate) client_auth: Policy,
+    pub(crate) routes: Mutex<Routes>,
 }
 #[derive(Default)]
-struct Routes {
-    host: Option<Connection>,
-    pairing: Option<removent_core::pairing_invitation::Advertisement>,
-    clients: HashMap<u64, Connection>,
+pub(crate) struct Routes {
+    pub(crate) host: Option<PeerLink>,
+    pub(crate) pairing: Option<removent_core::pairing_invitation::Advertisement>,
+    pub(crate) clients: HashMap<u64, PeerLink>,
 }
 
 /// Per-connection token bucket; no unbounded IP/credential rate-limit tables.
@@ -66,22 +95,22 @@ impl Budget {
     }
 }
 
-struct Registration {
-    room: Arc<RoomState>,
-    role: Role,
-    id: u64,
-    conn: Connection,
+pub(crate) struct Registration {
+    pub(crate) room: Arc<RoomState>,
+    pub(crate) role: Role,
+    pub(crate) id: u64,
+    pub(crate) link: PeerLink,
 }
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.conn.close(0u32.into(), b"relay session ended");
+        self.link.close(b"relay session ended");
         let mut routes = self.room.routes.lock().unwrap();
         match self.role {
             Role::Host => {
                 routes.host = None;
                 routes.pairing = None;
-                for (_, c) in routes.clients.drain() {
-                    c.close(0u32.into(), b"host offline");
+                for (_, peer) in routes.clients.drain() {
+                    peer.close(b"host offline");
                 }
             }
             Role::Client => {
@@ -91,13 +120,8 @@ impl Drop for Registration {
     }
 }
 
-pub async fn serve(
-    endpoint: Endpoint,
-    config: ServerConfig,
-    stop: CancellationToken,
-) -> Result<()> {
-    config.validate()?;
-    let rooms = Arc::new(
+pub(crate) fn build_rooms(config: &ServerConfig) -> Result<Arc<HashMap<String, Arc<RoomState>>>> {
+    Ok(Arc::new(
         config
             .rooms
             .iter()
@@ -113,13 +137,79 @@ pub async fn serve(
                 ))
             })
             .collect::<Result<HashMap<_, _>>>()?,
-    );
+    ))
+}
+
+pub async fn serve(
+    endpoint: Endpoint,
+    config: ServerConfig,
+    stop: CancellationToken,
+) -> Result<()> {
+    serve_inner(endpoint, None, config, stop).await
+}
+
+/// Serve both QUIC (UDP) and TLS 1.3 WebSocket (TCP) on the same room router so
+/// hosts and clients whose ISP blocks or QoS-throttles UDP seamlessly fall back
+/// to TCP without losing cross-carrier reachability.
+pub async fn serve_dual(
+    endpoint: Endpoint,
+    tcp_listener: TcpListener,
+    identity: removent_core::DeviceIdentity,
+    config: ServerConfig,
+    stop: CancellationToken,
+) -> Result<()> {
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![rustls::pki_types::CertificateDer::from(
+            identity.cert_der.clone(),
+        )],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(identity.private_pkcs8_der()?).into(),
+    )?;
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    serve_inner(endpoint, Some((tcp_listener, acceptor)), config, stop).await
+}
+
+async fn serve_inner(
+    endpoint: Endpoint,
+    mut tcp_dual: Option<(TcpListener, tokio_rustls::TlsAcceptor)>,
+    config: ServerConfig,
+    stop: CancellationToken,
+) -> Result<()> {
+    config.validate()?;
+    let rooms = build_rooms(&config)?;
     let permits = Arc::new(Semaphore::new(config.max_connections));
+    let pending = Arc::new(AtomicUsize::new(0));
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             _ = stop.cancelled() => break,
             _ = tasks.join_next(), if !tasks.is_empty() => {},
+            tcp_incoming = async {
+                match tcp_dual.as_mut() {
+                    Some((listener, _)) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            }, if tcp_dual.is_some() => {
+                let Ok((socket, peer)) = tcp_incoming else { continue; };
+                if !config.allows_ip(peer.ip()) { drop(socket); continue; }
+                let Ok(permit) = permits.clone().try_acquire_owned() else { drop(socket); continue; };
+                let acceptor = tcp_dual.as_ref().unwrap().1.clone();
+                let rooms = rooms.clone();
+                let cfg_clone = config.clone();
+                let pending = pending.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let _ = socket.set_nodelay(true);
+                    if let Ok(Ok(tls_stream)) = tokio::time::timeout(AUTH_TIMEOUT, acceptor.accept(socket)).await {
+                        let _ = crate::websocket::serve_stream(tls_stream, rooms, &cfg_clone, pending, false).await;
+                    }
+                });
+            }
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break; };
                 // Reject before TLS allocation; do not trust any application headers.
@@ -159,12 +249,13 @@ pub async fn serve(
                         let mut proof = [0; 64];
                         recv.read_exact(&mut proof).await?;
                         auth::verify(&key, &auth::challenge_message(&hello.room, hello.role, &nonce), &proof)?;
+                        let link = PeerLink::quic(conn.clone());
                         let id = {
                             let mut routes = room.routes.lock().unwrap();
                             match hello.role {
                                 Role::Host => {
                                     ensure!(routes.host.is_none(), "Host already online");
-                                    routes.host = Some(conn.clone());
+                                    routes.host = Some(link.clone());
                                     routes.pairing = hello.pairing;
                                     0
                                 }
@@ -174,12 +265,12 @@ pub async fn serve(
                                     ensure!(routes.clients.len() < limit, "Room full");
                                     let mut id = rand::random::<u64>();
                                     while id == 0 || routes.clients.contains_key(&id) { id = rand::random(); }
-                                    routes.clients.insert(id, conn.clone());
+                                    routes.clients.insert(id, link.clone());
                                     id
                                 }
                             }
                         };
-                        let registration = Registration { room, role: hello.role, id, conn };
+                        let registration = Registration { room, role: hello.role, id, link };
                         send.write_all(&id.to_be_bytes()).await?;
                         if hello.role == Role::Client && hello.room.starts_with("pair-") {
                             let room = registration.room.name.as_bytes();
@@ -187,29 +278,79 @@ pub async fn serve(
                             send.write_all(room).await?;
                         }
                         send.finish()?;
-                        Ok::<_, anyhow::Error>(registration)
+                        Ok::<_, anyhow::Error>((registration, conn))
                     };
                     // Includes TLS, reading auth, and acknowledging registration.
-                    if let Ok(Ok(registration)) = tokio::time::timeout(AUTH_TIMEOUT, work).await {
-                        let _ = forward(&registration, rate).await;
+                    if let Ok(Ok((registration, conn))) = tokio::time::timeout(AUTH_TIMEOUT, work).await {
+                        let _ = forward(&registration, &conn, rate).await;
                     }
                     // Never log submitted tokens or deserialization errors.
                 });
             }
         }
     }
+    drop(tcp_dual);
     endpoint.close(0u32.into(), b"relay shutdown");
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     Ok(())
 }
 
-async fn forward(reg: &Registration, rate: u64) -> Result<()> {
+pub(crate) async fn forward_from_ws_to_peer(
+    target: &PeerLink,
+    route: u64,
+    payload: Bytes,
+    raw_ws_frame: Bytes,
+    multiplexed: bool,
+) {
+    match target {
+        PeerLink::WebSocket(sender) => {
+            if multiplexed {
+                sender.try_forward(raw_ws_frame);
+            } else {
+                let _ = sender.raw(raw_ws_frame).await;
+            }
+        }
+        PeerLink::Quic { conn, seq } => {
+            if payload.is_empty() || payload.len() > wire::MAX_PACKET {
+                return;
+            }
+            let chunk = conn
+                .max_datagram_size()
+                .unwrap_or(1200)
+                .min(wire::MAX_PACKET + wire::HEADER)
+                .saturating_sub(wire::HEADER);
+            if chunk < 64 {
+                return;
+            }
+            let s = seq.fetch_add(1, Ordering::Relaxed);
+            for (i, part) in payload.chunks(chunk).enumerate() {
+                let mut wire_pkt = BytesMut::with_capacity(wire::HEADER + part.len());
+                wire_pkt.put_u64(route);
+                wire_pkt.put_u32(s);
+                wire_pkt.put_u16((i * chunk) as u16);
+                wire_pkt.put_u16(payload.len() as u16);
+                wire_pkt.extend_from_slice(part);
+                let frozen = wire_pkt.freeze();
+                if multiplexed {
+                    if conn.send_datagram(frozen).is_err() {
+                        break;
+                    }
+                } else if wire::forward(conn, frozen).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn forward(reg: &Registration, conn: &Connection, rate: u64) -> Result<()> {
     let mut budget = Budget::new(rate);
-    // The host connection is stable for this controller's lifetime.
+    let mut assembler = wire::Assembler::default();
+    // The host link is stable for this controller's lifetime.
     let host = reg.room.routes.lock().unwrap().host.clone();
     loop {
-        let packet = reg.conn.read_datagram().await?;
+        let packet = conn.read_datagram().await?;
         tokio::task::consume_budget().await;
         if packet.len() > wire::MAX_PACKET + wire::HEADER || !budget.allow(packet.len()) {
             continue;
@@ -217,20 +358,38 @@ async fn forward(reg: &Registration, rate: u64) -> Result<()> {
         let Some(id) = wire::route(&packet) else {
             continue;
         };
-        let target = match reg.role {
+        let (target, multiplexed) = match reg.role {
             Role::Client => {
                 if id != reg.id {
                     bail!("Invalid route");
                 }
-                host.clone()
+                (host.clone(), false)
             }
-            Role::Host => reg.room.routes.lock().unwrap().clients.get(&id).cloned(),
+            Role::Host => {
+                let routes = reg.room.routes.lock().unwrap();
+                (routes.clients.get(&id).cloned(), routes.clients.len() > 1)
+            }
         };
-        if let Some(target) = target {
-            // Quinn's per-peer queue evicts old unsent datagrams when full.
-            // Waiting for space here would stall the other routes of a host.
-            // Re-fragment in place only if the egress path has a narrower MTU.
-            wire::forward_or_refragment(&target, packet);
+        match target {
+            Some(PeerLink::Quic { conn: dst, .. }) => {
+                // Fast QUIC->QUIC path: zero reassembly; re-fragment only if egress MTU is smaller.
+                wire::forward_or_refragment(&dst, packet);
+            }
+            Some(PeerLink::WebSocket(sender)) => {
+                // Cross-carrier QUIC->WebSocket bridge: reassemble wire fragments into full inner packet.
+                if let Some((route, full_payload)) = assembler.receive(packet) {
+                    let mut ws_frame = BytesMut::with_capacity(8 + full_payload.len());
+                    ws_frame.put_u64(route);
+                    ws_frame.extend_from_slice(&full_payload);
+                    let frozen = ws_frame.freeze();
+                    if multiplexed {
+                        sender.try_forward(frozen);
+                    } else {
+                        let _ = sender.raw(frozen).await;
+                    }
+                }
+            }
+            None => {}
         }
     }
 }

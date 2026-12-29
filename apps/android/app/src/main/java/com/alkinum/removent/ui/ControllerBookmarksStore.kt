@@ -38,7 +38,7 @@ internal class ControllerBookmarksStore(
                     port = c.optInt("port", 48688),
                     username = c.optString("username"),
                     domain = c.optString("domain"),
-                    videoQuality = VideoQuality.fromWire(c.optString("video_quality", "standard")),
+                    videoQuality = VideoQuality.fromWire(c.optString("video_quality", "ultra")),
                     acceptInvalidCert = c.optBoolean("accept_invalid_certificate", false),
                     relay = RelayConfig.fromJson(c.optJSONObject("relay")),
                     wakeOnLan = WakeOnLanConfig.fromJson(c.optJSONObject("wake_on_lan")),

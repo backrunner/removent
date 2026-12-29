@@ -85,6 +85,7 @@ async fn run(
     stall: u64,
     seconds: u64,
     video: bool,
+    datagram_video: bool,
 ) -> Result<()> {
     let bandwidth_step = label == "bandwidth-step";
     let rate = Arc::new(AtomicU64::new(kbps));
@@ -225,7 +226,9 @@ async fn run(
     let (_, mut tx, mut rx) = client_control?;
     let (_, sink, source) = host_control?;
     let inputs = Arc::new(Inputs::default());
-    let health = Arc::new(DeliveryHealth::new(host.clone()));
+    let mut health = DeliveryHealth::new(host.clone());
+    health.video_datagram = datagram_video;
+    let health = Arc::new(health);
     let quality = QualityState {
         bitrate_kbps: 12000,
         fps: 30,
@@ -272,14 +275,17 @@ async fn run(
     let step = bandwidth_step.then(|| Arc::new(step::Step::new()));
     if video {
         let mut send = host.open_media_stream().await?;
+        let host_dgram = host.clone();
         let quality = quality_rx.clone();
         let stop_video = stop.clone();
         let source_step = step.clone();
         tasks.spawn(async move {
             let work = async {
+                let mut frame_id = 0u64;
                 loop {
+                    frame_id += 1;
                     let q = *quality.borrow();
-                    let size = q.bitrate_kbps as usize * 1000 / 8 / usize::from(q.fps);
+                    let size = (q.bitrate_kbps as usize * 1000 / 8 / usize::from(q.fps)).max(32);
                     let mut bytes = vec![0x5a; size];
                     if let Some(step) = &source_step {
                         bytes[..4].copy_from_slice(&(size as u32).to_be_bytes());
@@ -287,9 +293,46 @@ async fn run(
                             &(step.epoch.elapsed().as_micros() as u64).to_be_bytes(),
                         );
                     }
+                    if datagram_video && frame_id > 1 {
+                        let max_dgram = host_dgram.inner().max_datagram_size().unwrap_or(0);
+                        let loss_pct = health.recent_loss_pct();
+                        let is_wan = health.is_wan();
+                        if let Some(pkts) = removent_proto::packetize_video_datagrams(
+                            frame_id, &bytes, max_dgram, loss_pct, is_wan,
+                        ) {
+                            health.begin_write();
+                            let dl = tokio::time::Instant::now() + Duration::from_millis(45);
+                            let mut sent_bytes = 0usize;
+                            let mut stalled = false;
+                            for pkt in pkts {
+                                let len = pkt.len();
+                                match tokio::time::timeout_at(
+                                    dl,
+                                    host_dgram.inner().send_datagram_wait(pkt),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => sent_bytes += len,
+                                    Ok(Err(_)) => return Ok(()),
+                                    Err(_) => {
+                                        stalled = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if stalled {
+                                health.note_write_stall();
+                            } else {
+                                health.end_write_bytes(sent_bytes);
+                            }
+                            tokio::time::sleep(Duration::from_secs_f64(1. / f64::from(q.fps)))
+                                .await;
+                            continue;
+                        }
+                    }
                     health.begin_write();
                     removent_net::session::write_media(&mut send, &bytes).await?;
-                    health.end_write();
+                    health.end_write_bytes(bytes.len());
                     tokio::time::sleep(Duration::from_secs_f64(1. / f64::from(q.fps))).await;
                 }
                 #[allow(unreachable_code)]
@@ -297,11 +340,11 @@ async fn run(
             };
             tokio::select! {_ = stop_video.cancelled()=>Ok(()),result=work=>result}
         });
-        let viewer = viewer.clone();
+        let viewer_stream = viewer.clone();
         let bytes = total.clone();
         let receiver_step = step.clone();
         tasks.spawn(async move {
-            let mut recv = viewer.accept_media_stream().await?;
+            let mut recv = viewer_stream.accept_media_stream().await?;
             let mut buffer = [0; 16384];
             if let Some(step) = receiver_step {
                 loop {
@@ -328,6 +371,25 @@ async fn run(
             }
             Ok(())
         });
+        if datagram_video {
+            let viewer_dgram = viewer.clone();
+            let bytes = total.clone();
+            let receiver_step = step.clone();
+            tasks.spawn(async move {
+                let mut asm = removent_proto::VideoDatagramAssembler::new();
+                while let Ok(pkt) = viewer_dgram.inner().read_datagram().await {
+                    if let Some((_, frame)) = asm.receive(&pkt) {
+                        bytes.fetch_add(frame.len() as u64, Ordering::Relaxed);
+                        if let Some(step) = &receiver_step
+                            && frame.len() >= 12
+                        {
+                            step.frame(u64::from_be_bytes(frame[4..12].try_into()?));
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
     let started = Instant::now();
@@ -450,14 +512,25 @@ async fn main() -> Result<()> {
     );
     let seconds: u64 = args.get(2).map_or(Ok(12), |s| s.parse())?;
     ensure!((4..=120).contains(&seconds), "duration 4..120");
+    let datagram_video = args.iter().skip(3).any(|m| m == "datagram");
     println!(
         "carrier,scenario,nominal_rtt_ms,link_kbps,udp_loss_pct_per_leg,tcp_stall_ms,sent,down_received,up_received,timeouts,input_p50_ms,input_p95_ms,control_rtt_p95_ms,control_rtt_p99_ms,media_mbps,final_video_kbps,proxy_dropped_packets,sample_seconds,scheduler_lag_max_ms"
     );
-    if args.get(3).is_some_and(|mode| mode == "step") {
+    if args.iter().skip(3).any(|mode| mode == "step") {
         ensure!(seconds >= 26, "bandwidth step requires at least 26 seconds");
         return tokio::time::timeout(
             Duration::from_secs(seconds + 60),
-            run(carrier, "bandwidth-step", 80, 20_000, 0, 0, seconds, true),
+            run(
+                carrier,
+                "bandwidth-step",
+                80,
+                20_000,
+                0,
+                0,
+                seconds,
+                true,
+                datagram_video,
+            ),
         )
         .await?;
     }
@@ -484,7 +557,17 @@ async fn main() -> Result<()> {
     ] {
         tokio::time::timeout(
             Duration::from_secs(seconds * 4 + 40),
-            run(carrier, label, rtt, kbps, loss, stall, seconds, video),
+            run(
+                carrier,
+                label,
+                rtt,
+                kbps,
+                loss,
+                stall,
+                seconds,
+                video,
+                datagram_video,
+            ),
         )
         .await??;
     }

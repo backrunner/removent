@@ -4,6 +4,7 @@ fn connection_failure(error: removent_client::ConnectError, addr: SocketAddr) ->
     use removent_client::ConnectError;
     let unreachable = match &error {
         ConnectError::Rejected(message) => message == "quinn: timed out",
+        ConnectError::Net(removent_net::NetError::Timeout) => true,
         ConnectError::Net(removent_net::NetError::Tls(message)) => {
             message == "timed out" || message == "Certificate connection timed out"
         }
@@ -30,17 +31,9 @@ impl Drop for AudioForwardTask {
     }
 }
 
-pub(super) fn client_bind_addr(peer: SocketAddr) -> SocketAddr {
-    if peer.is_ipv6() {
-        SocketAddr::from(([0u16; 8], 0))
-    } else {
-        SocketAddr::from(([0u8; 4], 0))
-    }
-}
-
 pub(super) struct NativeDestination {
     pub video_quality: removent_proto::VideoQuality,
-    pub address: SocketAddr,
+    pub addresses: Vec<SocketAddr>,
     pub expected_host: Option<[u8; 32]>,
     pub key: Option<String>,
     pub invitation: Option<ConnectionRequest>,
@@ -55,14 +48,17 @@ pub(super) async fn run_client(
 ) -> Result<()> {
     let NativeDestination {
         video_quality,
-        address: addr,
+        addresses,
         expected_host,
         key: destination_key,
         invitation,
     } = destination;
+    let addr = *addresses
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("Host address missing"))?;
     let pairing_code = invitation.as_ref().and_then(|r| r.pairing_code.clone());
     let direct = destination_key.is_none();
-    let pin_key = destination_key.unwrap_or_else(|| addr.to_string());
+    let mut pin_key = destination_key.clone().unwrap_or_else(|| addr.to_string());
     let trust = removent_client::host_pins::for_connection(
         &paths,
         &pin_key,
@@ -74,14 +70,10 @@ pub(super) async fn run_client(
         attempt.claim_fingerprint(pin)?;
     }
     let known = known_fingerprints(&paths);
-    let (ep_client, _pin) = make_client_endpoint(
-        client_bind_addr(addr),
-        &identity,
-        match expected_host {
-            Some(pin) => PinState::new([pin], false),
-            None => PinState::new(known, true),
-        },
-    )?;
+    let pin_state = match expected_host {
+        Some(pin) => PinState::new([pin], false),
+        None => PinState::new(known, true),
+    };
 
     let audio_player = match tokio::task::spawn_blocking(AudioPlayer::new).await? {
         Ok(player) => Some(player),
@@ -125,19 +117,44 @@ pub(super) async fn run_client(
     let confirmation = trust
         .needs_confirmation
         .then(|| attempt.certificate_confirmation(destination, false));
+    let prefer_tcp = attempt.recovery.prefers_tcp();
     let resume = attempt.recovery.native.lock().unwrap().clone();
     let mut session = if let Some(resume) = resume {
-        resume.reconnect(addr, &identity, mk_cfg()).await?
+        resume
+            .reconnect_addrs_dual_path(
+                &addresses,
+                &identity,
+                mk_cfg(),
+                Some(pin_request),
+                direct,
+                prefer_tcp,
+            )
+            .await
+            .map_err(|error| {
+                error
+                    .downcast::<removent_client::ConnectError>()
+                    .map(|ce| {
+                        let ce = credentials::authentication_failure(ce, &pending_auth);
+                        if direct {
+                            connection_failure(ce, addr)
+                        } else {
+                            ce.into()
+                        }
+                    })
+                    .unwrap_or_else(|other| other)
+            })?
     } else {
-        removent_client::connect_session_with_confirmation(
-            ep_client,
-            addr,
+        let (session, chosen_addr) = removent_client::connect_session_dual_path(
+            &addresses,
+            pin_state,
             &identity,
             mk_cfg(),
             None,
             None,
             Some(pin_request),
             confirmation,
+            direct,
+            prefer_tcp,
         )
         .await
         .map_err(|error| {
@@ -147,7 +164,11 @@ pub(super) async fn run_client(
             } else {
                 error.into()
             }
-        })?
+        })?;
+        if destination_key.is_none() {
+            pin_key = chosen_addr.to_string();
+        }
+        session
     };
 
     let peer_pin = session
@@ -247,6 +268,7 @@ pub(super) async fn run_client(
     if let Some(player) = &audio_player {
         player.clear();
     }
+    attempt.recovery.observe_session_outcome(&session);
     anyhow::ensure!(!session.was_interrupted(), "Connection interrupted");
     Ok(())
 }

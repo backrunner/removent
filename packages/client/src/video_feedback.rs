@@ -31,13 +31,18 @@ pub(crate) struct ClientNetworkState {
     pub profile: removent_proto::NetworkProfile,
     pub max_bitrate_kbps: u32,
     pub supports_network_hint: bool,
+    pub video_datagram: bool,
     pub hevc_fallback: bool,
     pub paused: bool,
     pub video: VideoSnapshot,
 }
 
 #[derive(Default)]
-pub(crate) struct VideoFeedback(Mutex<Window>);
+pub(crate) struct VideoFeedback {
+    window: Mutex<Window>,
+    pub(crate) decoded_frames: std::sync::atomic::AtomicU64,
+    pub(crate) unrecovered_gaps: std::sync::atomic::AtomicU64,
+}
 
 #[derive(Default)]
 struct Window {
@@ -62,14 +67,19 @@ struct Window {
 }
 
 impl VideoFeedback {
+    pub(crate) fn note_unrecovered_gap(&self) {
+        self.unrecovered_gaps
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn backend(&self, codec: removent_proto::CodecId, dxva: Option<bool>) {
-        let mut window = self.0.lock().unwrap();
+        let mut window = self.window.lock().unwrap();
         window.codec = Some(codec);
         window.dxva = dxva;
     }
 
     fn snapshot(&self, rtt_ms: f32, report: Option<&ControlMsg>) -> VideoSnapshot {
-        let window = self.0.lock().unwrap();
+        let window = self.window.lock().unwrap();
         let (recv_kbps, decode_peak_ms) = match report {
             Some(ControlMsg::StatsReport {
                 recv_kbps,
@@ -88,11 +98,11 @@ impl VideoFeedback {
     }
 
     pub(crate) fn begin_frame(&self) {
-        self.0.lock().unwrap().partial_since = Some(Instant::now());
+        self.window.lock().unwrap().partial_since = Some(Instant::now());
     }
 
     pub(crate) fn decode_returned(&self, elapsed: Duration) {
-        self.0.lock().unwrap().sync_work_ms = elapsed.as_secs_f32() * 1000.;
+        self.window.lock().unwrap().sync_work_ms = elapsed.as_secs_f32() * 1000.;
     }
 
     pub(crate) fn received(&self, pts: i64, bytes: usize) -> bool {
@@ -100,7 +110,7 @@ impl VideoFeedback {
     }
 
     fn received_at(&self, pts: i64, bytes: usize, now: Instant) -> bool {
-        let mut w = self.0.lock().unwrap();
+        let mut w = self.window.lock().unwrap();
         w.bytes = w.bytes.saturating_add(bytes as u64);
         w.partial_since = None;
         let work = std::mem::take(&mut w.sync_work_ms);
@@ -141,7 +151,7 @@ impl VideoFeedback {
     }
 
     pub(crate) fn decoding(&self, pts: i64) {
-        let mut w = self.0.lock().unwrap();
+        let mut w = self.window.lock().unwrap();
         if w.pending.len() == 32 {
             w.pending.pop_front();
         }
@@ -149,7 +159,9 @@ impl VideoFeedback {
     }
 
     pub(crate) fn decoded(&self, pts: i64) {
-        let mut w = self.0.lock().unwrap();
+        self.decoded_frames
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut w = self.window.lock().unwrap();
         if let Some(index) = w.pending.iter().position(|(id, _)| *id == pts) {
             let (_, at) = w.pending[index];
             w.decode_ms = w.decode_ms.max(at.elapsed().as_secs_f32() * 1000.);
@@ -159,11 +171,15 @@ impl VideoFeedback {
     }
 
     pub(crate) fn decode_failed(&self, pts: i64) {
-        self.0.lock().unwrap().pending.retain(|(id, _)| *id != pts);
+        self.window
+            .lock()
+            .unwrap()
+            .pending
+            .retain(|(id, _)| *id != pts);
     }
 
     pub(crate) fn reset_for_pause(&self) {
-        let mut w = self.0.lock().unwrap();
+        let mut w = self.window.lock().unwrap();
         w.bytes = 0;
         w.partial_since = None;
         w.previous = None;
@@ -208,7 +224,7 @@ impl VideoFeedback {
             self.reset_for_pause();
             return (None, None);
         }
-        let mut w = self.0.lock().unwrap();
+        let mut w = self.window.lock().unwrap();
         let active =
             w.bytes > 0 || w.partial_since.is_some() || !w.pending.is_empty() || w.decode_ms > 0.;
         let recv_kbps = (w.bytes as f64 * 8. / elapsed.as_secs_f64().max(0.001) / 1000.)
@@ -318,7 +334,7 @@ pub(crate) async fn report_loop(
     commands: mpsc::Sender<ControlMsg>,
     network_state: Arc<Mutex<ClientNetworkState>>,
 ) {
-    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut previous = conn.inner().stats().path;
     let mut last = Instant::now();
@@ -458,7 +474,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(r, ControlMsg::StatsReport { jitter_ms, .. } if jitter_ms > 85.));
-        f.0.lock().unwrap().partial_since = Some(t);
+        f.window.lock().unwrap().partial_since = Some(t);
         let r = f
             .report(
                 Duration::from_millis(500),
@@ -533,7 +549,7 @@ mod tests {
         for pts in 0..100 {
             f.decoding(pts);
         }
-        assert_eq!(f.0.lock().unwrap().pending.len(), 32);
+        assert_eq!(f.window.lock().unwrap().pending.len(), 32);
         let r = f
             .report(
                 Duration::from_millis(500),
@@ -546,17 +562,18 @@ mod tests {
             matches!(r, ControlMsg::StatsReport { decode_ms, render_fps: 0., .. } if decode_ms >= 100.)
         );
         f.decoded(99);
-        assert!(f.0.lock().unwrap().pending.is_empty());
+        assert!(f.window.lock().unwrap().pending.is_empty());
         f.decoding(100);
         f.decode_failed(100);
-        assert!(f.0.lock().unwrap().pending.is_empty());
+        assert!(f.window.lock().unwrap().pending.is_empty());
     }
 
     #[test]
     fn completed_decode_is_reported_even_after_its_bytes_were_reported() {
         let f = VideoFeedback::default();
         let now = Instant::now();
-        f.0.lock()
+        f.window
+            .lock()
             .unwrap()
             .pending
             .push_back((1, now - Duration::from_millis(100)));

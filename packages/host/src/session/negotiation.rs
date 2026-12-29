@@ -14,6 +14,8 @@ pub(super) fn server_feature_bits(mobile_host: bool, automation_supported: bool)
         | removent_proto::feature_bits::DYNAMIC_VIDEO
         | removent_proto::feature_bits::MEDIA_PAUSE
         | removent_proto::feature_bits::NETWORK_HINT
+        | removent_proto::feature_bits::VIDEO_DATAGRAM
+        | removent_proto::feature_bits::FAST_START
         | if mobile_host {
             removent_proto::feature_bits::MOBILE_HOST
         } else {

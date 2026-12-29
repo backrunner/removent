@@ -1,8 +1,8 @@
 use super::{PATH, PROTOCOL, Sender, Tunnel, limits, parse_packet};
 use crate::{
-    auth::{self, Policy},
+    auth,
     config::{Role, ServerConfig, decode_secret},
-    server::Budget,
+    server::{Budget, PeerLink, Registration, RoomState, build_rooms, forward_from_ws_to_peer},
 };
 use anyhow::{Result, ensure};
 use bytes::Bytes;
@@ -19,7 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
     sync::Semaphore,
 };
 use tokio_tungstenite::tungstenite::Message;
@@ -29,58 +30,22 @@ use tokio_tungstenite::tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
-struct Room {
-    name: String,
-    host_auth: Policy,
-    client_auth: Policy,
-    routes: Mutex<Routes>,
-}
-#[derive(Default)]
-struct Routes {
-    host: Option<Sender>,
-    pairing: Option<removent_core::pairing_invitation::Advertisement>,
-    clients: HashMap<u64, Sender>,
-}
-struct Registration {
-    room: Arc<Room>,
-    role: Role,
-    id: u64,
-    sender: Sender,
-}
-impl Drop for Registration {
-    fn drop(&mut self) {
-        self.sender.stop.cancel();
-        let mut routes = self.room.routes.lock().unwrap();
-        match self.role {
-            Role::Host => {
-                routes.host = None;
-                routes.pairing = None;
-                for (_, peer) in routes.clients.drain() {
-                    peer.stop.cancel();
-                }
-            }
-            Role::Client => {
-                routes.clients.remove(&self.id);
-            }
-        }
-    }
-}
-
 fn register(
-    room: Arc<Room>,
+    room: Arc<RoomState>,
     role: Role,
     sender: Sender,
     limit: usize,
     pairing: Option<removent_core::pairing_invitation::Advertisement>,
     requested_room: &str,
 ) -> Result<Registration> {
+    let link = PeerLink::WebSocket(sender.clone());
     let id = {
         let mut routes = room.routes.lock().unwrap();
         match role {
             Role::Host => {
                 ensure!(routes.host.is_none(), "Host already online");
                 sender.acknowledge(Bytes::from_static(&[0; 8]))?;
-                routes.host = Some(sender.clone());
+                routes.host = Some(link.clone());
                 routes.pairing = pairing;
                 0
             }
@@ -104,7 +69,7 @@ fn register(
                     ack.extend_from_slice(room.name.as_bytes());
                 }
                 sender.acknowledge(Bytes::from(ack))?;
-                routes.clients.insert(id, sender.clone());
+                routes.clients.insert(id, link.clone());
                 id
             }
         }
@@ -113,12 +78,12 @@ fn register(
         room,
         role,
         id,
-        sender,
+        link,
     })
 }
 
 struct Authenticated {
-    room: Arc<Room>,
+    room: Arc<RoomState>,
     role: Role,
     key: [u8; 32],
     requested_room: String,
@@ -128,7 +93,8 @@ struct Authenticated {
 /// never appear in a URL, a response body, or a diagnostic log.
 fn authenticate<B>(
     request: &hyper::Request<B>,
-    rooms: &HashMap<String, Arc<Room>>,
+    rooms: &HashMap<String, Arc<RoomState>>,
+    allow_cold_wait: bool,
 ) -> Option<Authenticated> {
     if request.uri().path() != PATH
         || request.uri().query().is_some()
@@ -171,7 +137,7 @@ fn authenticate<B>(
         }
         if let Some(room) = room {
             room
-        } else {
+        } else if allow_cold_wait {
             // A scoped controller may wake a single-room container before the
             // host reconnects. Locate its authorized room, then wait for the
             // actual invitation after proof of possession below.
@@ -183,6 +149,8 @@ fn authenticate<B>(
                 return None;
             }
             room
+        } else {
+            return None;
         }
     } else {
         rooms.get(requested_room)?.clone()
@@ -223,7 +191,7 @@ impl Drop for Pending {
 }
 
 struct Upgrade {
-    room: Arc<Room>,
+    room: Arc<RoomState>,
     role: Role,
     socket: hyper::upgrade::OnUpgrade,
     key: [u8; 32],
@@ -239,13 +207,16 @@ fn response(status: StatusCode, body: &'static [u8]) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
-async fn connection(
-    socket: TcpStream,
-    rooms: Arc<HashMap<String, Arc<Room>>>,
+pub(crate) async fn serve_stream<S>(
+    socket: S,
+    rooms: Arc<HashMap<String, Arc<RoomState>>>,
     config: &ServerConfig,
     pending: Arc<AtomicUsize>,
-) -> Result<()> {
-    socket.set_nodelay(true)?;
+    wait_for_cold_host: bool,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let upgrade: Arc<Mutex<Option<Upgrade>>> = Arc::new(Mutex::new(None));
     let offered = upgrade.clone();
     let service = service_fn(move |mut request: hyper::Request<Incoming>| {
@@ -263,7 +234,7 @@ async fn connection(
                     key,
                     requested_room,
                     pairing,
-                }) = authenticate(&request, &rooms)
+                }) = authenticate(&request, &rooms, wait_for_cold_host)
                 {
                     let socket = hyper::upgrade::on(&mut request);
                     let request: Request = request.map(|_| ());
@@ -344,7 +315,7 @@ async fn connection(
     };
     // A controller may wake an empty container before the daemon's next retry.
     // Wait only after authentication, within the global connection bound.
-    if role == Role::Client {
+    if role == Role::Client && wait_for_cold_host {
         tokio::time::timeout(Duration::from_secs(40), async {
             loop {
                 {
@@ -384,7 +355,7 @@ async fn connection(
         if !budget.allow(packet.len()) {
             continue;
         }
-        let Some((id, _)) = parse_packet(&packet) else {
+        let Some((id, payload)) = parse_packet(&packet) else {
             continue;
         };
         let (target, multiplexed) = {
@@ -398,13 +369,7 @@ async fn connection(
             }
         };
         if let Some(target) = target {
-            if multiplexed {
-                target.try_forward(packet);
-            } else {
-                // Brief backpressure avoids unnecessary loss when this
-                // forwarding loop is dedicated to just one destination.
-                let _ = target.raw(packet).await;
-            }
+            forward_from_ws_to_peer(&target, id, payload, packet, multiplexed).await;
         }
     }
 }
@@ -418,23 +383,7 @@ pub async fn serve(
     idle: Option<Duration>,
 ) -> Result<()> {
     config.validate()?;
-    let rooms = Arc::new(
-        config
-            .rooms
-            .iter()
-            .map(|r| {
-                Ok((
-                    r.name.clone(),
-                    Arc::new(Room {
-                        name: r.name.clone(),
-                        host_auth: Policy::new(&r.host_token_sha256, &r.host_public_keys)?,
-                        client_auth: Policy::new(&r.client_token_sha256, &r.client_public_keys)?,
-                        routes: Mutex::new(Routes::default()),
-                    }),
-                ))
-            })
-            .collect::<Result<HashMap<_, _>>>()?,
-    );
+    let rooms = build_rooms(&config)?;
     let permits = Arc::new(Semaphore::new(config.max_connections));
     let pending = Arc::new(AtomicUsize::new(0));
     let mut tasks = tokio::task::JoinSet::new();
@@ -458,8 +407,9 @@ pub async fn serve(
                 let pending = pending.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
+                    let _ = socket.set_nodelay(true);
                     // Errors may originate in HTTP headers: do not log their payload.
-                    let _ = connection(socket, rooms, &config, pending).await;
+                    let _ = serve_stream(socket, rooms, &config, pending, true).await;
                 });
             }
         }

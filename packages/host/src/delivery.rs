@@ -20,9 +20,11 @@ pub(crate) struct DeliverySnapshot {
     pub write_backpressure: bool,
     pub encoder_pressure: bool,
     pub network_pressure: bool,
+    pub downstream_loss_pct: f32,
     pub min_rtt_ms: Option<f32>,
     pub queue_delay_ms: f32,
     pub transport_kbps: u32,
+    pub cwnd_kbps: u32,
 }
 
 pub struct DeliveryHealth {
@@ -30,6 +32,8 @@ pub struct DeliveryHealth {
     last_continuous_input_ms: AtomicU64,
     last_discrete_input_ms: AtomicU64,
     pub(crate) allow_fallback: bool,
+    /// Negotiated RFC 9221 QUIC DATAGRAM real-time delta video mode.
+    pub video_datagram: bool,
     fallback: std::sync::atomic::AtomicBool,
     window: Mutex<Window>,
     conn: Option<RvpConnection>,
@@ -42,6 +46,7 @@ impl Default for DeliveryHealth {
             last_continuous_input_ms: AtomicU64::new(0),
             last_discrete_input_ms: AtomicU64::new(0),
             allow_fallback: false,
+            video_datagram: false,
             fallback: Default::default(),
             window: Mutex::default(),
             conn: None,
@@ -58,6 +63,7 @@ struct Window {
     sent_packets: u64,
     lost_packets: u64,
     tx_bytes: u64,
+    media_written_bytes: u64,
     last_stats_at: Option<Instant>,
     queue_bloat_streak: u8,
     capture_dims: Option<(u32, u32)>,
@@ -75,6 +81,7 @@ impl DeliveryHealth {
             last_continuous_input_ms: AtomicU64::new(0),
             last_discrete_input_ms: AtomicU64::new(0),
             allow_fallback: false,
+            video_datagram: false,
             fallback: Default::default(),
             window: Mutex::new(Window {
                 sent_packets: path.sent_packets,
@@ -121,16 +128,51 @@ impl DeliveryHealth {
         self.fallback.load(Ordering::Acquire)
     }
 
+    pub fn conn(&self) -> Option<&RvpConnection> {
+        self.conn.as_ref()
+    }
+
+    pub fn note_write_stall(&self) {
+        let mut window = self.window.lock().unwrap();
+        window.started = None;
+        window.last_completed = Some((Instant::now(), false));
+        window.slow_write = true;
+    }
+
     pub fn begin_write(&self) {
         self.window.lock().unwrap().started = Some(Instant::now());
     }
 
     pub fn end_write(&self) {
+        self.end_write_bytes(0);
+    }
+
+    pub fn end_write_bytes(&self, bytes: usize) {
         let mut window = self.window.lock().unwrap();
+        window.media_written_bytes = window.media_written_bytes.saturating_add(bytes as u64);
         if let Some(started) = window.started.take() {
             let healthy = started.elapsed() < Duration::from_millis(100);
             window.last_completed = Some((Instant::now(), healthy));
             window.slow_write |= !healthy;
+        } else if bytes > 0 {
+            window.last_completed = Some((Instant::now(), true));
+        }
+    }
+
+    /// Latest observed downstream packet loss ratio (%) from the most recent window,
+    /// used to select real-time datagram FEC redundancy without extra locks on hot paths.
+    pub fn recent_loss_pct(&self) -> f32 {
+        let Some(conn) = &self.conn else {
+            return 0.0;
+        };
+        let window = self.window.lock().unwrap();
+        let path = conn.inner().stats().path;
+        let sent = path.sent_packets.saturating_sub(window.sent_packets);
+        let lost = path.lost_packets.saturating_sub(window.lost_packets);
+        if sent.max(lost) >= 4 {
+            (lost as f32 * 100.0 / sent.max(lost) as f32).min(100.0)
+        } else {
+            0.0
         }
     }
 
@@ -202,15 +244,22 @@ impl DeliveryHealth {
     }
 
     /// Rich transport and media-write snapshot including QUIC base RTT,
-    /// queueing delay (`rtt - min_rtt`), and observed drained throughput.
+    /// queueing delay (`rtt - min_rtt`), BBR cwnd capacity, and drained throughput.
     pub(crate) fn sample_delivery(&self) -> DeliverySnapshot {
         let mut window = self.window.lock().unwrap();
         let now = Instant::now();
         let mut loss = false;
+        let mut downstream_loss_pct = 0.0f32;
         let mut min_rtt_ms = None;
         let mut queue_delay_ms = 0.0f32;
         let mut queue_congested = false;
         let mut transport_kbps = 0u32;
+        let mut cwnd_kbps = 0u32;
+        let media_bytes = std::mem::take(&mut window.media_written_bytes);
+        let elapsed_s = window
+            .last_stats_at
+            .replace(now)
+            .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64());
 
         if let Some(conn) = &self.conn {
             let stats = conn.inner().stats();
@@ -218,10 +267,6 @@ impl DeliveryHealth {
             let sent = path.sent_packets.saturating_sub(window.sent_packets);
             let lost = path.lost_packets.saturating_sub(window.lost_packets);
             let tx_bytes = stats.udp_tx.bytes.saturating_sub(window.tx_bytes);
-            let elapsed_s = window
-                .last_stats_at
-                .replace(now)
-                .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64());
             window.sent_packets = path.sent_packets;
             window.lost_packets = path.lost_packets;
             window.tx_bytes = stats.udp_tx.bytes;
@@ -231,6 +276,9 @@ impl DeliveryHealth {
             } else {
                 0.0
             };
+            if lost > 0 && sent.max(lost) >= 4 {
+                downstream_loss_pct = (loss_ratio * 100.0).min(100.0) as f32;
+            }
             loss = lost > 0 && loss_ratio > 0.02;
 
             if path.min_rtt > Duration::ZERO && path.sent_packets > 0 {
@@ -249,23 +297,41 @@ impl DeliveryHealth {
                 queue_congested = window.queue_bloat_streak >= 2;
             }
 
+            if path.cwnd > 0 && path.min_rtt >= Duration::from_millis(2) && sent >= 4 {
+                // Quinn BBR targets cwnd ≈ 2 * BDP in ProbeBW -> BDP/min_rtt = cwnd * 4 / min_rtt.
+                let bdp_kbps = (path.cwnd as f64 * 4.0 / path.min_rtt.as_secs_f64() / 1000.0)
+                    .min(f64::from(u32::MAX)) as u32;
+                // Under queue bloat, effective pacing rate is bounded by actual inflated RTT.
+                let rtt_s = path.rtt.max(path.min_rtt).as_secs_f64();
+                let rtt_kbps =
+                    (path.cwnd as f64 * 8.0 / rtt_s / 1000.0).min(f64::from(u32::MAX)) as u32;
+                cwnd_kbps = bdp_kbps.min(rtt_kbps);
+            }
+
             if sent >= 4 && elapsed_s >= 0.05 {
                 let good_ratio = (1.0 - loss_ratio).clamp(0.25, 1.0);
-                let tx_kbps = (tx_bytes as f64 * 8.0 * good_ratio / elapsed_s / 1000.0)
+                let udp_kbps = (tx_bytes as f64 * 8.0 * good_ratio / elapsed_s / 1000.0)
                     .min(f64::from(u32::MAX)) as u32;
-                let cwnd_kbps = if path.cwnd > 0 && path.min_rtt >= Duration::from_millis(2) {
-                    // Quinn BBR targets cwnd ≈ 2 * BDP in ProbeBW.
-                    (path.cwnd as f64 * 4.0 / path.min_rtt.as_secs_f64() / 1000.0)
-                        .min(f64::from(u32::MAX)) as u32
+                let drained_kbps = if media_bytes > 0 {
+                    (media_bytes as f64 * 8.0 / elapsed_s / 1000.0).min(f64::from(u32::MAX)) as u32
                 } else {
                     0
                 };
-                transport_kbps = if cwnd_kbps > 0 && tx_kbps > 0 {
-                    tx_kbps.min(cwnd_kbps.saturating_mul(2))
+                let raw_kbps = if drained_kbps > 0 {
+                    // Application media writes bounded by send_window reflect true ACK-drained rate.
+                    drained_kbps.min(udp_kbps.max(drained_kbps / 2))
                 } else {
-                    tx_kbps
+                    udp_kbps
+                };
+                transport_kbps = if cwnd_kbps > 0 && raw_kbps > 0 {
+                    raw_kbps.min(cwnd_kbps.saturating_mul(3) / 2)
+                } else {
+                    raw_kbps
                 };
             }
+        } else if media_bytes > 0 && elapsed_s >= 0.05 {
+            transport_kbps =
+                (media_bytes as f64 * 8.0 / elapsed_s / 1000.0).min(f64::from(u32::MAX)) as u32;
         }
 
         let stalled = window
@@ -277,18 +343,20 @@ impl DeliveryHealth {
         } else {
             window
                 .last_completed
-                .filter(|(at, _)| at.elapsed() <= Duration::from_millis(1500))
+                .filter(|(at, _)| at.elapsed() <= Duration::from_millis(1800))
                 .map(|(_, healthy)| healthy)
         };
         let encoder_pressure = std::mem::take(&mut window.slow);
         DeliverySnapshot {
             encoder_pressure,
             network_pressure: write_backpressure || loss || queue_congested,
+            downstream_loss_pct,
             healthy,
             write_backpressure,
             min_rtt_ms,
             queue_delay_ms,
             transport_kbps,
+            cwnd_kbps,
         }
     }
 }

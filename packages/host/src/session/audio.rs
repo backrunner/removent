@@ -2,7 +2,7 @@ use super::*;
 
 /// Audio send loop: Opus encode → audio packet stream. Exits when `cancel` fires.
 pub fn spawn_audio_loop(
-    stream: removent_net::quinn::SendStream,
+    stream: removent_net::RvpSendStream,
     audio_rx: mpsc::Receiver<removent_media_capture::AudioFrame>,
     bitrate_kbps: u32,
     cancel: CancellationToken,
@@ -12,7 +12,7 @@ pub fn spawn_audio_loop(
 }
 
 pub fn spawn_audio_loop_with_pause(
-    mut stream: removent_net::quinn::SendStream,
+    mut stream: removent_net::RvpSendStream,
     mut audio_rx: mpsc::Receiver<removent_media_capture::AudioFrame>,
     bitrate_kbps: u32,
     cancel: CancellationToken,

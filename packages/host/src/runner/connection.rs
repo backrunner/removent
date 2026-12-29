@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::session::{
-    ControlPumpDeps, HostConfig, HostInteractions, serve_connection_with_display,
+    ControlPumpDeps, HostConfig, HostInteractions, serve_connection_with_pre_read,
     spawn_audio_loop_with_pause, spawn_control_pump_with_pause, spawn_video_loop_with_pause,
 };
 
@@ -30,14 +30,18 @@ impl Drop for SessionTasks {
 }
 
 struct SessionExit {
+    id: u64,
     cancel: CancellationToken,
-    active: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    active: Arc<std::sync::Mutex<Option<super::ActiveSession>>>,
 }
 
 impl Drop for SessionExit {
     fn drop(&mut self) {
         self.cancel.cancel();
-        self.active.lock().unwrap().take();
+        let mut guard = self.active.lock().unwrap();
+        if guard.as_ref().is_some_and(|a| a.id == self.id) {
+            guard.take();
+        }
     }
 }
 
@@ -54,15 +58,41 @@ impl Drop for PairingDisplayGuard {
     }
 }
 
+pub(super) fn build_host_config(ctx: &ConnectionCtx) -> HostConfig {
+    HostConfig {
+        authentication: ctx.settings.authentication.clone(),
+        auth_paths: Some(ctx.paths.clone()),
+        audio_available: cfg!(any(target_os = "macos", target_os = "android"))
+            && !ctx.settings.window_server_capture,
+        preapproved_only: ctx.settings.paired_only,
+        device_name: ctx.settings.device_name.clone(),
+        admission: ctx.settings.admission,
+        video_bitrate_kbps: removent_proto::MAX_VIDEO_BITRATE_KBPS,
+        video_fps: removent_proto::MAX_VIDEO_FPS,
+        input_sink: ctx.input_sink.clone(),
+        local_clip: if ctx.settings.window_server_capture {
+            None
+        } else {
+            ctx.local_clip.clone()
+        },
+        mobile_host: cfg!(target_os = "android"),
+    }
+}
+
 /// Serves one accepted connection: negotiation/pairing, then the media session.
 /// Holds the session semaphore permit until the session ends.
 pub(super) async fn run_connection(
     ctx: ConnectionCtx,
     conn: RvpConnection,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    pre_read: Option<removent_net::PreReadHandshake>,
 ) {
     let Ok(_activity) = removent_core::update_gate::ActivityLease::acquire(&ctx.paths) else {
-        reject_busy_inner(conn, ctx.settings.device_name, ctx.paths).await;
+        if let Some(pre) = pre_read {
+            super::reject_busy_pre_read(&conn, pre.send, pre.recv, ctx.settings.device_name).await;
+        } else {
+            reject_busy_inner(conn, ctx.settings.device_name, ctx.paths).await;
+        }
         return;
     };
     // Reload peers per connection: pairing/grant changes take effect immediately.
@@ -97,29 +127,13 @@ pub(super) async fn run_connection(
         }),
     };
 
-    let host_cfg = HostConfig {
-        authentication: ctx.settings.authentication.clone(),
-        auth_paths: Some(ctx.paths.clone()),
-        audio_available: cfg!(any(target_os = "macos", target_os = "android"))
-            && !ctx.settings.window_server_capture,
-        preapproved_only: ctx.settings.paired_only,
-        device_name: ctx.settings.device_name.clone(),
-        admission: ctx.settings.admission,
-        video_bitrate_kbps: removent_proto::MAX_VIDEO_BITRATE_KBPS,
-        video_fps: removent_proto::MAX_VIDEO_FPS,
-        input_sink: ctx.input_sink.clone(),
-        local_clip: if ctx.settings.window_server_capture {
-            None
-        } else {
-            ctx.local_clip.clone()
-        },
-        mobile_host: cfg!(target_os = "android"),
-    };
+    let host_cfg = build_host_config(&ctx);
 
     let mut display_awake = None;
     let mut capture_display = None;
-    let served = serve_connection_with_display(
+    let served = serve_connection_with_pre_read(
         conn.clone(),
+        pre_read,
         &ctx.identity,
         &mut peers,
         &host_cfg,
@@ -163,21 +177,27 @@ pub(super) async fn run_connection(
             peer_name: peer_name.clone(),
         });
     }
-    let _session_events = SessionEventGuard::new(
+    let session_events = SessionEventGuard::new(
         ctx.cbs.clone(),
         peer_name,
         established.peer_fp_hex.chars().take(16).collect(),
         format!("{:?}", established.ack.video.codec),
     );
+    let session_id = session_events.id;
 
     // Advertise the busy bit while the session lives (reset on any exit path).
     if let Err(e) = ctx.advertiser.set_busy(true) {
         tracing::warn!(err=%e, "mDNS busy-bit set failed");
     }
     let _busy_guard = BusyGuard(ctx.advertiser.clone());
-    // Expose the session stop token for the graceful-shutdown path.
-    *ctx.active_session.lock().unwrap() = Some(established.cancel.clone());
+    // Expose the session metadata and stop token for shutdown and zombie preemption.
+    *ctx.active_session.lock().unwrap() = Some(super::ActiveSession {
+        id: session_id,
+        peer_fp_hex: established.peer_fp_hex.clone(),
+        cancel: established.cancel.clone(),
+    });
     let _exit = SessionExit {
+        id: session_id,
         cancel: established.cancel.clone(),
         active: ctx.active_session.clone(),
     };
@@ -194,6 +214,7 @@ pub(super) async fn run_connection(
     let mut delivery = crate::delivery::DeliveryHealth::new(conn.clone());
     delivery.allow_fallback = established.allow_hevc_fallback
         && established.ack.video.codec == removent_proto::CodecId::Hevc;
+    delivery.video_datagram = established.video_datagram;
     let delivery = Arc::new(delivery);
 
     // Control pump: input injection / clipboard application / adaptive delivery

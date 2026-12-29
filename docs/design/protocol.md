@@ -12,27 +12,27 @@
 ┌─────────────────────────────────────────────────────┐
 │ 应用语义层：会话控制/输入/剪贴板/文件/统计              │  postcard 编码
 ├───────────────┬─────────────────┬───────────────────┤
-│ Control 流     │ Media 流         │ （保留）Datagram   │
-│ (QUIC bidi)   │ (QUIC uni ×N)    │                   │
+│ Control 流     │ Media 流         │ Media Datagram    │
+│ (RVP bidi)    │ (RVP uni ×N)     │ (RFC 9221 / Mux)  │
 ├───────────────┴─────────────────┴───────────────────┤
-│ QUIC v1 (quinn)：TLS1.3 mutual-auth、可靠有序、多路复用 │
+│ QUIC v1 (主路径) / 原生双向 TLS 1.3 TCP 多路复用 (回退) │
 ├─────────────────────────────────────────────────────┤
-│ mDNS 发现（UDP/5353 组播） + QUIC 数据面（UDP 48688）    │
+│ mDNS 发现（UDP/5353 组播） + 同端口双载波（UDP/TCP 48688）│
 └─────────────────────────────────────────────────────┘
 ```
 
-**为什么基于 QUIC 而不是裸 UDP 自研 ARQ**：加密(TLS1.3)、丢包恢复、拥塞控制、流间无队头阻塞、连接迁移都是久经考验的现成件；我们的自研部分聚焦在发现、配对、会话语义、媒体成帧与自适应上——这正是差异化所在。LAN 场景 RTT 亚毫秒级，QUIC 开销可忽略。
+**为什么以 QUIC 为主路径并提供原生 TLS 1.3 TCP 同端口双路回退**：正常网络下 QUIC v1 提供无队头阻塞的流隔离与实时 Datagram + FEC 传输；当遇到运营商 UDP QoS 限速、高比例 UDP 丢包策略或企业防火墙封锁 UDP 时，直接回退到同端口 `TCP_NODELAY` 原生双向 TLS 1.3 多路复用传输（而非将 QUIC 隧道封装进 TCP，彻底避免 TCP-over-TCP 双重拥塞控制、嵌套重传风暴与双重加密开销）。
 
 ## 2. 常量
 
 | 常量 | 值 | 说明 |
 | --- | --- | --- |
-| `PROTOCOL_NAME` | `"RVP/1"` | ALPN |
+| `PROTOCOL_NAME` | `"RVP/1"` | ALPN（QUIC 与原生 TLS 1.3 TCP 共用） |
 | `PROTO_VERSION: u16` | `1` | 主版本，不兼容变更递增 |
-| `DEFAULT_PORT: u16` | `48688` | QUIC 监听端口 |
+| `DEFAULT_PORT: u16` | `48688` | QUIC（UDP）与原生 TLS 1.3 TCP 同端口监听 |
 | `MDNS_SERVICE` | `_removent._udp.local.` | 发现服务类型 |
 | `MAGIC` | `[0x52,0x56,0x50,0x31]` ("RVP1") | 控制流首个握手块前缀 |
-| `RESUME_WINDOW_SECS` | `30` | 断线快速恢复窗口 |
+| `RESUME_WINDOW_SECS` | `60` | 断线快速恢复窗口 |
 
 ## 3. 发现层（mDNS）
 
@@ -186,11 +186,16 @@ WSS 容器冷启动时，仅允许凭据唯一定位一个离线房间的控制�
 Hello{ app_version, device_name, os_ver, caps[] }
 HelloAck{ proto_version, caps[], resume_token_opt }
 ```
-- `feature_bits`：按位声明扩展（bit0=file-transfer, bit1=two-way-audio, bit2=hdr, bit5=software AV1 temporal units, bit9=dynamic video profiles, bit10=automation RPC, bit11=automation handover, bit12=H264_ONLY（兼容模式下使用 H.264）, bit13=automation driver（桌面 Cua Driver 窗口与浏览器桥接）, bit14=mobile host（移动触控被控端）, bit15=trackpad gestures（触控板手势转发）, bit21=HEVC_WITH_FALLBACK（可切回 H.264））。
+- `feature_bits`：按位声明扩展（bit0=file-transfer, bit1=two-way-audio, bit2=hdr, bit5=software AV1 temporal units, bit9=dynamic video profiles, bit10=automation RPC, bit11=automation handover, bit12=H264_ONLY（兼容模式下使用 H.264）, bit13=automation driver（桌面 Cua Driver 窗口与浏览器桥接）, bit14=mobile host（移动触控被控端）, bit15=trackpad gestures（触控板手势转发）, bit19=MEDIA_PAUSE, bit20=NETWORK_HINT, bit21=HEVC_WITH_FALLBACK（可切回 H.264）, bit22=VIDEO_DATAGRAM（QUIC Datagram + 自适应 XOR FEC 实时增量视频与可重置关键帧流）, bit23=FAST_START（1-RTT 合并会话准入、协商与恢复，bit24..=25 内联携带初始 `VideoQuality` 档位））。
 - 版本不兼容且无公共特性集 → `Error{code=VersionMismatch}` 后关流。
 
 ### 5.2 会话协商
-`SessionRequest` → `SessionAccept`/`Reject{reason}` 之后：
+- **1-RTT 快速建连与恢复（`FAST_START = 1 << 23`）**：双方均声明 `FAST_START` 时，`HandshakeClient` 已同时携带请求能力集（`hello.caps`）、恢复令牌（`hello.resume_token`）及内联画质档位（bit24..=25），不再需要第二轮往返单独发送 `VideoPreferences`、`SessionRequest` 或客户端回声 `NegotiateReply`：
+  - 已受信任设备首次建连（无需交互配对/口令验证且准入直接放行）：被控端在单个写批次中合并返回 `[HandshakeServer, SessionAccept, NegotiateOffer, NegotiateReply]` 并立即启动采集与首个关键帧编码，应用层协商总往返从 3 RTT 压缩至 **1 RTT**。
+  - 快速恢复（`resume_accepted == Some(true)`）：被控端在单个写批次中合并返回 `[HandshakeServer, SessionAccept, NegotiateReply(新轮换令牌)]`，控制端在 `1 RTT` 内同步获得新令牌并立即收流。
+  - 需交互认证或准入弹窗的连接：完成配对/认证与准入后，被控端同样合并下发 `[SessionAccept, NegotiateOffer, NegotiateReply]`，省去原有额外协商往返。
+  - 握手阶段多地址域名解析采用 RFC 8305 Happy Eyeballs v2 双栈交错 200ms 并发择优拨号；未触发交互凭据输入前若发生瞬态传输中断或超时，控制端自动执行有界幂等重拨。
+- **传统协商回退（任一端未声明 `FAST_START`）**：`SessionRequest` → `SessionAccept`/`Reject{reason}` 之后：
 
 ```
 Negotiate{
@@ -227,6 +232,7 @@ offset  size  字段
 - HEVC 解码失败后，支持该扩展的 Windows 控制端在可靠控制流发送 `RequestH264`（枚举索引 33）。主机收到首次请求，或本地 HEVC 编码器无法启动、连续编码失败时，改用 H.264。原视频流用 `KEYFRAME | CONFIG_CHANGED` 和内联参数集重启，静止画面复用最近一次采集。同一次会话内只允许单向切换，接收端以实际帧头为准。
 - H.264/HEVC 的帧间预测已经压缩了未变化区域；RVP/1 不额外传 raw pixel delta，避免破坏硬件编码器的全局预测和 QUIC 有序流语义。
 - `codec_id=0x03` 使用完整 rav1e temporal-unit OBU payload。关键 temporal unit 自带 sequence-header OBU，不发送单独 `av1C`；只有双方握手都声明 `feature_bits::SOFTWARE_AV1` 时才可选择。AV1 默认 opt-in（`REMOVENT_VIDEO_CODEC=av1`）；协商前的软件 encoder 探测失败时回退平台默认编码（Apple 默认为 HEVC，Windows 和 Linux 主机以及仍需兼容模式的连接使用 H.264），已建立会话中的不可恢复编码错误按 `InternalError` 结束会话。
+- **混合实时传输扩展（`VIDEO_DATAGRAM = 1 << 22`）**：双方均声明该位时，关键帧与配置变更帧继续走可靠的 `STREAM_TYPE_VIDEO`（`0x01`）uni-stream（利用 QUIC 选择性重传避免多包 IDR 整帧丢失；当旧 GOP 流发生严重写阻塞且新关键帧已就绪时，发送端以 `RESET_STREAM(1)` 立即作废旧流并开启新 uni-stream 发送新关键帧），而增量 P 帧按实时路径 MTU 切分为 `STREAM_TYPE_VIDEO_DATAGRAM`（`0x03`）QUIC Datagram 发送（20 字节头：`type=0x03`、`frame_id: u64 BE`、`data_shards: u16 LE`、`shard_index: u16 LE`、`fec_group_size: u8`、`shard_stride: u16 LE`、`total_frame_len: u32 LE`）。发送端按实测下行丢包率与链路类别动态附带分组 XOR 校验分片（零丢包局域网 0% 冗余，低丢包 WAN 约 12.5%，中度丢包 25%，高丢包 50%），使组内单包丢失在 0 RTT 内直接恢复；超出 45ms 实时发送期限的陈旧增量分片立即丢弃并触发新关键帧收敛。接收端通过有界 `VideoFrameSequencer` 严格校验参考帧连续性，突发多包丢失导致参考链缺口时以 200ms 最小间隔请求单次关键帧恢复，绝不将失参 P 帧送入解码器。旧端未声明该位时完全回退原有单条可靠 uni-stream。
 
 ### 6.2 音频包（uni-stream）
 
@@ -310,9 +316,12 @@ Command+V（含 Command+Option+Shift+V）时强制捕获当前文本，即使内
 ### 6.4 自适应算法（发送端执行）
 直连、QUIC relay、Cloudflare WSS relay 共用同一个端到端控制器。
 - 双方声明 `DYNAMIC_VIDEO`（bit 9）时，控制端在 `SessionRequest` 前发送追加的 `VideoPreferences { quality }`，完整连接与快速恢复都应用本连接的档位。现有消息字段和枚举索引保持兼容；任一端不支持扩展时使用旧协商，最高 1080p / 60 fps。
-- 每个连接可选低（480–720p）、标准（540–1080p）、高（540–1440p，2560×1440）、超高（540–2160p，3840×2160）。默认标准。档位约束上限，不固定实际分辨率；保持宽高比、适配纵向画面，小尺寸源不放大。此显示偏好保存在本机连接书签中，同步连接资料不覆盖本机偏好。
-- 采集上限随档位设置，帧率跟随显示模式刷新率，协议与采集支持最高 240 fps；未知/可变刷新率模式以 120 fps 作为采集上限。实际性能受源更新、编码、传输、解码与显示能力限制，不保证任意设备达到上限。
-- 接收端每 500ms 回报实际吞吐、平滑到帧抖动、未完成帧等待与解码耗时；无媒体活动时不制造健康样本。发送端每 250ms 合并 750ms 内的反馈、本地写入压力、编码耗时和 QUIC 丢包。
+- 每个连接可选低（480–720p）、标准（540–1080p）、高（540–1440p，2560×1440）、超高（540–2160p，3840×2160）。默认超高（Ultra）。档位约束上限，不固定实际分辨率；保持宽高比、适配纵向画面，小尺寸源不放大。此显示偏好保存在本机连接书签中，同步连接资料不覆盖本机偏好。
+- 采集上限随档位设置，帧率跟随显示模式刷新率（含 macOS CGDisplayMode、Android 与 Windows/Linux 显示器刷新率查询），协议与采集支持最高 240 fps；未知/可变刷新率模式在 Apple 端以 120 fps、便携端以 60 fps 作为默认采集上限。实际性能受源更新、编码、传输、解码与显示能力限制，不保证任意设备达到上限。
+- 接收端每 250ms 回报实际吞吐、平滑到帧抖动、未完成帧等待与解码耗时；无媒体活动时不制造健康样本。发送端每 250ms 合并 1000ms 内的接收端反馈、本地写入压力、BBR 拥塞窗口容量、排队延迟（`rtt - min_rtt`）、编码耗时与 QUIC 下行丢包率。
+- 蜂窝与个人热点（`NetworkProfile::Cellular`）仅在切入时施加安全的初始探测码率（防止切网瞬间灌爆窄链路），网络健康时允许在 5G 下自由向上探测至会话上限；仅低数据模式（`NetworkProfile::Constrained`）强制维持 2 Mbps 节流上限。
+- 交互感知动态平衡：静态阅读与局部更新时优先死守最高离散分辨率档位，并通过 VRR 降低无效刷新、集中每帧比特保证文字锐利；连续拖拽、滚动、手势或大面积运动时即时释放帧间预测动态帧率上限（必要时平滑切换离散档位以保障 30–60+ fps 跟手度），运动停稳约 200ms 后自动补发低 QP（`QP=20`）锐化 P 帧恢复文字清晰度。
+- 两阶段快升与吞吐有界快降：发生真实写阻塞与带宽骤降时，结合已排空媒体吞吐执行有界引导降档（单步最多降 50%，有实测吞吐支撑的严重阻塞按 1s 周期快速收敛至真实容量且不过度下探）；链路恢复且存在真实活跃流量、低排队延迟与零丢包时，第一阶段按 1.25s 周期快速回升至拥塞前高水位或 BBR 安全容量（`1.5x–2.0x`），第二阶段按排队延迟梯度执行积极探测（`+35%`）或温和巡航（`+15%`）。静态画面仅依赖 1s 低频探测时保持 5s / `+25%` 的保守恢复节奏。
 - H.264 在双方协商、恢复、切换显示模式及编码回退时，按 Level 5.2 每秒 2,073,600 个宏块的预算限制帧率。宽高分别向上取整到 16 像素，3840×2160 最高 60 fps，2560×1440 最高 144 fps。客户端也在回复中约束旧主机的高刷提议。
 - 动态档位下，编码持续超预算或解码耗时超过 `max(8ms, 1.5 × 帧间隔)` 时，先把帧率上限降到当前的 70%，降至 15 fps 后仍过载才逐级降低分辨率。仅有编解码压力时保留码率预算。持续丢包、平滑抖动、发送阻塞或接收端拥塞提示则另行限制网络预算。通常累计 1s 压力后调整，两次调档至少间隔 2s，持续写阻塞可提前触发首次降档。
 - 接收端按相邻帧时间戳差估计同步解码阻塞。在连续至少四帧且累计落后 180ms 后，成功排入关键帧请求才跳过依赖旧参考帧的视频，直到下一张关键帧。每次主动追帧至少间隔 2s。静态刷新、采集重启与网络等待会中断累计。
@@ -342,23 +351,23 @@ QUIC 保证**最终送达且有序**，因此协议里不存在"应用层丢包�
 补充约束：
 - **丢包率信号来源**：QUIC 层不向应用暴露原始丢包，直接读 quinn `Connection::stats()` 的
   `path.lost_packets` / `sent_bytes` 差分计算 loss_pct 与实际带宽（§6.4 的输入即此）；音频 seq 只用于缓冲排序统计，不作为网络丢包依据。
-- **IDR 代价**：一次强制 IDR 约增加 100–300kbps 瞬时码率，KeyframeRequest 最小间隔限流 500ms，防止恶性循环。
-- **未来演进**（不进 v1）：delta 帧改走 QUIC Datagram（不可靠）+ 帧依赖标志，配合丢包即请求 IDR 的 WebRTC 式恢复。前提是自管拥塞与优先级，收益在 >1% 丢包的劣质 Wi-Fi 上才明显，LAN 场景暂无必要。
+- **IDR 代价**：一次强制 IDR 约增加 100–300kbps 瞬时码率，`KeyframeRequest` 最小间隔在传统有序流模式下限流 500ms，在 `VIDEO_DATAGRAM` 混合实时模式下限流 200ms，防止恶性循环。
+- **混合实时 Datagram 模式（`VIDEO_DATAGRAM = 1 << 22`）**：双方协商启用后，delta 帧改走 QUIC Datagram（`STREAM_TYPE_VIDEO_DATAGRAM = 0x03`）配合自适应分组 XOR FEC（单包丢失 0 RTT 恢复），关键帧继续走可经 `RESET_STREAM(1)` 快速替换的 QUIC uni-stream，兼顾高丢包弱网下的零队头阻塞与多包大关键帧的选择性重传可靠性；未声明该扩展的旧端仍走单条可靠 uni-stream。
 
-### 7.2 QUIC 参数建议
-`idle_timeout=10s, keep_alive=2s`。RVP 与原生 QUIC relay 使用 Quinn BBR，保留拥塞控制与 pacing。
-控制流优先级 `10`，媒体 `-10`，剪贴板 `-20`。初始发送内存预算 512 KiB；
-被控端根据已选码率 × 基础 RTT + 32 KiB 调整为 64 KiB 至 2 MiB，
-不使用排队膨胀后的 RTT。视频按 4 KiB 写入并让出调度，避免单个大分配迟迟不释放发送额度。
-relay 的外层 DATAGRAM 收发队列各 32 KiB；WebSocket 每方向 16 条消息、单条最多 2056 字节。
-这些边界降低积压，不消除公网传播、QUIC 重传或 WebSocket/TCP 队头阻塞。
-实测方法与限制见 [弱网评估](../validation/wan-latency-2026-09-20.md)。
+### 7.2 QUIC 与原生 TLS 1.3 TCP 双载波参数建议
+- **QUIC 主路径参数**：`idle_timeout=10s, keep_alive=1.5s, initial_rtt=100ms`（初始 PTO 约 300ms，降低弱网握手首包丢失重传等待；收到首个 ACK 后即按实测 RTT 更新）。控制端对连续 4.0s 有出站 QUIC 探测包而零入站 UDP 包的静默黑洞路径主动触发快速重连，无需苦等 10s 空闲超时。RVP 与原生 QUIC relay 使用 Quinn BBR，保留拥塞控制与 pacing。
+- **原生双向 TLS 1.3 TCP 同端口多路复用（`TcpMuxConnection`）**：使用与 QUIC 完全相同的设备身份证书、`ALPN = "RVP/1"` 与双向证书指纹校验，在 9 字节帧头（`[u8 tag][u32 id_or_code][u32 len]`）上实现优先级抢占调度：控制帧、配对帧、心跳 `PING/PONG` 与音频流（`priority >= 0`）在大关键帧每 16 KiB 分块及增量帧每 1.3 KiB 分片边界处零等待抢占发送；TCP 模式下自动关闭冗余 XOR FEC 校验片，同时保留动态 `set_send_window` 媒体发送窗口背压、入核前 45ms 超时过期增量帧主动丢弃与 `STREAM_RESET(VIDEO_STREAM_GOP_RESET)` 关键帧流重置语义。
+- **跨协议阶梯竞速与中继双载波回退**：直连建连（含首次连接证书指纹探测确认）默认 `t = 0ms` 发起 QUIC，若 `350ms` 内 QUIC 尚未完成握手或发生非证书类传输失败，则并发发起同端口原生 TLS 1.3 TCP 竞速；自托管 `removent-relay` 同时在同一端口监听 QUIC（UDP）与 TLS 1.3 WebSocket（TCP）并共享房间路由表（支持 QUIC 主机与 WebSocket 客户端跨载波桥接互通），当 QUIC 中继在 `400ms` 内受阻时自动回退至严格校验 `server_fingerprint` 的 TLS 1.3 WebSocket。
+- **流优先级与缓冲边界**：控制流优先级 `10`，音频 `0`，视频 `-10`，剪贴板 `-20`。初始发送内存预算 512 KiB；被控端根据已选码率 × 基础 RTT + 32 KiB 调整为 64 KiB 至 2 MiB，不使用排队膨胀后的 RTT。内层 RVP QUIC 连接启用 RFC 9221 Datagram（接收缓冲 512 KiB、发送缓冲 256 KiB）。可靠视频流按 4 KiB 粒度写入，每 16 KiB 让出一次异步调度，兼顾 Quinn 重传块粒度与 4K 高刷场景的低调度开销。relay 的外层 DATAGRAM 收发队列各 32 KiB；WebSocket 每方向 16 条消息、单条最多 2056 字节。这些边界降低积压，不消除公网传播、QUIC 重传或 WebSocket/TCP 队头阻塞。实测方法与限制见 [弱网评估](../validation/wan-latency-2026-09-20.md)。
 
 ### 7.3 错误码（Error 消息复用）
 `VersionMismatch / Unauthorized / Busy / DisplayGone / PermissionLost / Internal`——UI 必须为每个码准备人话文案。
 
-### 7.4 快速恢复
-断线后 client 用 `resume_token` 重连：跳过配对与准入，服务端 15s 心跳清理僵尸会话（architecture.md §5.2）。30s 有效窗口从**会话结束**（最后一次见到该 peer）起算，而非签发时；轮换消息可能丢失，校验容忍上一代 token 一次性使用，新会话签发新 token。
+### 7.4 快速恢复与运营商 UDP QoS 热切流
+断线或载波切换时 client 用 `resume_token` 重连：跳过配对与准入。`RESUME_WINDOW_SECS = 60`（60s）有效窗口从**会话结束**（最后一次见到该 peer）起算，活跃会话期间恢复条目始终保持有效而不提前过期。
+- **两阶段幂等令牌轮换**：每次恢复签发新 token 时，仅当客户端通过握手后的真实会话控制流量证明已收到新 token 后才提交该代轮换；若重连在弱网握手途中反复中断，客户端持有的上一代有效 token 持续保留不被提前作废；提交后的上一代 token 仍按单次容错语义保留一次，防止轮换尾包丢失导致失联。
+- **同身份有效令牌秒级抢占半开旧会话**：切网（如 Wi-Fi 切 5G、NAT 重绑定或从退化的 QUIC 热切至同端口 TCP）后，若被控端旧连接尚未达到 10s `idle_timeout` 而同一认证证书（`peer_fp`）携带当前会话的有效 `resume_token` 重连到达，被控端立即取消并清理旧半开会话、释放按键持有状态并无缝接管至新连接，无需返回 `Busy` 等待旧连接超时；未携带有效恢复令牌的新连接或其他设备连接仍立即返回 `Busy`。
+- **运营商 UDP QoS 实时退化检测与无感切 TCP**：活跃 QUIC 会话若连续 4 个 1s 窗口观测到严重上行 QUIC 丢包（`>= 12%`）或下行 FEC 仍无法恢复的参考链断帧限速（未恢复断帧占比 `>= 15%`），或连续发生两次静默 UDP 黑洞中断，控制端将自动标记 `prefer_tcp` 并主动关闭退化的 QUIC 连接，在 `0ms` 退避下携带 `resume_token` 直接通过同端口原生 TLS 1.3 TCP（或中继 TLS 1.3 WebSocket）在 1 RTT 内无感接管会话。
 
 ## 8. 版本演进纪律
 

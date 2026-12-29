@@ -13,7 +13,9 @@ use removent_client::saved::{SavedConnection, SavedConnections};
 use removent_core::ipc::{IpcEvent, IpcRequest, IpcResponse, StatusReport};
 use removent_core::{DataPaths, DeviceIdentity, PeersStore, Settings};
 use removent_input as rinput;
-use removent_net::{PinState, make_client_endpoint};
+use removent_net::PinState;
+#[cfg(test)]
+use removent_net::make_client_endpoint;
 use removent_proto::{Caps, ControlMsg};
 use rust_i18n::t;
 use std::net::SocketAddr;

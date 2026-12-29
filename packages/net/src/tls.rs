@@ -243,5 +243,14 @@ fn ed25519_key_der(
 pub const ALPN_RVP1: &[u8] = b"RVP/1";
 
 pub(crate) fn base_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    // Prefer compact X25519 (32-byte key share) ahead of X25519MLKEM768 (1216-byte
+    // hybrid key share) so QUIC ClientHello and ServerHello each fit inside a single
+    // 1200-byte Initial datagram instead of splitting across multiple UDP packets and
+    // hitting QUIC's 3x anti-amplification stall under loss/jitter, while keeping
+    // every group enabled for full peer compatibility.
+    provider
+        .kx_groups
+        .sort_by_key(|g| usize::from(g.name() != rustls::NamedGroup::X25519));
+    Arc::new(provider)
 }

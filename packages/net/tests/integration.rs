@@ -456,3 +456,170 @@ async fn pairing_over_quinn_stream_succeeds_with_real_pin() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_mux_handshake_control_media_reset_datagram_and_priority_preemption() {
+    use removent_net::{
+        TransportKind, accept_tcp_connection, connect_tcp_rvp, make_tcp_server_listener,
+    };
+
+    let (client_id, _cd) = identity_for("TcpClientLoop");
+    let (host_id, _hd) = identity_for("TcpHostLoop");
+
+    let (listener, acceptor, _pin) = make_tcp_server_listener(
+        "127.0.0.1:0".parse().unwrap(),
+        &host_id,
+        PinState::new([], true),
+    )
+    .await
+    .unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_accept = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        accept_tcp_connection(tcp, &acceptor).await.unwrap()
+    });
+
+    let (client, chosen) = connect_tcp_rvp(
+        &[addr],
+        "removent",
+        &client_id,
+        PinState::new([], true),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(chosen, addr);
+    let host = server_accept.await.unwrap();
+
+    assert!(client.is_tcp() && host.is_tcp());
+    assert_eq!(client.transport_kind(), TransportKind::Tcp);
+    assert_eq!(
+        client.peer_fingerprint().map(hex::encode),
+        Some(host_id.fingerprint_hex())
+    );
+    assert_eq!(
+        host.peer_fingerprint().map(hex::encode),
+        Some(client_id.fingerprint_hex())
+    );
+
+    let host_for_task = host.clone();
+    let host_task = tokio::spawn(async move {
+        let ack = HandshakeServer {
+            proto_version: PROTO_VERSION,
+            feature_bits: 0b11,
+            device_name: "TcpHost".into(),
+            resume_accepted: None,
+            peer_known: true,
+        };
+        let (hello, mut sink, mut source) = host_for_task.accept_handshake(|_| ack).await.unwrap();
+        assert_eq!(hello.hello.device_name, "TcpClient");
+
+        // Constrain media send window to exercise priority preemption while a large media stream is queued.
+        host_for_task.inner().set_send_window(32 * 1024);
+        let mut media = host_for_task.open_media_stream().await.unwrap();
+        let hdr = VideoFrameHeader {
+            frame_id: 99,
+            pts_us: 100_000,
+            flags: video_flags::KEYFRAME,
+            codec: CodecId::H264,
+            width: 1920,
+            height: 1080,
+            payload_len: 48 * 1024,
+        };
+        let big_frame = build_video_frame(&hdr, &vec![0xAB; 48 * 1024]);
+        let media_writer = tokio::spawn(async move {
+            media.write_all(&big_frame).await.unwrap();
+            let _ = media.finish();
+        });
+
+        // Control Pong must still preempt and deliver immediately even before the client drains the 48 KiB media frame!
+        if let Some(Ok(ControlItem::Msg(m))) = source.next().await
+            && let ControlMsg::Ping { ts_us } = *m
+        {
+            sink.send(ControlMsg::Pong { ts_us }).await.unwrap();
+        }
+
+        host_for_task.inner().set_send_window(256 * 1024);
+        media_writer.await.unwrap();
+
+        // Test GOP stream reset propagation.
+        let mut reset_stream = host_for_task.open_media_stream().await.unwrap();
+        reset_stream.write_all(b"PARTIAL").await.unwrap();
+        reset_stream
+            .reset(quinn::VarInt::from_u32(
+                removent_proto::VIDEO_STREAM_GOP_RESET,
+            ))
+            .unwrap();
+
+        // Test datagram transport over TCP mux.
+        host_for_task
+            .inner()
+            .send_datagram(bytes::Bytes::from_static(b"DGRM_FRAME"))
+            .unwrap();
+    });
+
+    let (ack, mut sink, mut source) = client
+        .connect_handshake(sample_hello("TcpClient"))
+        .await
+        .unwrap();
+    assert_eq!(ack.device_name, "TcpHost");
+    assert!(ack.peer_known);
+
+    // Send Ping and read Pong BEFORE consuming the large media stream — verifying control preemption!
+    sink.send(ControlMsg::Ping { ts_us: 777 }).await.unwrap();
+    let pong = timeout(Duration::from_secs(2), source.next())
+        .await
+        .expect("control Pong blocked behind media backpressure")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pong,
+        ControlItem::Msg(Box::new(ControlMsg::Pong { ts_us: 777 }))
+    );
+
+    // Now accept and verify the full 48 KiB media stream.
+    let mut media_rx = timeout(Duration::from_secs(3), client.accept_media_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    let full = media_rx.read_to_end(128 * 1024).await.unwrap();
+    let (hdr, consumed) = parse_video_header(&full).unwrap();
+    assert_eq!(hdr.frame_id, 99);
+    assert_eq!(&full[consumed..], &vec![0xAB; 48 * 1024][..]);
+
+    // Verify reset stream surfaces ReadError::Reset(VIDEO_STREAM_GOP_RESET).
+    let mut reset_rx = timeout(Duration::from_secs(3), client.accept_media_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    let reset_res = reset_rx.read_to_end(64 * 1024).await;
+    match reset_res {
+        Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))) => {
+            assert_eq!(
+                u64::from(code) as u32,
+                removent_proto::VIDEO_STREAM_GOP_RESET
+            );
+        }
+        other => panic!("expected ReadError::Reset(VIDEO_STREAM_GOP_RESET), got {other:?}"),
+    }
+
+    // Verify datagram delivery.
+    let dg = timeout(Duration::from_secs(3), client.inner().read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&dg[..], b"DGRM_FRAME");
+
+    host_task.await.unwrap();
+
+    // Verify dropping all client handles (`client`, `sink`, `source`) without an
+    // explicit `.close()` call tears down the underlying TCP connection immediately
+    // (no Arc cycle or keepalive leak), even if an unaccepted peer stream was queued.
+    let _unaccepted = host.open_media_stream().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop((client, sink, source, media_rx, reset_rx));
+    timeout(Duration::from_millis(600), host.inner().closed())
+        .await
+        .expect("dropping TcpMuxConnection handles must close peer promptly without leaking");
+}

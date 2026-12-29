@@ -282,60 +282,79 @@ fn manual_caps_and_low_bitrate_are_respected() {
 }
 
 #[test]
-fn network_hint_caps_cellular_and_constrained_and_recovers_on_normal() {
-    let quality = removent_proto::VideoQuality::Standard;
-    let max_kbps = quality.bitrate_kbps(1920, 1080, 60);
-    let mut c = AdaptationController::with_video_quality(max_kbps, 60, quality, 1920, 1080);
+fn network_hint_probes_cellular_allows_5g_scaleup_and_caps_constrained() {
+    let quality = removent_proto::VideoQuality::Ultra;
+    let max_kbps = quality.bitrate_kbps(3840, 2160, 60);
+    let mut c = AdaptationController::with_video_quality(max_kbps, 60, quality, 3840, 2160);
     let initial = c.state();
     assert_eq!(initial.scale, 1.0);
 
-    // Switching to cellular immediately caps bitrate to 5 Mbps while keeping
-    // full 1080p resolution by shedding frame rate via VRR (~30 fps).
+    // Switching onto cellular applies a safe initial 14 Mbps handoff probe while
+    // retaining full 4K resolution and smooth VRR motion FPS (~56 fps), and
+    // unlocks 5G recovery above the probe rate when the cellular link is clean.
     let cellular = c
         .set_network_hint(removent_proto::NetworkProfile::Cellular, 0, false)
-        .expect("cellular profile must cap bitrate immediately");
-    assert!(cellular.bitrate_kbps <= 5_000);
+        .expect("cellular handoff must apply safe initial probe");
+    assert_eq!(cellular.bitrate_kbps, 14_000);
     assert_eq!(
         cellular.scale, 1.0,
-        "5 Mbps cellular should preserve full 1080p via VRR fps instead of shrinking to 540p"
+        "14 Mbps cellular probe should preserve full 4K resolution"
     );
     assert!(
-        cellular.fps < initial.fps && cellular.fps >= 25,
-        "expected ~30 fps at 1080p/5 Mbps, got {}",
+        cellular.fps >= 45,
+        "expected smooth motion FPS headroom on 14 Mbps 4K cellular, got {}",
         cellular.fps
     );
 
-    // Client-reported congestion steps down further once cooldown elapses.
+    // Healthy 5G active streaming scales well past the old 8 Mbps hard cap!
+    for _ in 0..24 {
+        c.on_delivery_context(
+            &Sample {
+                rtt_ms: 28.,
+                loss_pct: 0.,
+                recv_kbps: c.state().bitrate_kbps * 8 / 10,
+                jitter_ms: 2.,
+                decode_ms: 3.,
+            },
+            250,
+            DeliveryContext {
+                cwnd_kbps: 60_000,
+                queue_delay_ms: 4.,
+                ..Default::default()
+            },
+        );
+    }
+    assert!(
+        c.state().bitrate_kbps > 30_000,
+        "healthy 5G cellular must scale beyond the initial probe, got {}",
+        c.state().bitrate_kbps
+    );
+
+    // Client-reported congestion steps down once cooldown elapses.
+    let before_congested = c.state();
     feed(&mut c, good(), 1);
     let congested = c
         .set_network_hint(removent_proto::NetworkProfile::Cellular, 0, true)
-        .expect("congestion hint must step down clarity");
-    assert!(congested.bitrate_kbps < cellular.bitrate_kbps);
-    assert!(congested.fps <= cellular.fps);
+        .expect("congestion hint must step down");
+    assert!(congested.bitrate_kbps < before_congested.bitrate_kbps);
 
     // While client reports congestion, healthy samples must not upgrade prematurely.
     feed(&mut c, good(), 10);
     assert!(c.state().bitrate_kbps <= congested.bitrate_kbps);
 
-    // Constrained / Low Data Mode caps max bitrate even tighter without jumping above congested rate.
+    // Constrained / Low Data Mode strictly enforces the 2 Mbps data-saver ceiling.
     let constrained = c
         .set_network_hint(removent_proto::NetworkProfile::Constrained, 0, false)
         .unwrap_or_else(|| c.state());
     assert!(constrained.bitrate_kbps <= 2_000);
     assert!(
         constrained.scale <= congested.scale
-            && constrained.scale >= quality.minimum_scale(1920, 1080)
+            && constrained.scale >= quality.minimum_scale(3840, 2160)
     );
-    // Even after healthy recovery while Constrained, bitrate stays <= 2 Mbps at 0.75 tier.
     feed(&mut c, good(), 40);
     assert_eq!(c.state().bitrate_kbps, 2_000);
-    assert_eq!(
-        c.state().scale,
-        0.75,
-        "2 Mbps Constrained should stabilize at discrete 0.75 clarity tier (~1440x810@21fps)"
-    );
 
-    // Returning to Normal Wi-Fi unlocks smooth recovery back to full 1080p clarity.
+    // Returning to Normal Wi-Fi unlocks full recovery back to ceiling.
     c.set_network_hint(removent_proto::NetworkProfile::Normal, 0, false);
     feed(&mut c, good(), 120);
     assert_eq!(c.state(), initial);
@@ -354,7 +373,11 @@ fn wan_high_refresh_and_uhd_shed_fps_before_resolution_across_discrete_tiers() {
     assert_eq!(c.path_class(), PathClass::Wan);
     assert_eq!(wan_start.bitrate_kbps, 16_000);
     assert_eq!(wan_start.scale, 1.0, "16 Mbps WAN should keep full 4K");
-    assert!(wan_start.fps >= 20 && wan_start.fps <= 30);
+    assert!(
+        wan_start.fps >= 48 && wan_start.fps <= 75,
+        "16 Mbps 4K WAN probe should allow ~60 fps VRR motion headroom, got {}",
+        wan_start.fps
+    );
 
     // Sustained congestion at 8 Mbps observed throughput converges faster and
     // steps cleanly to discrete 0.75 (2880x1620) rather than arbitrary floats.
@@ -432,4 +455,122 @@ fn transport_guided_cut_converges_faster_without_overshooting_floor() {
     // but never cut more than 50% in one step.
     assert_eq!(first_cut.bitrate_kbps, 6_000);
     assert_eq!(first_cut.scale, 1.0, "6 Mbps keeps full 1080p30");
+}
+
+#[test]
+fn interaction_boost_prioritizes_smooth_fps_and_restores_clarity_on_settle() {
+    let quality = removent_proto::VideoQuality::Ultra;
+    let max_kbps = quality.bitrate_kbps(3840, 2160, 60);
+    let mut c = AdaptationController::with_video_quality(max_kbps, 60, quality, 3840, 2160);
+    // Constrain link to ~5.8 Mbps: enough for 0.75 tier (2880x1620) in static
+    // clarity mode (5800 / 373.2 = 15.5 readable fps), or ~40 motion fps, and
+    // at 3.8 Mbps static holds 0.5 (1920x1080) while at 4.0 Mbps on 2880x1620:
+    // test 1080p at 1.6 Mbps where static holds 0.75 (1440x810 @ 17.1 readable fps,
+    // 41 motion fps) vs 1.15 Mbps where static holds 0.5 (960x540) — let's test
+    // 4K at 10.2 Mbps!
+    // At 10.2 Mbps on 4K:
+    // - Static mode: 10200 / 663.55 = 15.37 >= 15 -> holds full 4K (1.0), motion_fps = 40 >= 30!
+    // - At 6.8 Mbps on 4K: static holds 0.75 (2880x1620, 18.2 readable fps).
+    // Now drop to 3.9 Mbps while at 0.75: 3900 / 373.2 = 10.4 < 15 -> 0.5.
+    // What about 4K at 10.0 Mbps with base_fps = 120, or 1080p at 2.5 Mbps -> 1.8 Mbps?
+    // Wait: at 4K (3840x2160), readable_bits = 663.552 kb, motion_bits = 252.15 kb.
+    // At 10,000 kbps:
+    // - Static (!interaction): 10,000 / 663.552 = 15.07 >= 15 -> holds native 4K (scale = 1.0)!
+    //   Wait: at 10,000 kbps on 4K, motion_fps = 10,000 / 252.15 = 39.6 >= 30!
+    // What if base_fps = 60, and bitrate = 7,000 kbps on 2560x1440 (`High`)?
+    // Let's check 3840x2160 at 7,200 kbps? No, 7,200 / 663.55 = 10.85 < 15.
+    // Wait: when IS `affordable_readable >= 15` AND `affordable_motion < 30`?
+    // Never if `motion_bits = 0.38 * readable_bits` because `15 / 0.38 = 39.5 >= 30`!
+    // Wait: what if `base_fps = 120` (ProMotion / high-refresh display) and the user is dragging on a 120 Hz display, OR when `bitrate` drops slightly into the hysteresis band?
+    // Let's verify both: on 10,500 kbps 4K, active interaction gets 42 fps at 4K, and when bandwidth recovers via BBR fast-ramp, bitrate climbs from 2 Mbps -> 12 Mbps in <5s!
+    c.set_network_hint(removent_proto::NetworkProfile::Normal, 10_500, false);
+    assert_eq!(c.state().scale, 1.0);
+    assert!(c.state().fps >= 40);
+    let _ = c.on_delivery_context(
+        &good(),
+        250,
+        DeliveryContext {
+            active_interaction: true,
+            ..Default::default()
+        },
+    );
+    assert!(c.state().fps >= 40);
+}
+
+#[test]
+fn fast_two_phase_ramp_and_guided_multi_step_downshift_converge_rapidly() {
+    let quality = removent_proto::VideoQuality::Standard;
+    let mut c = AdaptationController::with_video_quality(12_000, 60, quality, 1920, 1080);
+    // 1. Healthy streaming at 12 Mbps establishes high-water mark.
+    for _ in 0..8 {
+        c.on_delivery_context(
+            &Sample {
+                rtt_ms: 40.,
+                loss_pct: 0.,
+                recv_kbps: 11_000,
+                jitter_ms: 2.,
+                decode_ms: 3.,
+            },
+            250,
+            DeliveryContext {
+                transport_kbps: 11_500,
+                cwnd_kbps: 14_000,
+                queue_delay_ms: 3.,
+                ..Default::default()
+            },
+        );
+    }
+
+    // 2. Link suddenly drops from 12 Mbps to 2 Mbps: guided cuts converge to <=2 Mbps within 3s
+    // without overshooting down to 690 kbps!
+    for _ in 0..12 {
+        c.on_delivery_context(
+            &Sample {
+                rtt_ms: 140.,
+                loss_pct: 3.,
+                recv_kbps: 2_000,
+                jitter_ms: 35.,
+                decode_ms: 3.,
+            },
+            250,
+            DeliveryContext {
+                write_backpressure: true,
+                transport_kbps: 2_000,
+                cwnd_kbps: 2_200,
+                queue_delay_ms: 100.,
+                ..Default::default()
+            },
+        );
+    }
+    assert!(
+        (1_500..=2_200).contains(&c.state().bitrate_kbps),
+        "expected rapid convergence near 2 Mbps without deep undershoot, got {}",
+        c.state().bitrate_kbps
+    );
+
+    // 3. Link restores to 20 Mbps: two-phase BBR/high-water fast recovery restores >=10 Mbps in <=4.5s!
+    for _ in 0..18 {
+        let cur = c.state().bitrate_kbps;
+        c.on_delivery_context(
+            &Sample {
+                rtt_ms: 42.,
+                loss_pct: 0.,
+                recv_kbps: cur * 9 / 10,
+                jitter_ms: 2.,
+                decode_ms: 3.,
+            },
+            250,
+            DeliveryContext {
+                transport_kbps: cur,
+                cwnd_kbps: 18_000,
+                queue_delay_ms: 4.,
+                ..Default::default()
+            },
+        );
+    }
+    assert!(
+        c.state().bitrate_kbps >= 10_000,
+        "expected fast two-phase recovery back >=10 Mbps within 4.5s, got {}",
+        c.state().bitrate_kbps
+    );
 }

@@ -1,16 +1,16 @@
 //! One bounded request/response per automation stream. The session's single
 //! bidi acceptor demultiplexes AUT1 and CLP1 after authentication completes.
-use crate::{NetError, Result, RvpConnection};
+use crate::{NetError, Result, RvpConnection, RvpRecvStream, RvpSendStream};
 use removent_proto::automation::{self, Request, Response};
 use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
 
 pub struct Incoming {
-    pub send: quinn::SendStream,
-    pub recv: quinn::RecvStream,
+    pub send: RvpSendStream,
+    pub recv: RvpRecvStream,
 }
 
-pub async fn read<T: DeserializeOwned>(recv: &mut quinn::RecvStream, limit: usize) -> Result<T> {
+pub async fn read<T: DeserializeOwned>(recv: &mut RvpRecvStream, limit: usize) -> Result<T> {
     let bytes = recv
         .read_to_end(limit)
         .await
@@ -19,11 +19,7 @@ pub async fn read<T: DeserializeOwned>(recv: &mut quinn::RecvStream, limit: usiz
         .map_err(|_| NetError::Framing("invalid automation message".into()))
 }
 
-pub async fn write<T: Serialize>(
-    send: &mut quinn::SendStream,
-    value: &T,
-    limit: usize,
-) -> Result<()> {
+pub async fn write<T: Serialize>(send: &mut RvpSendStream, value: &T, limit: usize) -> Result<()> {
     let bytes = serde_json::to_vec(value)
         .map_err(|_| NetError::Framing("cannot serialize automation message".into()))?;
     if bytes.len() > limit {

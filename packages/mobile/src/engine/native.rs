@@ -1,24 +1,5 @@
 use super::*;
 
-pub(super) fn endpoint(
-    address: SocketAddr,
-    identity: &DeviceIdentity,
-    pin: Option<[u8; 32]>,
-) -> Result<removent_net::quinn::Endpoint> {
-    let bind = if address.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    }
-    .parse()?;
-    Ok(removent_net::make_client_endpoint(
-        bind,
-        identity,
-        removent_net::PinState::new(pin, pin.is_none()),
-    )?
-    .0)
-}
-
 pub(super) async fn run_native(
     request: ConnectionRequest,
     audio: bool,
@@ -28,7 +9,7 @@ pub(super) async fn run_native(
     let identity = &attempt.shared.identity;
     let mut bridge = None;
     let mut expected = request.relay.as_ref().and_then(|r| r.optional_host_pin());
-    let address = if let Some(route) = &request.relay {
+    let candidate_addrs = if let Some(route) = &request.relay {
         attempt.progress("Connecting");
         let mut config = removent_relay::config::TunnelConfig {
             server: route.endpoint.clone(),
@@ -66,10 +47,11 @@ pub(super) async fn run_native(
             && !config.accept_invalid_certificate)
             .then(|| attempt.certificate_confirmation(config.server.clone(), true));
         bridge = Some(
-            removent_relay::client::ClientBridge::start_with_confirmation(
+            removent_relay::client::ClientBridge::start_with_options(
                 &config,
                 identity,
                 confirmation,
+                attempt.recovery.prefers_tcp(),
             )
             .await?,
         );
@@ -78,7 +60,7 @@ pub(super) async fn run_native(
         {
             removent_client::host_pins::remember(&attempt.shared.paths, &relay_key, pin, false)?;
         }
-        bridge.as_ref().unwrap().address
+        vec![bridge.as_ref().unwrap().address]
     } else {
         if let Some(code) = &request.pairing_code {
             #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -91,25 +73,30 @@ pub(super) async fn run_native(
                     .context("Pairing lookup cancelled")?
                     .map_err(anyhow::Error::msg)?;
                 match address.to_string().parse::<SocketAddr>() {
-                    Ok(address) => address,
-                    Err(_) => tokio::time::timeout(
-                        Duration::from_secs(5),
-                        tokio::net::lookup_host((address.host.as_str(), address.port)),
-                    )
-                    .await
-                    .context("Pairing destination lookup timed out")??
-                    .next()
-                    .context("Pairing destination unavailable")?,
+                    Ok(address) => vec![address],
+                    Err(_) => {
+                        let resolved: Vec<_> = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            tokio::net::lookup_host((address.host.as_str(), address.port)),
+                        )
+                        .await
+                        .context("Pairing destination lookup timed out")??
+                        .collect();
+                        let ordered = removent_net::interleave_happy_eyeballs(resolved);
+                        ensure!(!ordered.is_empty(), "Pairing destination unavailable");
+                        ordered
+                    }
                 }
             }
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             {
-                removent_net::discovery::resolve_pairing_locator(code.locator()).await?
+                vec![removent_net::discovery::resolve_pairing_locator(code.locator()).await?]
             }
         } else {
-            addresses(&request).await?[0]
+            removent_net::interleave_happy_eyeballs(addresses(&request).await?)
         }
     };
+    let mut address = candidate_addrs[0];
     let pin_key = if let Some(route) = &request.relay {
         format!(
             "relay:{}:{}",
@@ -166,13 +153,22 @@ pub(super) async fn run_native(
     let confirmation = trust
         .needs_confirmation
         .then(|| attempt.certificate_confirmation(destination, false));
+    let direct = request.relay.is_none();
+    let prefer_tcp = attempt.recovery.prefers_tcp();
     let resume = attempt.recovery.native.lock().unwrap().clone();
     let mut session = if let Some(resume) = resume {
         let pin_request = attempt.allow_auth_on_resume.then(|| {
             credentials::prompt(attempt.clone(), Some(resume.fingerprint), pending.clone())
         });
         resume
-            .reconnect_with_pin(address, identity, config(), pin_request)
+            .reconnect_addrs_dual_path(
+                &candidate_addrs,
+                identity,
+                config(),
+                pin_request,
+                direct,
+                prefer_tcp,
+            )
             .await
             .map_err(|error| {
                 error
@@ -183,9 +179,9 @@ pub(super) async fn run_native(
                     .unwrap_or_else(|other| other)
             })?
     } else {
-        removent_client::connect_session_with_confirmation(
-            endpoint(address, identity, expected)?,
-            address,
+        let (session, chosen) = removent_client::connect_session_dual_path(
+            &candidate_addrs,
+            removent_net::PinState::new(expected, expected.is_none()),
             identity,
             config(),
             None,
@@ -196,9 +192,13 @@ pub(super) async fn run_native(
                 pending.clone(),
             )),
             confirmation,
+            direct,
+            prefer_tcp,
         )
         .await
-        .map_err(|error| credentials::authentication_failure(error, &pending))?
+        .map_err(|error| credentials::authentication_failure(error, &pending))?;
+        address = chosen;
+        session
     };
     let peer_pin = session
         .conn
@@ -359,6 +359,7 @@ pub(super) async fn run_native(
                 }
             }
         }
+        attempt.recovery.observe_session_outcome(&session);
         let interrupted = session.was_interrupted();
         let unacked_local = if interrupted && clipboard {
             clip.unacked_local_text(session.acked_clipboard_change_count())

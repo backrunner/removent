@@ -520,10 +520,10 @@ fn discovery_matches_only_direct_protocol_and_port_using_broadcast_aliases() {
 }
 
 #[test]
-fn video_quality_is_per_connection_and_old_bookmarks_default_to_standard() {
+fn video_quality_is_per_connection_and_old_bookmarks_default_to_ultra() {
     use removent_proto::VideoQuality;
     let old: SavedConnection = serde_json::from_str(r#"{"host":"legacy","port":48688}"#).unwrap();
-    assert_eq!(old.video_quality, VideoQuality::Standard);
+    assert_eq!(old.video_quality, VideoQuality::Ultra);
     let mut store = SavedConnections::in_memory();
     for (index, quality) in VideoQuality::ALL.into_iter().enumerate() {
         let mut request = ConnectionRequest::native(([127, 0, 0, 1], 48688 + index as u16).into());

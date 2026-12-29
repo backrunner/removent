@@ -27,7 +27,7 @@ async fn silent_retries_keep_session_alive_and_have_a_finite_budget() {
         )
         .await;
     assert!(result.unwrap_err().to_string().contains("retry limit"));
-    assert_eq!(attempts.load(Ordering::SeqCst), 6); // initial + five retries
+    assert_eq!(attempts.load(Ordering::SeqCst), 7); // initial + six retries
     assert_eq!(Instant::now() - start, Duration::from_secs(15));
 }
 
@@ -155,5 +155,5 @@ async fn rapid_handshake_drop_loops_cannot_reset_the_retry_budget() {
         )
         .await;
     assert!(result.is_err());
-    assert_eq!(attempts.load(Ordering::SeqCst), 6);
+    assert_eq!(attempts.load(Ordering::SeqCst), 7);
 }

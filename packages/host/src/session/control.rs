@@ -155,6 +155,7 @@ pub fn spawn_control_pump_with_pause(
             // Both network reports and local write-pressure samples share one
             // monotonic clock. Event-only samples must advance hysteresis too.
             let mut last_sample_at = std::time::Instant::now();
+            let mut resume_confirmed = false;
             // Fallback suppress when there is no shared clip_state (does not prevent echo
             // loops, only makes writes possible).
             let fallback_clip_state =
@@ -169,7 +170,21 @@ pub fn spawn_control_pump_with_pause(
                         let Some(item) = item else { break };
                         let Ok(item) = item else { break };
                         match item {
-                            ControlItem::Msg(m) => match *m {
+                            ControlItem::Msg(m) => {
+                                if !resume_confirmed
+                                    && !matches!(
+                                        *m,
+                                        ControlMsg::SessionRequest { .. }
+                                            | ControlMsg::VideoPreferences { .. }
+                                            | ControlMsg::SessionEnd { .. }
+                                    )
+                                {
+                                    resume_confirmed = true;
+                                    if let Some(fp) = &cleanup.peer_fp {
+                                        confirm_resume(fp);
+                                    }
+                                }
+                                match *m {
                                 ControlMsg::Ping { ts_us } => {
                                     if writer.enqueue(ControlMsg::Pong { ts_us }).is_err() {
                                         break;
@@ -183,9 +198,19 @@ pub fn spawn_control_pump_with_pause(
                                     }
                                 }
                                 ControlMsg::KeyframeRequest => {
-                                    // Rate limit: minimum interval 500ms (protocol.md §7.1).
+                                    // Rate limit: 500ms on reliable streams, 200ms when recovering
+                                    // an unrecovered QUIC datagram reference gap.
+                                    let min_interval = if deps
+                                        .delivery
+                                        .as_ref()
+                                        .is_some_and(|d| d.video_datagram)
+                                    {
+                                        Duration::from_millis(200)
+                                    } else {
+                                        KEYFRAME_MIN_INTERVAL
+                                    };
                                     let now = std::time::Instant::now();
-                                    if last_kf.is_none_or(|t| now.duration_since(t) >= KEYFRAME_MIN_INTERVAL) {
+                                    if last_kf.is_none_or(|t| now.duration_since(t) >= min_interval) {
                                         last_kf = Some(now);
                                         if let Some(kf) = deps.kf_tx.as_ref() {
                                             let _ = kf.try_send(());
@@ -497,7 +522,8 @@ pub fn spawn_control_pump_with_pause(
                                 }
                                 ControlMsg::SessionEnd { .. } => break,
                                 _ => {}
-                            },
+                                }
+                            }
                             ControlItem::Skipped => continue,
                         }
                     }
@@ -532,14 +558,23 @@ pub fn spawn_control_pump_with_pause(
                             });
                         let local = snap.healthy;
                         let write_backpressure = snap.write_backpressure;
-                        let remote = remote_sample.as_ref().filter(|(at, _)| at.elapsed() <= Duration::from_millis(750)).map(|(_, sample)| *sample);
+                        let active_interaction = deps.delivery.as_ref().is_some_and(|d| {
+                            d.input_activity()
+                                .continuous_age
+                                .is_some_and(|age| age <= Duration::from_millis(500))
+                        });
+                        let remote = remote_sample.as_ref().filter(|(at, _)| at.elapsed() <= Duration::from_millis(1000)).map(|(_, sample)| *sample);
                         let sample = match (local, remote) {
                             (Some(_), remote) => {
                                 let mut sample = remote.unwrap_or(Sample { rtt_ms: 0., loss_pct: 0., recv_kbps: 0, jitter_ms: 0., decode_ms: 0. });
+                                sample.loss_pct = sample.loss_pct.max(snap.downstream_loss_pct);
                                 if snap.network_pressure { sample.jitter_ms = sample.jitter_ms.max(100.); }
                                 Some(sample)
                             }
-                            (None, remote) => remote,
+                            (None, remote) => remote.map(|mut s| {
+                                s.loss_pct = s.loss_pct.max(snap.downstream_loss_pct);
+                                s
+                            }),
                         };
                         let decision = deps.controller.as_ref().and_then(|controller| {
                             let mut controller = controller.lock().unwrap();
@@ -552,12 +587,17 @@ pub fn spawn_control_pump_with_pause(
                             }
                             if elapsed > 1000 || sample.is_none() { controller.pause_recovery(); }
                             if let Some(sample) = sample {
-                                controller.on_delivery(
+                                controller.on_delivery_context(
                                     &sample,
                                     elapsed.min(1000),
-                                    write_backpressure,
-                                    snap.transport_kbps,
-                                    snap.encoder_pressure,
+                                    removent_core::DeliveryContext {
+                                        write_backpressure,
+                                        encoder_pressure: snap.encoder_pressure,
+                                        transport_kbps: snap.transport_kbps,
+                                        cwnd_kbps: snap.cwnd_kbps,
+                                        queue_delay_ms: snap.queue_delay_ms,
+                                        active_interaction,
+                                    },
                                 );
                             }
                             if let Some(delivery) = &deps.delivery {

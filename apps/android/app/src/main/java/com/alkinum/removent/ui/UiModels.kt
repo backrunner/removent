@@ -33,7 +33,7 @@ enum class VideoQuality(val wireName: String) {
 
     companion object {
         fun fromWire(value: String): VideoQuality =
-            entries.firstOrNull { it.wireName.equals(value, ignoreCase = true) } ?: Standard
+            entries.firstOrNull { it.wireName.equals(value, ignoreCase = true) } ?: Ultra
     }
 }
 
@@ -137,7 +137,7 @@ data class ConnectionDraft(
     val name: String = "",
     val host: String = "",
     val port: String = "48688",
-    val videoQuality: VideoQuality = VideoQuality.Standard,
+    val videoQuality: VideoQuality = VideoQuality.Ultra,
     val useRelay: Boolean = false,
     val relayEndpoint: String = "",
     val relayTransport: String = "websocket",

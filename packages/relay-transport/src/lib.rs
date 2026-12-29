@@ -19,6 +19,7 @@ fn transport() -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()));
     t.keep_alive_interval(Some(Duration::from_secs(3)));
+    t.initial_rtt(Duration::from_millis(100));
     t.max_concurrent_bidi_streams(1u32.into());
     t.max_concurrent_uni_streams(0u32.into());
     t.stream_receive_window(4096u32.into());

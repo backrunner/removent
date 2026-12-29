@@ -5,12 +5,18 @@ pub const PROTO_VERSION: u16 = 1;
 pub const DEFAULT_PORT: u16 = 48688;
 pub const MDNS_SERVICE: &str = "_removent._udp.local.";
 pub const MAGIC: [u8; 4] = [0x52, 0x56, 0x50, 0x31];
-pub const RESUME_WINDOW_SECS: u64 = 30;
+pub const RESUME_WINDOW_SECS: u64 = 60;
 
 pub const STREAM_TYPE_VIDEO: u8 = 0x01;
 pub const STREAM_TYPE_AUDIO: u8 = 0x02;
+pub const STREAM_TYPE_VIDEO_DATAGRAM: u8 = 0x03;
+/// QUIC `RESET_STREAM` code signaling an intentional GOP stream replacement
+/// (a fresh `STREAM_TYPE_VIDEO` uni-stream follows with a new keyframe).
+pub const VIDEO_STREAM_GOP_RESET: u32 = 1;
 
 pub const VIDEO_HEADER_LEN: usize = 27;
+pub const VIDEO_DATAGRAM_HEADER_LEN: usize = 20;
+pub const MAX_VIDEO_DATAGRAM_DATA_SHARDS: u16 = 64;
 pub const AUDIO_HEADER_LEN: usize = 14;
 
 /// RVP audio is 48 kHz stereo Opus in 10 ms packets (§6.2).
@@ -95,4 +101,12 @@ pub mod feature_bits {
     /// A viewer may advertise H264_ONLY for old hosts plus this bit to
     /// accept HEVC when the sender supports an in-stream H.264 fallback.
     pub const HEVC_WITH_FALLBACK: u64 = 1 << 21;
+    /// Peer supports FEC-protected real-time QUIC DATAGRAM delta video frames
+    /// paired with resettable reliable keyframe streams.
+    pub const VIDEO_DATAGRAM: u64 = 1 << 22;
+    /// Peer supports 1-RTT coalesced session admission, negotiation, and resumption,
+    /// carrying initial `VideoQuality` inline in `FAST_QUALITY_MASK` of `HandshakeClient`.
+    pub const FAST_START: u64 = 1 << 23;
+    pub const FAST_QUALITY_SHIFT: u32 = 24;
+    pub const FAST_QUALITY_MASK: u64 = 0b11 << FAST_QUALITY_SHIFT;
 }

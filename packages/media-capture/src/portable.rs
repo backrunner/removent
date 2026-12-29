@@ -52,7 +52,7 @@ pub fn start_display_capture(
     video: removent_core::latest::Sender<CapturedVideoFrame>,
     audio: Option<mpsc::Sender<AudioFrame>>,
 ) -> Result<SckCapture, CaptureError> {
-    start_remote_capture(id, w, h, video, audio, 30)
+    start_remote_capture(id, w, h, video, audio, 60)
 }
 pub fn start_remote_capture(
     id: u32,
@@ -99,7 +99,9 @@ pub fn start_remote_capture(
                 }
             };
             let start = Instant::now();
-            let interval = Duration::from_secs_f64(1. / f64::from(fps.min(30)));
+            let interval = Duration::from_secs_f64(
+                1. / f64::from(fps.clamp(1, removent_proto::MAX_VIDEO_FPS)),
+            );
             loop {
                 if *cancel.lock().unwrap() {
                     break;

@@ -56,6 +56,60 @@ fn handshake_request(
     Ok(request)
 }
 
+fn build_ws_tls(
+    pin: Option<[u8; 32]>,
+    accept_invalid_certificate: bool,
+) -> Result<rustls::ClientConfig> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    if pin.is_some() || accept_invalid_certificate {
+        tls.dangerous().set_certificate_verifier(Arc::new(
+            removent_net::tls::ServerPinVerifier::new(removent_net::PinState::new(
+                pin,
+                accept_invalid_certificate,
+            )),
+        ));
+    }
+    Ok(tls)
+}
+
+fn extract_peer_fingerprint(conn: &rustls::ClientConnection) -> Option<[u8; 32]> {
+    use sha2::Digest;
+    let end_entity = conn.peer_certificates()?.first()?;
+    Some(sha2::Sha256::digest(end_entity.as_ref()).into())
+}
+
+/// Probe a self-hosted dual-carrier relay over TLS 1.3 TCP to obtain its server
+/// certificate fingerprint before any application credentials are sent.
+pub(crate) async fn probe_tls_fingerprint(config: &TunnelConfig) -> Result<[u8; 32]> {
+    let addrs: Vec<_> = tokio::time::timeout(
+        crate::AUTH_TIMEOUT,
+        tokio::net::lookup_host(config.endpoint()?.authority()),
+    )
+    .await
+    .context("Relay lookup timed out")??
+    .collect();
+    let (tcp, _) = removent_net::dial_tcp_happy_eyeballs(&addrs, crate::AUTH_TIMEOUT).await?;
+    let tls = build_ws_tls(None, true)?;
+    let name = rustls::pki_types::ServerName::try_from(config.tls_server_name()?)?;
+    let stream = tokio::time::timeout(
+        crate::AUTH_TIMEOUT,
+        tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, tcp),
+    )
+    .await
+    .context("Relay TLS certificate probe timed out")?
+    .context("Relay TLS certificate probe failed")?;
+    let fp = extract_peer_fingerprint(stream.get_ref().1)
+        .ok_or_else(|| anyhow::anyhow!("Relay peer certificate missing"))?;
+    drop(stream);
+    Ok(fp)
+}
+
 pub async fn connect(
     config: &TunnelConfig,
     role: Role,
@@ -72,7 +126,38 @@ pub async fn connect_with_invitation(
 ) -> Result<Tunnel> {
     config.validate()?;
     ensure!(config.is_websocket(), "Expected a WebSocket relay profile");
-    tokio::time::timeout(CONNECT_TIMEOUT, async {
+    let (tunnel, _) =
+        connect_ws_inner(config, role, identity, pairing, CONNECT_TIMEOUT, None).await?;
+    Ok(tunnel)
+}
+
+/// Connect to a dual-carrier relay over TLS 1.3 WebSocket as a fallback for a
+/// `RelayTransport::Quic` profile, strictly enforcing `config.server_fingerprint`
+/// when pinned.
+pub(crate) async fn connect_quic_fallback(
+    config: &TunnelConfig,
+    role: Role,
+    identity: &DeviceIdentity,
+    pairing: Option<removent_core::pairing_invitation::Advertisement>,
+) -> Result<(Tunnel, Option<[u8; 32]>)> {
+    config.validate()?;
+    let pin = if config.server_fingerprint.is_empty() {
+        None
+    } else {
+        Some(crate::config::decode_secret(&config.server_fingerprint)?)
+    };
+    connect_ws_inner(config, role, identity, pairing, crate::AUTH_TIMEOUT, pin).await
+}
+
+async fn connect_ws_inner(
+    config: &TunnelConfig,
+    role: Role,
+    identity: &DeviceIdentity,
+    pairing: Option<removent_core::pairing_invitation::Advertisement>,
+    timeout_budget: Duration,
+    pin: Option<[u8; 32]>,
+) -> Result<(Tunnel, Option<[u8; 32]>)> {
+    tokio::time::timeout(timeout_budget, async {
         let mut request = handshake_request(config, role, identity)?;
         if let Some(ad) = &pairing {
             ensure!(
@@ -89,21 +174,12 @@ pub async fn connect_with_invitation(
         }
         // Connect to the endpoint address; SNI only selects the TLS name.
         // HTTP Host and the signed relay audience remain bound to the endpoint.
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        if config.accept_invalid_certificate {
-            tls.dangerous().set_certificate_verifier(Arc::new(
-                removent_net::tls::ServerPinVerifier::new(removent_net::PinState::new([], true)),
-            ));
-        }
-        let tcp = tokio::net::TcpStream::connect(config.endpoint()?.authority()).await?;
-        tcp.set_nodelay(true)?;
+        let tls = build_ws_tls(pin, config.accept_invalid_certificate)?;
+        let addrs: Vec<_> = tokio::net::lookup_host(config.endpoint()?.authority())
+            .await?
+            .collect();
+        let (tcp, _) = removent_net::dial_tcp_happy_eyeballs(&addrs, timeout_budget).await?;
+        let mut peer_fp = None;
         let stream = if config.insecure_loopback {
             tokio_tungstenite::MaybeTlsStream::Plain(tcp)
         } else {
@@ -112,6 +188,7 @@ pub async fn connect_with_invitation(
                 .connect(name, tcp)
                 .await
                 .context("Relay TLS certificate validation or handshake failed")?;
+            peer_fp = extract_peer_fingerprint(stream.get_ref().1);
             tokio_tungstenite::MaybeTlsStream::Rustls(stream)
         };
         let (mut socket, response) =
@@ -177,21 +254,19 @@ pub async fn connect_with_invitation(
         );
         let mut tunnel = Tunnel::start(socket, route);
         tunnel.resolved_room = resolved_room;
-        Ok::<_, anyhow::Error>(tunnel)
+        Ok::<_, anyhow::Error>((tunnel, peer_fp))
     })
     .await
     .context("WebSocket relay startup timed out")?
 }
 
-pub async fn start_client(
-    config: &TunnelConfig,
-    identity: &DeviceIdentity,
+pub(crate) async fn bridge_client_tunnel(
+    mut tunnel: Tunnel,
 ) -> Result<(
     SocketAddr,
     tokio::task::JoinHandle<Result<()>>,
     Option<String>,
 )> {
-    let mut tunnel = connect(config, Role::Client, identity).await?;
     let socket = UdpSocket::bind("127.0.0.1:0").await?;
     let address = socket.local_addr()?;
     let resolved_room = tunnel.resolved_room.clone();
@@ -217,6 +292,18 @@ pub async fn start_client(
         }
     });
     Ok((address, task, resolved_room))
+}
+
+pub async fn start_client(
+    config: &TunnelConfig,
+    identity: &DeviceIdentity,
+) -> Result<(
+    SocketAddr,
+    tokio::task::JoinHandle<Result<()>>,
+    Option<String>,
+)> {
+    let tunnel = connect(config, Role::Client, identity).await?;
+    bridge_client_tunnel(tunnel).await
 }
 
 struct Route {

@@ -2,9 +2,14 @@ use super::*;
 mod vrr;
 mod worker;
 use removent_media_capture::{CapturedPixels, CapturedVideoFrame};
+use std::sync::{
+    Mutex as StdMutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use vrr::VrrScheduler;
 use worker::EncoderWorker;
 
+#[cfg(test)]
 pub(super) fn mark_submitted_frame_sent(
     dedup: &mut FrameDeduplicator,
     submitted_frames: &mut HashMap<i64, Arc<Vec<u8>>>,
@@ -15,20 +20,257 @@ pub(super) fn mark_submitted_frame_sent(
     }
 }
 
+#[derive(Default)]
+struct SharedDedup {
+    epoch: u64,
+    inner: FrameDeduplicator,
+}
+
+impl SharedDedup {
+    fn reset(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.inner.reset();
+    }
+}
+
+struct OutboundFrame {
+    hdr: removent_proto::VideoFrameHeader,
+    wire: Vec<u8>,
+    is_keyframe: bool,
+}
+
+struct OutboundBatch {
+    frames: Vec<OutboundFrame>,
+    dedup_commit: Option<(u64, Arc<Vec<u8>>)>,
+}
+
+struct AbortTaskOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortTaskOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Real-time deadline for queuing all QUIC datagram shards of one delta frame.
+const DATAGRAM_FRAME_SEND_DEADLINE: Duration = Duration::from_millis(45);
+/// Minimum stall time before an in-progress reliable keyframe write yields to
+/// a newer waiting keyframe via QUIC `RESET_STREAM` + fresh GOP stream.
+const GOP_RESET_STALL_THRESHOLD: Duration = Duration::from_millis(2500);
+
+struct VideoWriterShared {
+    delivery: Option<Arc<crate::delivery::DeliveryHealth>>,
+    shared_dedup: Arc<StdMutex<SharedDedup>>,
+    need_recovery_kf: Arc<AtomicBool>,
+    newer_kf_waiting: Arc<AtomicBool>,
+    writer_wake: Arc<tokio::sync::Notify>,
+    write_us_acc: Arc<AtomicU64>,
+    sent_frames_acc: Arc<AtomicU64>,
+}
+
+fn spawn_video_writer(
+    mut stream: removent_net::RvpSendStream,
+    mut rx: mpsc::Receiver<OutboundBatch>,
+    shared: VideoWriterShared,
+) -> tokio::task::JoinHandle<()> {
+    let VideoWriterShared {
+        delivery,
+        shared_dedup,
+        need_recovery_kf,
+        newer_kf_waiting,
+        writer_wake,
+        write_us_acc,
+        sent_frames_acc,
+    } = shared;
+    tokio::spawn(async move {
+        let video_datagram = delivery.as_ref().is_some_and(|d| d.video_datagram);
+        let mut stream_dirty = false;
+
+        while let Some(batch) = rx.recv().await {
+            let mut batch_all_sent = true;
+            for frame in batch.frames {
+                if frame.is_keyframe {
+                    newer_kf_waiting.store(false, Ordering::Release);
+                }
+
+                // Real-time delta path: send non-keyframes over FEC-protected QUIC DATAGRAMs
+                // when negotiated and frame size fits within the datagram shard budget.
+                if video_datagram
+                    && !frame.is_keyframe
+                    && let Some(health) = &delivery
+                    && let Some(conn) = health.conn()
+                {
+                    let max_dgram = conn.inner().max_datagram_size().unwrap_or(0);
+                    // Native TLS-1.3 TCP already provides reliable ordered byte delivery,
+                    // so disable redundant XOR FEC parity shards on TCP while retaining
+                    // 1.3 KiB priority-preemptible datagram framing and pre-socket deadline shedding.
+                    let loss_pct = if conn.is_tcp() {
+                        0.0
+                    } else {
+                        health.recent_loss_pct()
+                    };
+                    let is_wan = !conn.is_tcp() && health.is_wan();
+                    if let Some(packets) = removent_proto::packetize_video_datagrams(
+                        frame.hdr.frame_id,
+                        &frame.wire,
+                        max_dgram,
+                        loss_pct,
+                        is_wan,
+                    ) {
+                        health.begin_write();
+                        let started = std::time::Instant::now();
+                        let deadline = tokio::time::Instant::now() + DATAGRAM_FRAME_SEND_DEADLINE;
+                        let mut total_bytes = 0usize;
+                        let mut dropped = false;
+                        let mut fallback_stream = false;
+
+                        for pkt in packets {
+                            let len = pkt.len();
+                            match tokio::time::timeout_at(
+                                deadline,
+                                conn.inner().send_datagram_wait(pkt),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {
+                                    total_bytes += len;
+                                }
+                                Ok(Err(
+                                    removent_net::quinn::SendDatagramError::ConnectionLost(_),
+                                )) => {
+                                    health.end_write();
+                                    return;
+                                }
+                                Ok(Err(_)) => {
+                                    fallback_stream = true;
+                                    break;
+                                }
+                                Err(_) => {
+                                    // Real-time deadline exceeded: drop stale delta shards
+                                    // immediately rather than deepening queue latency, and
+                                    // request a clean recovery keyframe.
+                                    dropped = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        write_us_acc
+                            .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        if !fallback_stream {
+                            if dropped {
+                                health.note_write_stall();
+                                shared_dedup.lock().unwrap().reset();
+                                need_recovery_kf.store(true, Ordering::Release);
+                                writer_wake.notify_one();
+                                batch_all_sent = false;
+                            } else {
+                                health.end_write_bytes(total_bytes);
+                                sent_frames_acc.fetch_add(1, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+                        health.end_write();
+                    }
+                }
+
+                // Reliable stream path (used for all keyframes/config anchors, oversized
+                // frames, and legacy sessions without VIDEO_DATAGRAM).
+                if video_datagram && stream_dirty {
+                    let Some(conn) = delivery.as_ref().and_then(|d| d.conn()) else {
+                        return;
+                    };
+                    let _ = stream.reset(removent_proto::VIDEO_STREAM_GOP_RESET.into());
+                    match conn.open_media_stream().await {
+                        Ok(fresh) => {
+                            stream = fresh;
+                            stream_dirty = false;
+                        }
+                        Err(_) => return,
+                    }
+                }
+
+                if let Some(health) = &delivery {
+                    health.begin_write();
+                }
+                let write_started = std::time::Instant::now();
+                let write_outcome = if video_datagram {
+                    let write_fut = removent_net::session::write_media(&mut stream, &frame.wire);
+                    tokio::pin!(write_fut);
+                    let hard_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                    let reset_grace = tokio::time::Instant::now() + GOP_RESET_STALL_THRESHOLD;
+                    let mut check = tokio::time::interval(Duration::from_millis(100));
+                    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        tokio::select! {
+                            res = &mut write_fut => break Some(res),
+                            _ = tokio::time::sleep_until(hard_deadline) => break None,
+                            _ = check.tick(), if tokio::time::Instant::now() >= reset_grace => {
+                                if newer_kf_waiting.load(Ordering::Acquire) {
+                                    break None;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    tokio::time::timeout(
+                        Duration::from_secs(10),
+                        removent_net::session::write_media(&mut stream, &frame.wire),
+                    )
+                    .await
+                    .ok()
+                };
+                write_us_acc.fetch_add(
+                    write_started.elapsed().as_micros() as u64,
+                    Ordering::Relaxed,
+                );
+
+                match write_outcome {
+                    Some(Ok(())) => {
+                        if let Some(health) = &delivery {
+                            health.end_write_bytes(frame.wire.len());
+                        }
+                        sent_frames_acc.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(Err(_)) => {
+                        if let Some(health) = &delivery {
+                            health.end_write();
+                        }
+                        return;
+                    }
+                    None if video_datagram && newer_kf_waiting.load(Ordering::Acquire) => {
+                        // A newer keyframe (e.g. lower resolution tier) superseded this
+                        // stalled GOP write: reset the old stream on the next iteration.
+                        if let Some(health) = &delivery {
+                            health.note_write_stall();
+                        }
+                        shared_dedup.lock().unwrap().reset();
+                        stream_dirty = true;
+                        batch_all_sent = false;
+                        break;
+                    }
+                    None => {
+                        if let Some(health) = &delivery {
+                            health.end_write();
+                        }
+                        return;
+                    }
+                }
+            }
+
+            if !batch_all_sent {
+                // Ensure dedup does not retain an uncommitted frame assumption.
+                let _ = batch.dedup_commit;
+            }
+        }
+    })
+}
+
 /// Video send loop: latest raw capture → exact deduplication → encode →
-/// write to the media uni-stream.
-/// Returns the JoinHandle; the loop exits immediately when `cancel` fires
-/// (control-pump exit / session end). `fatal_tx` receives a SessionEnd when the
-/// encoder fails fatally (init at session start or rebuild after a resolution
-/// change), so the client gets an explicit end instead of a silent video hang.
-/// `capture_display_id` identifies the captured display for resolution-change
-/// rebuilds; `delivery` records write progress and stalls for the
-/// control pump (which routes them through the adaptation controller).
-/// Input geometry is acknowledged by the viewer on the control stream, so
-/// encoding a new size cannot change the interpretation of queued old input.
+/// pipelined media writer (hybrid resettable keyframe stream + FEC QUIC datagrams
+/// when negotiated, or ordered QUIC uni-stream for legacy peers).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_video_loop(
-    stream: removent_net::quinn::SendStream,
+    stream: removent_net::RvpSendStream,
     video_rx: removent_core::latest::Receiver<removent_media_capture::CapturedVideoFrame>,
     keyframe_req_rx: mpsc::Receiver<()>,
     quality_rx: tokio::sync::watch::Receiver<QualityState>,
@@ -65,7 +307,7 @@ pub fn spawn_video_loop(
 
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_video_loop_with_pause(
-    mut stream: removent_net::quinn::SendStream,
+    stream: removent_net::RvpSendStream,
     mut video_rx: removent_core::latest::Receiver<removent_media_capture::CapturedVideoFrame>,
     mut keyframe_req_rx: mpsc::Receiver<()>,
     mut quality_rx: tokio::sync::watch::Receiver<QualityState>,
@@ -84,9 +326,32 @@ pub fn spawn_video_loop_with_pause(
     let cancel_on_exit = cancel.clone().drop_guard();
     tokio::spawn(async move {
         let _cancel_on_exit = cancel_on_exit;
+        let shared_dedup = Arc::new(StdMutex::new(SharedDedup::default()));
+        let need_recovery_kf = Arc::new(AtomicBool::new(false));
+        let newer_kf_waiting = Arc::new(AtomicBool::new(false));
+        let writer_wake = Arc::new(tokio::sync::Notify::new());
+        let write_us_acc = Arc::new(AtomicU64::new(0));
+        let sent_frames_acc = Arc::new(AtomicU64::new(0));
+        // Capacity 1 overlaps Encode(N+1) concurrently with Transmit(N) while
+        // keeping at most one encoded frame in flight before raw capture coalescing.
+        let (writer_tx, writer_rx) = mpsc::channel::<OutboundBatch>(1);
+        let writer_task = spawn_video_writer(
+            stream,
+            writer_rx,
+            VideoWriterShared {
+                delivery: delivery.clone(),
+                shared_dedup: shared_dedup.clone(),
+                need_recovery_kf: need_recovery_kf.clone(),
+                newer_kf_waiting: newer_kf_waiting.clone(),
+                writer_wake: writer_wake.clone(),
+                write_us_acc: write_us_acc.clone(),
+                sent_frames_acc: sent_frames_acc.clone(),
+            },
+        );
+        let abort_guard = writer_task.abort_handle();
+        let mut writer_handle = Some(AbortTaskOnDrop(writer_task));
+
         let work = async {
-            // The controller owns the pixel/frame budget. Reapplying a full-size
-            // readability floor here would cap FPS even after it reduced pixels.
             let mut codec = codec;
             let ceiling = QualityState {
                 bitrate_kbps,
@@ -121,6 +386,7 @@ pub fn spawn_video_loop_with_pause(
             let mut last_raw: Option<Arc<CapturedVideoFrame>> = None;
             let mut native_available = codec != CodecId::Av1;
             let mut last_native_sent = None;
+            let mut last_native_epoch = 0u64;
             let mut pending = false;
             let mut last_sent = tokio::time::Instant::now();
             let mut force = false;
@@ -128,19 +394,16 @@ pub fn spawn_video_loop_with_pause(
             let mut refining = false;
             let mut config_changed = false;
             let mut vrr = VrrScheduler::new(quality.fps);
-            let mut frame_id = 0;
+            let mut frame_id = 0u64;
             let mut failed_encodes = 0;
             let mut last_pts: Option<i64> = None;
-            let mut dedup = FrameDeduplicator::new();
-            let mut submitted = HashMap::new();
             let mut capture_generation = None;
             let mut diagnostics = tokio::time::interval(Duration::from_secs(5));
             diagnostics.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut stats_started = std::time::Instant::now();
             let mut captured_frames = 0u64;
-            let mut sent_frames = 0u64;
             let mut encode_us = 0u64;
-            let mut write_us = 0u64;
+
             loop {
                 if !capture_open && !pending {
                     break;
@@ -148,15 +411,24 @@ pub fn spawn_video_loop_with_pause(
                 tokio::select! {
                     _ = diagnostics.tick() => {
                         let seconds = stats_started.elapsed().as_secs_f64();
+                        let sent_frames = sent_frames_acc.swap(0, Ordering::Relaxed);
+                        let write_us = write_us_acc.swap(0, Ordering::Relaxed);
                         if seconds >= 1. {
                             tracing::debug!(seconds, captured_frames, sent_frames, encode_us, write_us,
                                 target_fps = quality.fps, "video pipeline delivery");
                         }
                         stats_started = std::time::Instant::now();
                         captured_frames = 0;
-                        sent_frames = 0;
                         encode_us = 0;
-                        write_us = 0;
+                    }
+                    _ = writer_wake.notified() => {
+                        if need_recovery_kf.swap(false, Ordering::AcqRel) {
+                            last_native_sent = None;
+                            force = true;
+                            refining = false;
+                            pending = last_raw.is_some();
+                            next_frame = tokio::time::Instant::now();
+                        }
                     }
                     changed = paused_rx.changed(), if pause_open => {
                         if changed.is_err() { pause_open = false; continue; }
@@ -164,10 +436,8 @@ pub fn spawn_video_loop_with_pause(
                         if paused != media_paused {
                             media_paused = paused;
                             if !media_paused {
-                                // Resuming from background keepalive: push a fresh IDR
-                                // frame immediately without waiting for screen changes.
-                                dedup.reset();
-                                submitted.clear();
+                                shared_dedup.lock().unwrap().reset();
+                                last_native_sent = None;
                                 force = true;
                                 refining = false;
                                 vrr.reset_for_config(quality.fps);
@@ -184,18 +454,12 @@ pub fn spawn_video_loop_with_pause(
                             std::future::pending::<()>().await;
                         }
                     }, if !media_paused && last_raw.is_some() && !pending && vrr.refinement_deadline().is_some() => {
-                        // Motion settled: emit one sharp low-QP refinement P-frame
-                        // without forcing an IDR or rebuilding the decoder.
                         pending = true;
                         refresh_unchanged = true;
                         refining = true;
                         next_frame = tokio::time::Instant::now();
                     }
                     _ = tokio::time::sleep_until(last_sent + Duration::from_secs(1)), if !media_paused && quality != stream_quality(ceiling, ceiling, codec, source_dims) && last_raw.is_some() && !pending => {
-                        // Probe only while degraded. Reuse temporal references:
-                        // forcing a large I-frame every second can itself congest
-                        // a WAN link. Quality changes and explicit requests still
-                        // force keyframes to restore detail / reset the decoder.
                         pending = true;
                         refresh_unchanged = true;
                     }
@@ -206,24 +470,18 @@ pub fn spawn_video_loop_with_pause(
                         let new_dims = scaled_dims(source_dims, new.scale);
                         let bitrate_increased = new.bitrate_kbps > quality.bitrate_kbps;
                         if new_dims != dims {
-                            // Replace only when resolution actually changes; the first
-                            // packet of the new geometry must be independently decodable.
                             let replacement = start_encoder(&mut codec, &mut new, ceiling, source_dims, allow_fallback).await?;
                             encoder = replacement;
                             dims = new_dims;
                             config_changed = true;
-                            dedup.reset();
-                            submitted.clear();
+                            shared_dedup.lock().unwrap().reset();
+                            last_native_sent = None;
                             force = true;
                             refining = false;
                             vrr.reset_for_config(new.fps);
                             pending = last_raw.is_some();
                             next_frame = tokio::time::Instant::now();
                         } else {
-                            // Bitrate and/or VRR FPS ceiling changed without altering
-                            // resolution: hot-update encoder parameters in place,
-                            // preserving P-frame references with zero IDR spikes and
-                            // zero client decoder rebuilds.
                             let new_bitrate = new.bitrate_kbps;
                             let new_fps = f64::from(new.fps);
                             encoder.run(move |encoder| {
@@ -234,8 +492,6 @@ pub fn spawn_video_loop_with_pause(
                                 next_frame = next_frame.min(last_sent + frame_interval(new.fps));
                             }
                             if bitrate_increased && last_raw.is_some() {
-                                // Refresh a static screen with a sharper P-frame when
-                                // bandwidth recovers, without forcing an IDR.
                                 refresh_unchanged = true;
                                 refining = true;
                                 pending = true;
@@ -247,6 +503,9 @@ pub fn spawn_video_loop_with_pause(
                     Some(()) = keyframe_req_rx.recv() => {
                         force = true;
                         pending = last_raw.is_some();
+                        if pending && !media_paused {
+                            next_frame = tokio::time::Instant::now();
+                        }
                     }
                     item = video_rx.recv(), if capture_open => {
                         let Some(frame) = item else { capture_open = false; continue };
@@ -260,8 +519,8 @@ pub fn spawn_video_loop_with_pause(
                         if capture_generation.replace(frame.generation) != Some(frame.generation) {
                             force = true;
                             config_changed = true;
-                            dedup.reset();
-                            submitted.clear();
+                            shared_dedup.lock().unwrap().reset();
+                            last_native_sent = None;
                         }
                         if new_dims != source_dims {
                             source_dims = new_dims;
@@ -272,8 +531,8 @@ pub fn spawn_video_loop_with_pause(
                             config_changed = true;
                             force = true;
                             vrr.reset_for_config(quality.fps);
-                            dedup.reset();
-                            submitted.clear();
+                            shared_dedup.lock().unwrap().reset();
+                            last_native_sent = None;
                         }
                         if let Some(prev) = last_raw.as_ref()
                             && pending
@@ -293,9 +552,6 @@ pub fn spawn_video_loop_with_pause(
                         }
                         refining = false;
                         pending = true;
-                        // Fast VRR attack: if we were sitting in a long low-Hz VRR
-                        // cooldown and high motion or user input arrives, pull the
-                        // next frame deadline forward to full budget cadence immediately.
                         let high_dirty = last_raw
                             .as_ref()
                             .and_then(|f| f.dirty_ratio)
@@ -315,12 +571,17 @@ pub fn spawn_video_loop_with_pause(
                     }
                     _ = tokio::time::sleep_until(next_frame), if pending && !media_paused => {
                         pending = false;
+                        if need_recovery_kf.swap(false, Ordering::AcqRel) {
+                            last_native_sent = None;
+                            force = true;
+                            refining = false;
+                        }
                         if codec == CodecId::Hevc && delivery.as_ref().is_some_and(|d| d.h264_requested()) {
                             codec = CodecId::H264;
                             quality = stream_quality(quality, ceiling, codec, source_dims);
                             encoder = EncoderWorker::new(codec, dims.0, dims.1, quality.bitrate_kbps, quality.fps).await?;
-                            dedup.reset();
-                            submitted.clear();
+                            shared_dedup.lock().unwrap().reset();
+                            last_native_sent = None;
                             vrr.reset_for_config(quality.fps);
                             config_changed = true;
                             force = true;
@@ -350,19 +611,24 @@ pub fn spawn_video_loop_with_pause(
                             || delivery
                                 .as_ref()
                                 .is_some_and(|h| h.frame_work_load() > 0.6);
+                        let current_dedup_epoch = shared_dedup.lock().unwrap().epoch;
+                        if current_dedup_epoch != last_native_epoch {
+                            last_native_sent = None;
+                            last_native_epoch = current_dedup_epoch;
+                        }
                         let native = matches!(raw.pixels, CapturedPixels::Native(_)) && native_available;
                         let mut cpu = None;
                         let should_encode = if native {
                             force || refresh_unchanged || last_native_sent != Some((raw.generation, raw.pts_us))
                         } else {
                             let raw = raw.clone();
-                            let previous = std::mem::take(&mut dedup);
-                            let (previous, pixels, changed) = encoder.run(move |_| {
+                            let dedup_ref = shared_dedup.clone();
+                            let must = force || refresh_unchanged;
+                            let (pixels, changed) = encoder.run(move |_| {
                                 let pixels = cpu_pixels(&raw, dims)?;
-                                let changed = previous.should_encode(&pixels, force || refresh_unchanged);
-                                Ok::<_, String>((previous, pixels, changed))
+                                let changed = dedup_ref.lock().unwrap().inner.should_encode(&pixels, must);
+                                Ok::<_, String>((pixels, changed))
                             }).await??;
-                            dedup = previous;
                             cpu = Some(pixels);
                             changed
                         };
@@ -395,16 +661,12 @@ pub fn spawn_video_loop_with_pause(
                             }
                         }).await??;
                         native_available = native_ok;
-                        if let Some(pixels) = pixels { submitted.insert(pts, pixels); }
-                        if submitted.len() > 8 && let Some(oldest) = submitted.keys().copied().min() {
-                            submitted.remove(&oldest);
-                        }
                         let frames = match result {
                             Ok(frames) => frames,
                             Err(e) => {
                                 tracing::warn!(err=%e, "video encode failed; forcing refresh");
-                                dedup.reset();
-                                submitted.clear();
+                                shared_dedup.lock().unwrap().reset();
+                                last_native_sent = None;
                                 force = true;
                                 refining = false;
                                 pending = true;
@@ -421,32 +683,61 @@ pub fn spawn_video_loop_with_pause(
                             health.encoded(encode_started.elapsed(), frame_interval(effective_fps));
                         }
                         encode_us += encode_started.elapsed().as_micros() as u64;
-                        let mut sent = false;
-                        for ef in frames {
-                            frame_id += 1;
-                            let mut flags = if ef.keyframe { removent_proto::video_flags::KEYFRAME } else { 0 };
-                            if ef.keyframe && config_changed {
-                                flags |= removent_proto::video_flags::CONFIG_CHANGED;
-                                config_changed = false;
+
+                        if !frames.is_empty() {
+                            let mut outbound = Vec::with_capacity(frames.len());
+                            let mut has_kf = false;
+                            for ef in frames {
+                                frame_id += 1;
+                                let mut flags = if ef.keyframe { removent_proto::video_flags::KEYFRAME } else { 0 };
+                                if ef.keyframe && config_changed {
+                                    flags |= removent_proto::video_flags::CONFIG_CHANGED;
+                                    config_changed = false;
+                                }
+                                has_kf |= ef.keyframe;
+                                let hdr = removent_proto::VideoFrameHeader {
+                                    frame_id,
+                                    pts_us: ef.pts_us,
+                                    flags,
+                                    codec,
+                                    width: dims.0 as u16,
+                                    height: dims.1 as u16,
+                                    payload_len: annexb_len_of(&ef),
+                                };
+                                let wire = build_video_frame(&hdr, &ef.data);
+                                outbound.push(OutboundFrame {
+                                    hdr,
+                                    wire,
+                                    is_keyframe: ef.keyframe,
+                                });
                             }
-                            let hdr = removent_proto::VideoFrameHeader {
-                                frame_id, pts_us: ef.pts_us, flags, codec,
-                                width: dims.0 as u16, height: dims.1 as u16,
-                                payload_len: annexb_len_of(&ef),
-                            };
-                            let wire = build_video_frame(&hdr, &ef.data);
-                            if let Some(health) = &delivery { health.begin_write(); }
-                            let write_started = std::time::Instant::now();
-                            let result = tokio::time::timeout(Duration::from_secs(10), removent_net::session::write_media(&mut stream, &wire)).await;
-                            write_us += write_started.elapsed().as_micros() as u64;
-                            if let Some(health) = &delivery { health.end_write(); }
-                            if !matches!(result, Ok(Ok(()))) { return Ok::<(), String>(()); }
-                            sent = true;
-                            sent_frames += 1;
-                            mark_submitted_frame_sent(&mut dedup, &mut submitted, ef.pts_us);
-                        }
-                        if sent {
-                            if native { last_native_sent = Some((raw.generation, raw.pts_us)); }
+                            if has_kf {
+                                newer_kf_waiting.store(true, Ordering::Release);
+                            }
+                            // Optimistically commit dedup so the parallel next-frame check
+                            // skips duplicate pixels immediately; the writer resets shared_dedup
+                            // if a real-time datagram drop or GOP reset discards this frame.
+                            let dedup_commit = pixels.map(|px| {
+                                let mut guard = shared_dedup.lock().unwrap();
+                                if guard.epoch == current_dedup_epoch {
+                                    guard.inner.mark_sent_shared(px.clone());
+                                }
+                                (current_dedup_epoch, px)
+                            });
+                            if writer_tx
+                                .send(OutboundBatch {
+                                    frames: outbound,
+                                    dedup_commit,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return Ok::<(), String>(());
+                            }
+                            if native {
+                                last_native_sent = Some((raw.generation, raw.pts_us));
+                                last_native_epoch = current_dedup_epoch;
+                            }
                             failed_encodes = 0;
                             force = false;
                             refresh_unchanged = false;
@@ -455,30 +746,31 @@ pub fn spawn_video_loop_with_pause(
                             last_sent = now_tokio;
                             vrr.on_frame_sent(now_tokio.into_std(), is_refining);
                         } else {
-                            // A quality-limited VT encoder may intentionally
-                            // drop frames. Let adaptation reduce the frame rate;
-                            // retain the cached refresh, with a real time bound.
                             pending = true;
                             if let Some(health) = &delivery { health.encoder_limited(); }
                             if last_sent.elapsed() >= Duration::from_secs(10) {
                                 return Err("encoder produced no frames for ten seconds".into());
                             }
                         }
-                        if codec != CodecId::Av1 { submitted.remove(&pts); }
-                        // Encode/write time consumes this frame's budget. Do not
-                        // add another full interval or accumulate missed deadlines.
                         let now_tokio = tokio::time::Instant::now();
                         let base = if vrr_decision.immediate { now_tokio } else { next_frame };
                         next_frame = next_frame_deadline(base, now_tokio, effective_fps);
                     }
                 }
             }
+            drop(writer_tx);
+            if let Some(mut writer) = writer_handle.take() {
+                let _ = (&mut writer.0).await;
+            }
             Ok::<(), String>(())
         };
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => {},
+            _ = cancel.cancelled() => {
+                abort_guard.abort();
+            },
             result = work => {
+                abort_guard.abort();
                 if let Err(e) = result {
                     tracing::error!(err=%e, "video pipeline failed");
                     if let Some(tx) = fatal_tx {

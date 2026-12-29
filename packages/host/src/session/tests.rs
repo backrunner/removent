@@ -231,7 +231,7 @@ async fn displayed_geometry_orders_with_mouse_input_across_resize() {
 }
 
 async fn video_packet(
-    stream: &mut removent_net::quinn::RecvStream,
+    stream: &mut removent_net::RvpRecvStream,
 ) -> (removent_proto::VideoFrameHeader, Vec<u8>) {
     tokio::time::timeout(Duration::from_secs(3), async {
         let mut header = [0; 27];

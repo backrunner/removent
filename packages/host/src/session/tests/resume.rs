@@ -232,3 +232,55 @@ fn resume_without_recorded_authentication_policy_is_rejected() {
     ));
     invalidate_resume(fingerprint);
 }
+
+#[test]
+fn active_session_never_expires_mid_session_and_unconfirmed_rotations_preserve_prev_token() {
+    let fp = "active-and-two-phase-resume-test";
+    let t1 = [11u8; 16];
+    let t2 = [22u8; 16];
+    let t3 = [33u8; 16];
+    let t4 = [44u8; 16];
+    remember_resume(fp, &t1, &test_ack(), Caps::all(), None);
+    {
+        let mut store = resume_store().lock().unwrap();
+        // Simulate a 2-hour continuous session before a sudden Wi-Fi -> 5G switch.
+        store.get_mut(fp).unwrap().issued_at = now_unix().saturating_sub(7200);
+    }
+    assert!(
+        validate_resume_full(fp, &t1).is_some(),
+        "live session entry must remain valid for zombie preemption regardless of session age"
+    );
+
+    // Rotation 1: client presents t1 -> host issues t2 (unconfirmed).
+    let (_, caps, matched_prev, was_confirmed) = validate_resume_state(fp, &t1).unwrap();
+    assert!(!matched_prev);
+    stage_resume_rotation(fp, &t2, &test_ack(), caps, &t1, matched_prev, was_confirmed);
+
+    // Rotation 2 (mid-handshake drop before client ever confirmed t2!): client
+    // retries with t1 -> t1 must STILL be preserved as prev_token alongside t3!
+    let (_, caps, matched_prev, was_confirmed) = validate_resume_state(fp, &t1).unwrap();
+    assert!(matched_prev && !was_confirmed);
+    stage_resume_rotation(fp, &t3, &test_ack(), caps, &t1, matched_prev, was_confirmed);
+    assert!(
+        validate_resume_state(fp, &t1).is_some(),
+        "unconfirmed mid-handshake drops must not burn client's last confirmed token"
+    );
+
+    // Once t3 IS confirmed by post-handshake session traffic, one final fallback
+    // presentation of t1 retires t1 cleanly per §7.4.
+    confirm_resume(fp);
+    let (_, caps, matched_prev, was_confirmed) = validate_resume_state(fp, &t1).unwrap();
+    assert!(matched_prev && was_confirmed);
+    stage_resume_rotation(fp, &t4, &test_ack(), caps, &t1, matched_prev, was_confirmed);
+    assert!(validate_resume_state(fp, &t1).is_none());
+    assert!(validate_resume_state(fp, &t4).is_some());
+
+    // After session teardown (`refresh_resume`), entry expires once RESUME_WINDOW_SECS passes.
+    refresh_resume(fp);
+    {
+        let mut store = resume_store().lock().unwrap();
+        store.get_mut(fp).unwrap().issued_at = now_unix().saturating_sub(RESUME_WINDOW_SECS + 1);
+    }
+    assert!(validate_resume_state(fp, &t4).is_none());
+    invalidate_resume(fp);
+}

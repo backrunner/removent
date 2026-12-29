@@ -266,13 +266,13 @@ impl EncoderSession {
         }
     }
 
-    /// Cap short-window bursts at 1.5x target bitrate (floored at 128 KiB/s so
-    /// low-bitrate keyframes are never starved). Prevents scene cuts from
-    /// overflowing narrow WAN/relay queues without causing VBR undershoot.
+    /// Cap short-window bursts at 1.5x target bitrate over a 0.5s window (floored
+    /// at 96 KiB per 0.5s so low-bitrate keyframes are never starved). Prevents
+    /// scene cuts from overflowing narrow WAN/relay queues without VBR undershoot.
     pub(super) fn set_data_rate_limits(&self, bitrate_kbps: u32) {
-        let bytes_per_sec = (i64::from(bitrate_kbps) * 125 * 3 / 2).max(128 * 1024);
-        let bytes = apple_cf::cf::CFNumber::from_i64(bytes_per_sec);
-        let window = apple_cf::cf::CFNumber::from_f64(1.0);
+        let bytes_per_window = (i64::from(bitrate_kbps) * 125 * 3 / 4).max(96 * 1024);
+        let bytes = apple_cf::cf::CFNumber::from_i64(bytes_per_window);
+        let window = apple_cf::cf::CFNumber::from_f64(0.5);
         let limits = apple_cf::cf::CFArray::from_values(&[&bytes, &window]);
         let status = unsafe {
             videotoolbox::ffi::VTSessionSetProperty(

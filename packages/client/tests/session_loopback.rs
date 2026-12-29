@@ -49,6 +49,9 @@ mod media;
 #[path = "session_loopback/resume.rs"]
 mod resume;
 
+#[path = "session_loopback/dual_path.rs"]
+mod dual_path;
+
 #[path = "session_loopback/pairing.rs"]
 mod pairing;
 

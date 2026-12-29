@@ -28,7 +28,7 @@ targets:
         RemoventCloudKitEnvironment: "$(REMOVENT_CLOUDKIT_ENVIRONMENT)"
         CFBundleDisplayName: Removent
         CFBundleShortVersionString: "0.2.1"
-        CFBundleVersion: "4"
+        CFBundleVersion: "5"
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true

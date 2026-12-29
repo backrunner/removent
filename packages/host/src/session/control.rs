@@ -1,99 +1,12 @@
 use super::*;
 
-/// Resident processing pump for the control stream: Pong replies, KeyframeRequest
-/// forwarding (rate-limited), StatsReport → adaptation controller → QualityControl delivery.
-pub struct ControlPumpDeps {
-    pub automation: Option<removent_automation::Executor>,
-    pub conn: RvpConnection,
-    /// Keyframe injection endpoint for the video loop (None when there is no video loop).
-    pub kf_tx: Option<mpsc::Sender<()>>,
-    pub controller: Option<std::sync::Arc<std::sync::Mutex<AdaptationController>>>,
-    pub window_ms: u64,
-    pub input: Option<Arc<dyn InputSink>>,
-    pub local_clip: Option<Arc<dyn TextClipboard>>,
-    pub quality_tx: Option<tokio::sync::watch::Sender<QualityState>>,
-    /// Peer's negotiated capability set: without input/clipboard, the corresponding
-    /// messages are ignored.
-    pub caps: Caps,
-    /// Session-level clipboard state (shares the suppress singleton with the poller to
-    /// prevent echo loops).
-    pub clip_state: Option<Arc<ClipSyncState>>,
-    /// Session-level stop token: cancelled when the pump exits, bringing down the media loops.
-    pub cancel: CancellationToken,
-    /// Peer fingerprint hex: on pump exit (= session end) the resume token's
-    /// validity window is re-anchored to this moment (protocol.md §7.3).
-    pub peer_fp: Option<String>,
-    /// Actual write progress, stalls and QUIC loss sampled by the controller.
-    pub delivery: Option<Arc<crate::delivery::DeliveryHealth>>,
-}
+mod types;
 
-/// Minimum interval between KeyframeRequests (protocol.md §7.1).
-pub(super) const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(500);
-
-/// Per-session input injection rate limit (events/second, burst = 1s worth).
-pub(super) const INPUT_RATE_LIMIT_PER_SEC: f64 = 600.0;
-
-/// Simple token bucket for rate limiting high-frequency input events.
-pub struct TokenBucket {
-    pub(super) tokens: f64,
-    pub(super) capacity: f64,
-    pub(super) refill_per_sec: f64,
-    pub(super) last: std::time::Instant,
-}
-
-impl TokenBucket {
-    pub fn new(rate_per_sec: f64) -> Self {
-        Self {
-            tokens: rate_per_sec,
-            capacity: rate_per_sec,
-            refill_per_sec: rate_per_sec,
-            last: std::time::Instant::now(),
-        }
-    }
-
-    pub fn try_take(&mut self) -> bool {
-        self.try_take_at(std::time::Instant::now())
-    }
-
-    pub(super) fn try_take_at(&mut self, now: std::time::Instant) -> bool {
-        let elapsed = now.duration_since(self.last).as_secs_f64();
-        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
-        self.last = now;
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-pub(super) fn sample_elapsed_ms(last: &mut std::time::Instant) -> u64 {
-    let now = std::time::Instant::now();
-    let elapsed = now.duration_since(*last).as_millis().min(u64::MAX as u128) as u64;
-    *last = now;
-    elapsed
-}
-
-/// Input cleanup must also run when the owning service aborts this task.
-pub(super) struct ControlCleanup {
-    pub(super) tracker: crate::input_sink::InputReleaseTracker,
-    pub(super) input: Option<Arc<dyn InputSink>>,
-    pub(super) cancel: CancellationToken,
-    pub(super) peer_fp: Option<String>,
-}
-
-impl Drop for ControlCleanup {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-        if let Some(input) = &self.input {
-            self.tracker.release_all(input.as_ref());
-        }
-        if let Some(fp) = &self.peer_fp {
-            refresh_resume(fp);
-        }
-    }
-}
+use types::{AbortTask, begin_manual, valid_capture_geometry};
+pub(crate) use types::{
+    ControlCleanup, INPUT_RATE_LIMIT_PER_SEC, KEYFRAME_MIN_INTERVAL, sample_elapsed_ms,
+};
+pub use types::{ControlPumpDeps, TokenBucket};
 
 /// Control pump: inbound handling (Pong/keyframe/stats adaptation/input
 /// injection/clipboard application) plus outbound command forwarding. The only task
@@ -243,9 +156,6 @@ pub fn spawn_control_pump_with_pause(
                                         tracing::warn!("mouse event from client without input cap, ignored");
                                         continue;
                                     }
-                                    // Release events bypass the rate limiter: dropping
-                                    // a button-up would leave the button stuck on the
-                                    // host until session teardown.
                                     let bypass = matches!(
                                         kind,
                                         MouseKind::LeftUp | MouseKind::RightUp | MouseKind::MiddleUp
@@ -282,8 +192,6 @@ pub fn spawn_control_pump_with_pause(
                                         tracing::warn!("key event from client without input cap, ignored");
                                         continue;
                                     }
-                                    // Key releases and modifier state changes bypass
-                                    // the rate limiter (stuck keys otherwise).
                                     let bypass = matches!(kind, KeyKind::Up | KeyKind::FlagsChanged);
                                     if !bypass && !transition_bucket.try_take() {
                                         tracing::warn!("input transition rate limit exceeded, closing session");
@@ -307,8 +215,6 @@ pub fn spawn_control_pump_with_pause(
                                         tracing::warn!("scroll event from client without input cap, ignored");
                                         continue;
                                     }
-                                    // Scroll-end phases bypass the rate limiter so a
-                                    // gesture never lingers in "scrolling" state.
                                     if phase != ScrollPhase::Ended && !input_bucket.try_take() {
                                         tracing::warn!("input rate limit exceeded, dropping scroll event");
                                         continue;
@@ -435,9 +341,6 @@ pub fn spawn_control_pump_with_pause(
                                 ControlMsg::ClipboardSync { seq, format, data } => {
                                     if !deps.caps.clipboard {
                                         tracing::warn!("clipboard sync from client without clipboard cap, ignored");
-                                        // Ack receipt even when this peer did not negotiate
-                                        // clipboard application; otherwise a sender waiting
-                                        // for confirmation can stall indefinitely.
                                         if writer.enqueue(ControlMsg::ClipboardAck { seq }).is_err() {
                                             break;
                                         }
@@ -445,8 +348,6 @@ pub fn spawn_control_pump_with_pause(
                                     }
                                     if format == removent_proto::ClipFormat::TextUtf8
                                         && let Some(clip) = deps.local_clip.as_ref() {
-                                        // Shares the suppress singleton with the poller: after writing remote
-                                        // content, the poller skips echoing it back.
                                         let state = deps
                                             .clip_state
                                             .as_ref()
@@ -458,13 +359,9 @@ pub fn spawn_control_pump_with_pause(
                                             &data,
                                         ) {
                                             tracing::warn!(err=%e, "clipboard apply failed");
-                                            // Do not acknowledge a failed text write then let
-                                            // the controller paste the host's previous text.
                                             break;
                                         }
                                     }
-                                    // Receipt is acknowledged independently of whether a local
-                                    // clipboard implementation exists.
                                     if writer.enqueue(ControlMsg::ClipboardAck { seq }).is_err() {
                                         break;
                                     }
@@ -530,7 +427,6 @@ pub fn spawn_control_pump_with_pause(
                     maybe_cmd = cmd_rx.recv(), if writer.accepts_commands() => {
                         match maybe_cmd {
                             Some(msg @ ControlMsg::SessionEnd { .. }) => {
-                                // Outbound SessionEnd must actually reach the peer before we exit.
                                 if writer.enqueue(msg).is_err() { break; }
                             }
                             None => break,
@@ -625,8 +521,6 @@ pub fn spawn_control_pump_with_pause(
                 }
             }
         };
-        // A send can block on QUIC flow control even while keepalives succeed.
-        // Cancel the entire operation, including an in-progress sink.send.
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {},
@@ -634,45 +528,4 @@ pub fn spawn_control_pump_with_pause(
         }
         drop(cleanup);
     })
-}
-
-struct AbortTask(tokio::task::JoinHandle<()>);
-impl Drop for AbortTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-async fn begin_manual(
-    automation: &Option<removent_automation::Executor>,
-    held: bool,
-) -> Result<Option<removent_automation::ManualInput>, ()> {
-    match automation {
-        Some(executor) => executor.manual_input(held).await.map(Some).map_err(|_| {
-            tracing::warn!("native action did not stop for manual takeover; closing session");
-        }),
-        None => Ok(None),
-    }
-}
-
-fn valid_capture_geometry(width: u32, height: u32) -> bool {
-    width >= 2
-        && height >= 2
-        && width.max(height) <= MAX_CAPTURE_W
-        && width.min(height) <= MAX_CAPTURE_H
-}
-
-#[cfg(test)]
-mod geometry_tests {
-    use super::valid_capture_geometry;
-
-    #[test]
-    fn frame_geometry_accepts_portrait_and_landscape_and_rejects_oversized() {
-        assert!(valid_capture_geometry(1440, 3200));
-        assert!(valid_capture_geometry(2160, 3840));
-        assert!(valid_capture_geometry(3840, 2160));
-        assert!(!valid_capture_geometry(1, 1000));
-        assert!(!valid_capture_geometry(3000, 3000));
-        assert!(!valid_capture_geometry(1080, 4096));
-    }
 }

@@ -1,5 +1,5 @@
-Save a computer, find it by name or address, then enter the same address and account in Add connection. Turn on “Save on connect” and tap Connect. Choose “Connect once” and check that the saved name and settings stay the same. If a connection fails, choose “Edit connection” and correct the address or port.
+Connect to a Removent 0.2.5 host over Wi-Fi, 5G cellular, or a private relay. Check text sharpness on static desktops, smooth scrolling and pointer motion during active gestures, fast reconnection after switching networks or resuming from background, and automatic connection fallback on networks that restrict UDP or QUIC traffic.
 
-During a session, hide and show the controls, switch between direct touch and trackpad, and rotate the device with the keyboard open. On iPad, try dismissing a sign-in form by tapping outside it.
+During a session, hide and show the controls, switch between direct touch and trackpad, and rotate the device with the keyboard open.
 
-Please include your device, OS version, protocol and steps to reproduce any issue. Leave out credentials and private screen content.
+Please include your device, OS version, network type, protocol and steps to reproduce any issue. Leave out credentials and private screen content.

@@ -1,5 +1,12 @@
 use super::*;
 
+mod dial;
+
+pub(super) use dial::expect_msg;
+use dial::{
+    dial_rvp_dual_path, dial_single_quic, is_transient_handshake_error, probe_local_codec_features,
+};
+
 /// Default negotiation wait timeout.
 pub(super) const NEGOTIATE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Known-peer admission prompt wait budget (30s host prompt + 15s margin).
@@ -10,255 +17,6 @@ pub(super) const ADMISSION_TIMEOUT: Duration = Duration::from_secs(360);
 /// Bounded window for idempotent pre-authentication handshake retries on flaky links.
 const TRANSIENT_RETRY_WINDOW: Duration = Duration::from_secs(10);
 const TRANSIENT_RETRY_DELAYS_MS: [u64; 2] = [150, 400];
-/// Stagger delay before launching native TLS 1.3 TCP concurrently when QUIC UDP
-/// has not completed its handshake (cross-protocol Happy Eyeballs).
-const DIRECT_TCP_FALLBACK_STAGGER: Duration = Duration::from_millis(350);
-
-fn is_definitive_tls_reject(err: &removent_net::NetError) -> bool {
-    match err {
-        removent_net::NetError::Tls(msg) => {
-            msg != "timed out" && msg != "Certificate connection timed out"
-        }
-        removent_net::NetError::Quinn(removent_net::quinn::ConnectionError::TransportError(te)) => {
-            u64::from(te.code) & 0xff00 == 0x0100
-        }
-        _ => false,
-    }
-}
-
-async fn dial_rvp_dual_path(
-    candidates: &[SocketAddr],
-    identity: &DeviceIdentity,
-    pin: removent_net::PinState,
-    allow_tcp_fallback: bool,
-    prefer_tcp: bool,
-) -> Result<(RvpConnection, SocketAddr), removent_net::NetError> {
-    let mk_ep = |target: SocketAddr, pin_override: removent_net::PinState| {
-        let bind: SocketAddr = if target.is_ipv6() {
-            "[::]:0".parse().unwrap()
-        } else {
-            "0.0.0.0:0".parse().unwrap()
-        };
-        removent_net::make_client_endpoint(bind, identity, pin_override).map(|(ep, _)| ep)
-    };
-
-    if !allow_tcp_fallback {
-        let (_ep, qconn, addr) = removent_net::dial_quic_happy_eyeballs(
-            candidates,
-            "removent",
-            Duration::from_secs(10),
-            |target| mk_ep(target, pin.clone()),
-        )
-        .await?;
-        return Ok((RvpConnection::new(qconn), addr));
-    }
-
-    if prefer_tcp {
-        let tcp_fut = removent_net::connect_tcp_rvp(
-            candidates,
-            "removent",
-            identity,
-            pin.clone(),
-            Duration::from_secs(10),
-        );
-        tokio::pin!(tcp_fut);
-        match tokio::time::timeout(DIRECT_TCP_FALLBACK_STAGGER, &mut tcp_fut).await {
-            Ok(Ok(winner)) => return Ok(winner),
-            Ok(Err(e)) if is_definitive_tls_reject(&e) => return Err(e),
-            Ok(Err(tcp_err)) => {
-                return removent_net::dial_quic_happy_eyeballs(
-                    candidates,
-                    "removent",
-                    Duration::from_secs(10),
-                    |target| mk_ep(target, pin.clone()),
-                )
-                .await
-                .map(|(_ep, q, addr)| (RvpConnection::new(q), addr))
-                .map_err(|_| tcp_err);
-            }
-            Err(_stagger) => {
-                let quic_fut = async {
-                    let (_ep, q, addr) = removent_net::dial_quic_happy_eyeballs(
-                        candidates,
-                        "removent",
-                        Duration::from_secs(10),
-                        |target| mk_ep(target, pin.clone()),
-                    )
-                    .await?;
-                    Ok::<_, removent_net::NetError>((RvpConnection::new(q), addr))
-                };
-                tokio::pin!(quic_fut);
-                let mut tcp_done = false;
-                let mut quic_done = false;
-                let mut saved_err: Option<removent_net::NetError> = None;
-                loop {
-                    tokio::select! {
-                        biased;
-                        res = &mut tcp_fut, if !tcp_done => {
-                            tcp_done = true;
-                            match res {
-                                Ok(w) => return Ok(w),
-                                Err(e) if is_definitive_tls_reject(&e) => return Err(e),
-                                Err(e) => {
-                                    if quic_done { return Err(saved_err.unwrap_or(e)); }
-                                    saved_err = Some(e);
-                                }
-                            }
-                        }
-                        res = &mut quic_fut, if !quic_done => {
-                            quic_done = true;
-                            match res {
-                                Ok(w) => return Ok(w),
-                                Err(e) if is_definitive_tls_reject(&e) => return Err(e),
-                                Err(e) => {
-                                    if tcp_done { return Err(saved_err.unwrap_or(e)); }
-                                    saved_err = Some(e);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Default staggered race: launch QUIC at t=0ms; only start native TLS-1.3 TCP
-    // if QUIC has not completed handshake within 350ms or fails at the UDP transport layer.
-    let quic_fut = async {
-        let (_ep, q, addr) = removent_net::dial_quic_happy_eyeballs(
-            candidates,
-            "removent",
-            Duration::from_secs(10),
-            |target| mk_ep(target, pin.clone()),
-        )
-        .await?;
-        Ok::<_, removent_net::NetError>((RvpConnection::new(q), addr))
-    };
-    tokio::pin!(quic_fut);
-
-    match tokio::time::timeout(DIRECT_TCP_FALLBACK_STAGGER, &mut quic_fut).await {
-        Ok(Ok(winner)) => return Ok(winner),
-        Ok(Err(e)) if is_definitive_tls_reject(&e) => return Err(e),
-        Ok(Err(quic_err)) => {
-            return removent_net::connect_tcp_rvp(
-                candidates,
-                "removent",
-                identity,
-                pin.clone(),
-                Duration::from_secs(10),
-            )
-            .await
-            .map_err(|_| quic_err);
-        }
-        Err(_stagger) => {}
-    }
-
-    let tcp_fut = removent_net::connect_tcp_rvp(
-        candidates,
-        "removent",
-        identity,
-        pin.clone(),
-        Duration::from_secs(10),
-    );
-    tokio::pin!(tcp_fut);
-    let mut quic_done = false;
-    let mut tcp_done = false;
-    let mut quic_err_saved: Option<removent_net::NetError> = None;
-
-    loop {
-        tokio::select! {
-            biased;
-            q_res = &mut quic_fut, if !quic_done => {
-                quic_done = true;
-                match q_res {
-                    Ok(winner) => return Ok(winner),
-                    Err(e) if is_definitive_tls_reject(&e) => return Err(e),
-                    Err(e) => {
-                        if tcp_done {
-                            return Err(e);
-                        }
-                        quic_err_saved = Some(e);
-                    }
-                }
-            }
-            t_res = &mut tcp_fut, if !tcp_done => {
-                tcp_done = true;
-                match t_res {
-                    Ok(winner) => {
-                        tracing::info!(
-                            addr = %winner.1,
-                            "QUIC UDP stalled past 350ms; established session over native TLS 1.3 TCP fallback"
-                        );
-                        return Ok(winner);
-                    }
-                    Err(e) if is_definitive_tls_reject(&e) => return Err(e),
-                    Err(tcp_err) => {
-                        if quic_done {
-                            return Err(quic_err_saved.unwrap_or(tcp_err));
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn is_transient_handshake_error(err: &ConnectError) -> bool {
-    match err {
-        ConnectError::Net(net_err) => match net_err {
-            removent_net::NetError::Timeout | removent_net::NetError::Io(_) => true,
-            removent_net::NetError::Quinn(qe) => match qe {
-                removent_net::quinn::ConnectionError::TimedOut
-                | removent_net::quinn::ConnectionError::Reset
-                | removent_net::quinn::ConnectionError::LocallyClosed
-                | removent_net::quinn::ConnectionError::CidsExhausted => true,
-                // TLS crypto alerts occupy QUIC transport error codes 0x0100..=0x01ff:
-                // never retry a certificate/TLS rejection.
-                removent_net::quinn::ConnectionError::TransportError(te) => {
-                    u64::from(te.code) & 0xff00 != 0x0100
-                }
-                removent_net::quinn::ConnectionError::ApplicationClosed(_)
-                | removent_net::quinn::ConnectionError::VersionMismatch
-                | removent_net::quinn::ConnectionError::ConnectionClosed(_) => false,
-            },
-            removent_net::NetError::Tls(_)
-            | removent_net::NetError::Handshake(_)
-            | removent_net::NetError::Framing(_)
-            | removent_net::NetError::VersionMismatch { .. }
-            | removent_net::NetError::Discovery(_)
-            | removent_net::NetError::Pairing(_)
-            | removent_net::NetError::Rejected(_)
-            | removent_net::NetError::Endpoint(_) => false,
-        },
-        ConnectError::Timeout("NegotiateOffer" | "final NegotiateReply") => true,
-        ConnectError::Timeout(_) | ConnectError::Rejected(_) | ConnectError::Pairing(_) => false,
-    }
-}
-
-pub(super) async fn expect_msg(
-    source: &mut ControlSource,
-    what: &'static str,
-    timeout: Duration,
-    pred: impl Fn(&ControlMsg) -> bool + Copy,
-) -> Result<ControlMsg, ConnectError> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let item = tokio::time::timeout_at(deadline, source.next())
-            .await
-            .map_err(|_| ConnectError::Timeout(what))?
-            .transpose()
-            .map_err(ConnectError::Net)?
-            .ok_or(ConnectError::Timeout(what))?;
-        if let ControlItem::Msg(m) = item {
-            if let ControlMsg::Error { code, .. } = *m {
-                return Err(ConnectError::Rejected(code.message().into()));
-            }
-            if pred(&m) {
-                return Ok(*m);
-            }
-        }
-    }
-}
 
 /// Establish a full session. When `resume_token` is Some, takes the quick-resume path
 /// (no PIN input needed) — but only if the host explicitly accepted the token;
@@ -347,8 +105,6 @@ pub async fn connect_session_dual_path(
         removent_net::make_client_endpoint(bind, identity, pin_override).map(|(ep, _)| ep)
     };
 
-    // Complete first-use certificate confirmation at most once before entering
-    // the idempotent handshake retry loop so the user is never prompted twice.
     let mut effective_prefer_tcp = prefer_tcp;
     let mut initial_confirmed: Option<(RvpConnection, SocketAddr)> = None;
     let mut confirmed_fp: Option<[u8; 32]> = None;
@@ -446,8 +202,6 @@ pub async fn connect_session_dual_path(
                     && Instant::now() < retry_deadline
                 {
                     if allow_tcp_fallback && was_quic {
-                        // QUIC completed TLS but stalled/dropped during RVP negotiation
-                        // (e.g. ISP policing multi-packet UDP bursts): prefer TCP on retry.
                         effective_prefer_tcp = true;
                     }
                     let delay = Duration::from_millis(TRANSIENT_RETRY_DELAYS_MS[attempt_idx]);
@@ -456,52 +210,6 @@ pub async fn connect_session_dual_path(
                     continue;
                 }
                 return Err(err);
-            }
-        }
-    }
-}
-
-async fn probe_local_codec_features() -> u64 {
-    #[cfg(windows)]
-    {
-        use removent_proto::feature_bits::{H264_ONLY, HEVC_WITH_FALLBACK};
-        let hevc_probe =
-            tokio::task::spawn_blocking(|| removent_media_codec::hevc_hardware_support().0);
-        let hevc = matches!(
-            tokio::time::timeout(Duration::from_secs(2), hevc_probe).await,
-            Ok(Ok(true))
-        );
-        H264_ONLY | if hevc { HEVC_WITH_FALLBACK } else { 0 }
-    }
-    #[cfg(not(windows))]
-    {
-        if cfg!(target_vendor = "apple") || removent_media_codec::hevc_hardware_support().0 {
-            0
-        } else {
-            removent_proto::feature_bits::H264_ONLY
-        }
-    }
-}
-
-async fn dial_single_quic(
-    ep: &removent_net::quinn::Endpoint,
-    addr: SocketAddr,
-) -> Result<RvpConnection, ConnectError> {
-    let mut attempt = 0;
-    loop {
-        match ep.connect(addr, "removent") {
-            Ok(connecting) => {
-                let qconn = connecting
-                    .await
-                    .map_err(|e| ConnectError::Rejected(format!("quinn: {e}")))?;
-                return Ok(removent_net::RvpConnection::new(qconn));
-            }
-            Err(e) => {
-                attempt += 1;
-                if attempt > 50 {
-                    return Err(ConnectError::Rejected(format!("connect: {e}")));
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
     }
@@ -522,8 +230,6 @@ pub async fn connect_session_with_confirmation(
     let hevc_probe =
         tokio::task::spawn_blocking(|| removent_media_codec::hevc_hardware_support().0);
 
-    // Complete first-use certificate confirmation at most once before entering
-    // the idempotent handshake retry loop so the user is never prompted twice.
     let mut initial_conn = if let Some(confirmation) = confirmation {
         Some((
             RvpConnection::new(
@@ -624,9 +330,6 @@ async fn negotiate_on_connection(
         .connect_handshake(HandshakeClient {
             magic: removent_proto::MAGIC,
             proto_version: removent_proto::PROTO_VERSION,
-            // Honest declaration: file-transfer/two-way-audio are both unimplemented.
-            // FAST_START encodes initial VideoQuality inline so trusted/resuming hosts
-            // can admit, negotiate, and send the first keyframe in 1 single RTT.
             feature_bits: codec_features
                 | removent_proto::feature_bits::SOFTWARE_AV1
                 | removent_proto::feature_bits::AUTH_METHODS
@@ -657,16 +360,11 @@ async fn negotiate_on_connection(
         .await?;
 
     let fast_start = server_ack.feature_bits & removent_proto::feature_bits::FAST_START != 0;
-    // The quick-resume fast path is taken only when the host explicitly accepted
-    // the token; a rejected/expired token falls back to full negotiation below.
     let resume_accepted = cfg.pairing_code.is_none()
         && resume_token.is_some()
         && server_ack.resume_accepted == Some(true);
     let needs_pairing = !resume_accepted && (!server_ack.peer_known || cfg.pairing_code.is_some());
 
-    // First connect: start the pairing-initiator task concurrently (the host accepts
-    // when needed) — but only when the host does not know us yet; a trusted peer
-    // never pairs, so the user is never asked for a PIN (no popup flash).
     let mut pairing_rx: Option<oneshot::Receiver<Result<(), String>>> = None;
     let mut pairing_task: Option<AbortOnDrop> = None;
     if needs_pairing {
@@ -697,11 +395,6 @@ async fn negotiate_on_connection(
         pairing_task = Some(AbortOnDrop(handle));
     }
 
-    // Legacy hosts without FAST_START expect VideoPreferences + SessionRequest in a
-    // second flight; FAST_START hosts already received both in HandshakeClient.
-    // Ignore BrokenPipe on send if an older Busy-rejecting host already sent
-    // SessionReject and closed its receive half: reading `source` below will
-    // surface the authoritative SessionReject verdict instead of a write error.
     if !fast_start {
         if server_ack.feature_bits & removent_proto::feature_bits::DYNAMIC_VIDEO != 0
             && let Err(e) = sink
@@ -783,9 +476,6 @@ async fn negotiate_on_connection(
         }
         ControlMsg::SessionAccept if resume_accepted => {
             if fast_start {
-                // On FAST_START, NegotiateReply with the rotated resume_token was
-                // coalesced in the exact same packet as HandshakeServer + SessionAccept,
-                // so read it synchronously to populate the fresh token immediately.
                 let final_ack = expect_msg(
                     &mut source,
                     "final NegotiateReply",
@@ -835,8 +525,6 @@ async fn negotiate_on_connection(
         _ => unreachable!(),
     }
 
-    // SessionAccept is not proof of authentication. Whenever pairing started,
-    // require its cryptographic confirmation before accepting media or input.
     if let Some(rx) = pairing_rx.take() {
         tokio::time::timeout(Duration::from_secs(15), rx)
             .await

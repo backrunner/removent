@@ -14,21 +14,26 @@ REMOTE_SHA=$(git ls-remote --tags origin "refs/tags/$TAG^{}" "refs/tags/$TAG" | 
 test "$REMOTE_SHA" = "$(git rev-parse HEAD)" || { echo 'error: push the matching tag before publishing' >&2; exit 1; }
 RELEASE_TAG="$TAG" python3 scripts/release/verify_release.py
 python3 scripts/release/verify_portable.py
-RELAY_ASSETS=()
-if [ "$RELEASE_INCLUDE_RELAY" = "1" ]; then
-    python3 scripts/release/package_relay.py --version "$SEMVER_TAG" --verify
-    python3 scripts/release/gen_relay_updates.py --version "$VERSION" --release-tag "$TAG" --key "${UPDATE_SIGNING_KEY_FILE:-$HOME/.config/removent/update-signing-key.pem}"
-    for RELAY_PLATFORM in linux-x86_64 linux-aarch64 macos-universal; do
-        RELAY_ASSET="dist/relay/removent-relay-${SEMVER_TAG}-${RELAY_PLATFORM}.tar.gz"
-        RELAY_ASSETS+=("$RELAY_ASSET" "$RELAY_ASSET.sha256" "dist/relay/relay-latest-${RELAY_PLATFORM}.json")
-    done
-fi
-PORTABLE_ASSETS=(
+# Bash 3.2 treats a declared but empty array as unset under nounset.
+# Start with the desktop assets shared by both release modes.
+ASSETS=(
+    "dist/Removent-${VERSION}-macos-arm64.dmg"
+    "dist/Removent-${VERSION}-macos-arm64.zip"
+    dist/latest.json
+    dist/SHA256SUMS
     dist/portable/Removent-windows-x86_64.zip
     dist/portable/Removent-windows-x86_64.zip.sha256
     dist/portable/Removent-linux-x86_64.tar.gz
     dist/portable/Removent-linux-x86_64.tar.gz.sha256
 )
+if [ "$RELEASE_INCLUDE_RELAY" = "1" ]; then
+    python3 scripts/release/package_relay.py --version "$SEMVER_TAG" --verify
+    python3 scripts/release/gen_relay_updates.py --version "$VERSION" --release-tag "$TAG" --key "${UPDATE_SIGNING_KEY_FILE:-$HOME/.config/removent/update-signing-key.pem}"
+    for RELAY_PLATFORM in linux-x86_64 linux-aarch64 macos-universal; do
+        RELAY_ASSET="dist/relay/removent-relay-${SEMVER_TAG}-${RELAY_PLATFORM}.tar.gz"
+        ASSETS+=("$RELAY_ASSET" "$RELAY_ASSET.sha256" "dist/relay/relay-latest-${RELAY_PLATFORM}.json")
+    done
+fi
 NOTES_FILE="docs/releases/${TAG}.md"
 if [ ! -f "$NOTES_FILE" ]; then
     NOTES_FILE="docs/releases/${SEMVER_TAG}.md"
@@ -40,10 +45,6 @@ elif [[ "$TAG" == "$SEMVER_TAG" && "$RELEASE_INCLUDE_RELAY" == "1" ]]; then
     RELEASE_FLAGS=(--latest)
 fi
 gh release create "$TAG" --repo backrunner/removent \
-    "dist/Removent-${VERSION}-macos-arm64.dmg" \
-    "dist/Removent-${VERSION}-macos-arm64.zip" \
-    dist/latest.json dist/SHA256SUMS \
-    "${RELAY_ASSETS[@]}" \
-    "${PORTABLE_ASSETS[@]}" \
+    "${ASSETS[@]}" \
     --verify-tag --title "Removent $TAG" \
     --notes-file "$NOTES_FILE" "${RELEASE_FLAGS[@]}"

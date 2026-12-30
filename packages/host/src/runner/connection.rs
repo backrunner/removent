@@ -214,7 +214,7 @@ pub(super) async fn run_connection(
     let mut delivery = crate::delivery::DeliveryHealth::new(conn.clone());
     delivery.allow_fallback = established.allow_hevc_fallback
         && established.ack.video.codec == removent_proto::CodecId::Hevc;
-    delivery.video_datagram = established.video_datagram;
+    delivery.configure_media(established.media_features);
     let delivery = Arc::new(delivery);
 
     // Control pump: input injection / clipboard application / adaptive delivery

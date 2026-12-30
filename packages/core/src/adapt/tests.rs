@@ -574,3 +574,161 @@ fn fast_two_phase_ramp_and_guided_multi_step_downshift_converge_rapidly() {
         c.state().bitrate_kbps
     );
 }
+
+#[test]
+fn isolated_loss_requires_actual_delivery_and_no_queue_growth() {
+    let run = |loss_pct, recv_kbps, measured_downstream, queue_delay_ms, queue_congested| {
+        let mut c = AdaptationController::with_video_quality(
+            8000,
+            60,
+            removent_proto::VideoQuality::Standard,
+            1920,
+            1080,
+        );
+        for _ in 0..24 {
+            c.on_delivery_context(
+                &Sample {
+                    loss_pct,
+                    recv_kbps,
+                    ..good()
+                },
+                250,
+                DeliveryContext {
+                    measured_downstream,
+                    queue_delay_ms,
+                    queue_congested,
+                    ..Default::default()
+                },
+            );
+        }
+        c.state().bitrate_kbps
+    };
+    assert_eq!(run(3., 7800, true, 4., false), 8000);
+    assert!(run(3., 0, true, 4., false) < 8000);
+    assert!(run(3., 7800, false, 4., false) < 8000);
+    assert!(run(3., 7800, true, 35., false) < 8000);
+    assert!(run(0., 7800, true, 4., true) < 8000);
+    assert!(run(10., 7800, true, 4., false) < 8000);
+}
+
+#[test]
+fn a_sustained_downstream_deficit_can_cut_before_socket_backpressure() {
+    let mut c = AdaptationController::new(12000, 30, QualityPreset::Auto);
+    let ctx = DeliveryContext {
+        measured_downstream: true,
+        transport_kbps: 2000,
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        c.on_delivery_context(
+            &Sample {
+                loss_pct: 25.,
+                ..good()
+            },
+            250,
+            ctx,
+        );
+    }
+    assert_eq!(c.state().bitrate_kbps, 12000);
+    c.on_delivery_context(
+        &Sample {
+            loss_pct: 25.,
+            ..good()
+        },
+        250,
+        ctx,
+    );
+    assert_eq!(c.state().bitrate_kbps, 3000);
+}
+
+#[test]
+fn recovery_does_not_double_past_a_recently_measured_bottleneck() {
+    let mut c = AdaptationController::new(12000, 30, QualityPreset::Auto);
+    for _ in 0..2 {
+        c.on_delivery_context(
+            &Sample {
+                loss_pct: 60.,
+                ..good()
+            },
+            250,
+            DeliveryContext {
+                measured_downstream: true,
+                transport_kbps: 2000,
+                ..Default::default()
+            },
+        );
+    }
+    assert_eq!(c.state().bitrate_kbps, 1600);
+    let recover = DeliveryContext {
+        recovery_kbps: 2000,
+        cwnd_kbps: 50000,
+        ..Default::default()
+    };
+    for _ in 0..12 {
+        c.on_delivery_context(
+            &Sample {
+                recv_kbps: 1600,
+                ..good()
+            },
+            250,
+            recover,
+        );
+    }
+    assert_eq!(c.state().bitrate_kbps, 1640);
+    for _ in 0..120 {
+        c.on_delivery_context(
+            &Sample {
+                recv_kbps: 1640,
+                ..good()
+            },
+            250,
+            recover,
+        );
+    }
+    assert_eq!(c.state().bitrate_kbps, 1640);
+    for _ in 0..12 {
+        c.on_delivery_context(
+            &Sample {
+                recv_kbps: 1600,
+                ..good()
+            },
+            250,
+            DeliveryContext {
+                recovery_kbps: 20000,
+                ..recover
+            },
+        );
+    }
+    assert!(c.state().bitrate_kbps > 3000);
+}
+
+#[test]
+fn abrupt_drop_requires_a_confirmed_deficit_and_queueing() {
+    let run = |ack_deficit, measured_downstream, queue_delay_ms, transport_kbps| {
+        let mut c = AdaptationController::new(12000, 30, QualityPreset::Auto);
+        for _ in 0..4 {
+            c.on_delivery_context(&good(), 250, DeliveryContext::default());
+        }
+        c.on_delivery_context(
+            &Sample {
+                loss_pct: 9.,
+                ..good()
+            },
+            250,
+            DeliveryContext {
+                ack_deficit,
+                measured_downstream,
+                queue_delay_ms,
+                transport_kbps,
+                ..Default::default()
+            },
+        );
+        c.state().bitrate_kbps
+    };
+    assert_eq!(run(true, true, 25., 2000), 1600);
+    assert_eq!(run(true, false, 25., 2000), 12000);
+    assert_eq!(run(true, true, 5., 2000), 12000);
+    assert_eq!(run(true, true, 25., 0), 12000);
+    assert_eq!(run(true, true, 25., 8000), 12000);
+    assert_eq!(run(false, true, 25., 2000), 12000);
+}

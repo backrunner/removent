@@ -472,9 +472,13 @@ async fn fec_datagram_video_recovers_and_decodes_across_lossy_network_and_resize
             established.video_datagram,
             "modern host and client must negotiate VIDEO_DATAGRAM"
         );
+        assert_eq!(
+            established.media_features,
+            removent_proto::feature_bits::INTERACTIVE_TRANSPORT
+        );
 
         let mut delivery = removent_host::delivery::DeliveryHealth::new(conn.clone());
-        delivery.video_datagram = established.video_datagram;
+        delivery.configure_media(established.media_features);
         let delivery = Arc::new(delivery);
 
         let deps = removent_host::ControlPumpDeps {

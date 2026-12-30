@@ -27,6 +27,9 @@ pub(super) fn build_session(
             && host_features & removent_proto::feature_bits::HEVC_WITH_FALLBACK != 0,
         supports_network_hint: host_features & removent_proto::feature_bits::NETWORK_HINT != 0,
         video_datagram: host_features & removent_proto::feature_bits::VIDEO_DATAGRAM != 0,
+        video_delivery: host_features & removent_proto::feature_bits::VIDEO_DELIVERY != 0,
+        video_repair: !conn.is_tcp()
+            && host_features & removent_proto::feature_bits::VIDEO_REPAIR != 0,
         ..Default::default()
     }));
 
@@ -139,6 +142,9 @@ pub(super) fn build_session(
         let _cleanup = cleanup;
         let mut writer =
             removent_net::control_writer::ControlWriter::with_clipboard(sink, clipboard_tx);
+        if host_features & removent_proto::feature_bits::INPUT_COPY != 0 && cfg.caps.input {
+            writer.enable_input_copies(pump_conn.clone());
+        }
         let fallback_clip_state = ClipSyncState::new(&removent_core::MemoryClipboard::default());
         // Zero-protocol-noise transport liveness & ISP UDP QoS watchdog:
         // 1. Silent UDP blackhole: if >=3 outbound QUIC datagrams go completely unanswered

@@ -370,6 +370,26 @@ pub enum ControlMsg {
     },
     /// Request a one-way HEVC to H.264 switch at the next keyframe.
     RequestH264,
+    /// Client to host, only with VIDEO_DATAGRAM and VIDEO_DELIVERY.
+    VideoDelivery(VideoDelivery),
+    /// Client to host. Bit i requests data shard i. Never requests parity.
+    VideoRepair {
+        frame_id: u64,
+        missing: u64,
+        remaining_ms: u16,
+    },
+}
+
+/// Aggregated per reporting window. Timing is local to the receiver and for
+/// one complete, unrepaired train only. Zero span means no usable train.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoDelivery {
+    pub frame_id: u64,
+    pub bytes_after_first: u32,
+    pub span_us: u32,
+    pub complete_frames: u16,
+    pub recovered_frames: u16,
+    pub gaps: u16,
 }
 
 /// Client network path profile reported via [`ControlMsg::NetworkHint`].

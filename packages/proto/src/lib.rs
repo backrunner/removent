@@ -2,6 +2,7 @@
 
 pub mod constants;
 pub mod frames;
+pub mod input_copy;
 pub mod msg;
 pub mod video_datagram;
 pub mod video_quality;

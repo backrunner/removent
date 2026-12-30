@@ -160,6 +160,7 @@ fn spawn_clip_poller(
 pub struct EstablishedSession {
     pub allow_hevc_fallback: bool,
     pub video_datagram: bool,
+    pub media_features: u64,
     pub video_quality: Option<removent_proto::VideoQuality>,
     pub peer_name: String,
     pub peer_fp_hex: String,

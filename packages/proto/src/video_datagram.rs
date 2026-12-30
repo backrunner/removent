@@ -11,6 +11,7 @@
 //! - `[16..20]`: `total_frame_len` (`u32` LE, exact total length of `[27B VideoFrameHeader + payload]`)
 //! - `[20..]`: shard bytes
 
+use crate::VideoDelivery;
 use crate::constants::{
     MAX_VIDEO_DATAGRAM_DATA_SHARDS, STREAM_TYPE_VIDEO_DATAGRAM, VIDEO_DATAGRAM_HEADER_LEN,
     VIDEO_HEADER_LEN,
@@ -18,6 +19,7 @@ use crate::constants::{
 use crate::frames::FrameError;
 use bytes::{BufMut, Bytes, BytesMut};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 /// Maximum concurrent partial frames retained by [`VideoDatagramAssembler`].
 pub const MAX_PENDING_DATAGRAM_FRAMES: usize = 8;
@@ -144,7 +146,7 @@ pub fn parse_video_datagram(buf: &[u8]) -> Result<(VideoDatagramHeader, &[u8]), 
 /// - Clean LAN (`loss < 0.2%`, `!is_wan`): `0` (zero byte overhead).
 /// - Low-loss WAN (`loss < 1.2%`): `8` (~12.5% parity on multi-shard frames) to absorb isolated drops in 0 RTT.
 /// - Moderate loss (`1.2%..4.0%`): `4` (25% parity; `1` for single-shard frames).
-/// - High loss (`>= 4.0%`): `2` (50% parity; `1` for single-shard frames) so 5–10% packet loss still delivers >98% of delta frames in 0 RTT.
+/// - High loss (`>= 4.0%`): `2` (50% parity; `1` for single-shard frames) to protect smaller groups against multiple losses.
 pub fn choose_fec_group_size(loss_pct: f32, is_wan: bool, data_shards: usize) -> u8 {
     let loss = if loss_pct.is_finite() && loss_pct >= 0.0 {
         loss_pct
@@ -201,7 +203,6 @@ pub fn packetize_video_datagrams(
     }
     let fec_group_size = choose_fec_group_size(loss_pct, is_wan, data_shards);
     let data_shards_u16 = data_shards as u16;
-    let stride_u16 = stride as u16;
     let total_frame_len = wire_frame.len() as u32;
     let parity_shards = if fec_group_size == 0 {
         0
@@ -209,8 +210,24 @@ pub fn packetize_video_datagrams(
         data_shards.div_ceil(usize::from(fec_group_size))
     };
 
+    // A singleton final group copies the exact tail. Balancing that tail
+    // could cost more parity bytes than it saves across full groups.
+    let g = usize::from(fec_group_size);
+    let stride = if g > 1 && !(data_shards - 1).is_multiple_of(g) {
+        wire_frame
+            .len()
+            .div_ceil(data_shards)
+            .max(MIN_DATAGRAM_SHARD_STRIDE)
+    } else {
+        stride
+    };
+    let stride_u16 = stride as u16;
     let mut out = Vec::with_capacity(data_shards + parity_shards);
-    for (idx, chunk) in wire_frame.chunks(stride).enumerate() {
+    // Transpose the send order, preserving every wire index and XOR group.
+    // All systematic packets precede parity for deadline shedding.
+    let columns = if parity_shards > 1 { g } else { 1 };
+    for idx in (0..columns).flat_map(|c| (c..data_shards).step_by(columns)) {
+        let chunk = &wire_frame[idx * stride..((idx + 1) * stride).min(wire_frame.len())];
         let hdr = VideoDatagramHeader {
             frame_id,
             data_shards: data_shards_u16,
@@ -226,7 +243,6 @@ pub fn packetize_video_datagrams(
     }
 
     if fec_group_size > 0 {
-        let g = usize::from(fec_group_size);
         for group_idx in 0..parity_shards {
             let start = group_idx * g;
             let end = ((group_idx + 1) * g).min(data_shards);
@@ -264,6 +280,8 @@ struct PartialFrame {
     total_frame_len: u32,
     data: Vec<Option<Vec<u8>>>,
     data_present: u16,
+    recovered: bool,
+    first: Option<(Instant, usize)>,
     parity: Vec<Option<Vec<u8>>>,
 }
 
@@ -276,6 +294,8 @@ impl PartialFrame {
             total_frame_len: hdr.total_frame_len,
             data: vec![None; usize::from(hdr.data_shards)],
             data_present: 0,
+            recovered: false,
+            first: None,
             parity: vec![None; usize::from(hdr.parity_shards())],
         }
     }
@@ -364,6 +384,18 @@ impl VideoDatagramAssembler {
         self.pending.len()
     }
 
+    pub fn is_pending(&self, frame_id: u64) -> bool {
+        self.pending.contains_key(&frame_id)
+    }
+
+    /// Missing systematic shards after any possible local XOR recovery.
+    pub fn missing_data_mask(&self, frame_id: u64) -> Option<u64> {
+        let frame = self.pending.get(&frame_id)?;
+        Some(frame.data.iter().enumerate().fold(0, |mask, (i, shard)| {
+            mask | (u64::from(shard.is_none()) << i)
+        }))
+    }
+
     fn is_completed(&self, frame_id: u64) -> bool {
         if frame_id == 0 || frame_id <= self.retired_up_to {
             return true;
@@ -432,6 +464,25 @@ impl VideoDatagramAssembler {
     /// Feeds one raw QUIC datagram. Returns `Some((frame_id, complete_wire_frame))`
     /// the instant all data shards are available (directly or via 0-RTT XOR FEC).
     pub fn receive(&mut self, packet: &[u8]) -> Option<(u64, Vec<u8>)> {
+        self.receive_inner(packet, None)
+            .map(|(id, wire, _)| (id, wire))
+    }
+
+    /// Only use receiver-local deltas. A one-packet or XOR-recovered frame
+    /// contributes counts but cannot supply a clean dispersion sample.
+    pub fn receive_timed(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+    ) -> Option<(u64, Vec<u8>, VideoDelivery)> {
+        self.receive_inner(packet, Some(now))
+    }
+
+    fn receive_inner(
+        &mut self,
+        packet: &[u8],
+        now: Option<Instant>,
+    ) -> Option<(u64, Vec<u8>, VideoDelivery)> {
         let (hdr, payload) = parse_video_datagram(packet).ok()?;
         if self.is_completed(hdr.frame_id) {
             return None;
@@ -439,7 +490,15 @@ impl VideoDatagramAssembler {
         // Fast path: 1-shard frame arriving directly as data shard 0.
         if hdr.data_shards == 1 && hdr.shard_index == 0 {
             self.mark_completed(hdr.frame_id);
-            return Some((hdr.frame_id, payload.to_vec()));
+            return Some((
+                hdr.frame_id,
+                payload.to_vec(),
+                VideoDelivery {
+                    frame_id: hdr.frame_id,
+                    complete_frames: 1,
+                    ..Default::default()
+                },
+            ));
         }
 
         if !self.pending.contains_key(&hdr.frame_id)
@@ -462,6 +521,9 @@ impl VideoDatagramAssembler {
             return None;
         }
 
+        if entry.data_present == 0 && !hdr.is_parity() {
+            entry.first = now.map(|t| (t, packet.len()));
+        }
         let used_fec = if hdr.shard_index < hdr.data_shards {
             let idx = usize::from(hdr.shard_index);
             if entry.data[idx].is_some() {
@@ -486,143 +548,53 @@ impl VideoDatagramAssembler {
             entry.data_present > before
         };
 
+        entry.recovered |= used_fec;
         if entry.data_present == entry.data_shards {
-            if used_fec {
+            if entry.recovered {
                 self.fec_recovered_frames = self.fec_recovered_frames.saturating_add(1);
             }
             let partial = self.pending.remove(&hdr.frame_id)?;
+            let mut sample = VideoDelivery {
+                frame_id: hdr.frame_id,
+                complete_frames: 1,
+                recovered_frames: u16::from(partial.recovered),
+                ..Default::default()
+            };
+            if !partial.recovered
+                && hdr.data_shards >= 4
+                && let (Some((first, first_bytes)), Some(now)) = (partial.first, now)
+            {
+                let us = now.saturating_duration_since(first).as_micros();
+                if (1500..=200_000).contains(&us) {
+                    sample.bytes_after_first = hdr.total_frame_len
+                        + u32::from(hdr.data_shards) * VIDEO_DATAGRAM_HEADER_LEN as u32
+                        - first_bytes as u32;
+                    sample.span_us = us as u32;
+                }
+            }
             let assembled = partial.assemble();
             self.mark_completed(hdr.frame_id);
-            return Some((hdr.frame_id, assembled));
+            return Some((hdr.frame_id, assembled, sample));
         }
         None
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{CodecId, VideoFrameHeader, build_video_frame};
-
-    fn sample_wire_frame(frame_id: u64, payload_len: usize) -> Vec<u8> {
-        let payload: Vec<u8> = (0..payload_len)
-            .map(|i| ((i * 37 + frame_id as usize * 13) % 251) as u8)
-            .collect();
-        let hdr = VideoFrameHeader {
-            frame_id,
-            pts_us: frame_id as i64 * 16_667,
-            flags: 0,
-            codec: CodecId::Hevc,
-            width: 1920,
-            height: 1080,
-            payload_len: payload.len() as u32,
-        };
-        build_video_frame(&hdr, &payload)
-    }
-
-    #[test]
-    fn clean_lan_packetizes_with_zero_fec_overhead_and_reassembles_out_of_order() {
-        let wire = sample_wire_frame(7, 4500);
-        let pkts = packetize_video_datagrams(7, &wire, 1200, 0.0, false).unwrap();
-        // stride = 1180 -> ceil(4527 / 1180) = 4 data shards, 0 parity shards.
-        assert_eq!(pkts.len(), 4);
-        let mut asm = VideoDatagramAssembler::new();
-        for i in [3, 1, 2] {
-            assert!(asm.receive(&pkts[i]).is_none());
+impl VideoDelivery {
+    /// Keep the longest packet train (by bytes), accumulating all frame counts.
+    pub fn record(&mut self, sample: Self) {
+        if self.frame_id == 0 || sample.bytes_after_first > self.bytes_after_first {
+            self.frame_id = sample.frame_id;
+            self.span_us = sample.span_us;
+            self.bytes_after_first = sample.bytes_after_first;
         }
-        let (id, out) = asm.receive(&pkts[0]).expect("complete frame");
-        assert_eq!(id, 7);
-        assert_eq!(out, wire);
-        assert_eq!(asm.fec_recovered_frames, 0);
-    }
-
-    #[test]
-    fn fec_recovers_any_single_lost_shard_per_group_including_short_tail_shard() {
-        let wire = sample_wire_frame(12, 5123);
-        // loss_pct = 2.5% -> G = 4 (25% parity). stride = 1000 -> ceil(5150 / 1000) = 6 data + 2 parity = 8 packets.
-        let pkts = packetize_video_datagrams(12, &wire, 1020, 2.5, true).unwrap();
-        assert_eq!(pkts.len(), 8);
-
-        // Drop EVERY data shard one at a time (including the short 150-byte tail shard #5),
-        // and also drop both shard #1 (group 0) AND shard #5 (group 1) simultaneously!
-        for dropped in 0..6 {
-            let mut asm = VideoDatagramAssembler::new();
-            let mut recovered = None;
-            for (i, pkt) in pkts.iter().enumerate() {
-                if i == dropped {
-                    continue;
-                }
-                if let Some(done) = asm.receive(pkt) {
-                    recovered = Some(done);
-                    break;
-                }
-            }
-            let (id, out) =
-                recovered.unwrap_or_else(|| panic!("failed to recover dropped shard {dropped}"));
-            assert_eq!(id, 12);
-            assert_eq!(out, wire);
-            assert_eq!(asm.fec_recovered_frames, 1);
-        }
-
-        // Simultaneous loss of 1 packet in group 0 AND 1 packet in group 1 (25% packet loss!)
-        let mut asm = VideoDatagramAssembler::new();
-        let mut recovered = None;
-        for (i, pkt) in pkts.iter().enumerate() {
-            if i == 2 || i == 5 {
-                continue;
-            }
-            if let Some(done) = asm.receive(pkt) {
-                recovered = Some(done);
-                break;
-            }
-        }
-        assert_eq!(recovered.unwrap().1, wire);
-    }
-
-    #[test]
-    fn single_shard_frame_recovers_from_loss_via_parity_under_high_loss() {
-        let wire = sample_wire_frame(3, 400);
-        let pkts = packetize_video_datagrams(3, &wire, 1200, 5.0, true).unwrap();
-        assert_eq!(pkts.len(), 2, "1 data shard + 1 parity shard under 5% loss");
-        let mut asm = VideoDatagramAssembler::new();
-        // Drop data shard 0; parity shard 1 alone recovers the full frame in 0 RTT!
-        let (id, out) = asm
-            .receive(&pkts[1])
-            .expect("parity recovers 1-shard frame");
-        assert_eq!(id, 3);
-        assert_eq!(out, wire);
-        assert_eq!(asm.fec_recovered_frames, 1);
-    }
-
-    #[test]
-    fn out_of_order_adjacent_frames_do_not_evict_in_flight_predecessor() {
-        let wire10 = sample_wire_frame(10, 2200);
-        let wire11 = sample_wire_frame(11, 500);
-        let pkts10 = packetize_video_datagrams(10, &wire10, 1200, 0.0, false).unwrap();
-        let pkts11 = packetize_video_datagrams(11, &wire11, 1200, 0.0, false).unwrap();
-        let mut asm = VideoDatagramAssembler::new();
-        assert!(asm.receive(&pkts10[0]).is_none());
-        // Frame 11 (1 shard) arrives completely before frame 10's second shard!
-        let (id11, out11) = asm.receive(&pkts11[0]).unwrap();
-        assert_eq!((id11, out11), (11, wire11));
-        // Frame 10's remaining shard must still reassemble cleanly!
-        let (id10, out10) = asm.receive(&pkts10[1]).unwrap();
-        assert_eq!((id10, out10), (10, wire10));
-    }
-
-    #[test]
-    fn malformed_and_oversized_datagrams_are_rejected_and_pending_is_bounded() {
-        assert!(parse_video_datagram(&[0x03; 10]).is_err());
-        // > 64 shards returns None so sender uses reliable stream.
-        let huge = sample_wire_frame(1, 100_000);
-        assert!(packetize_video_datagrams(1, &huge, 1200, 0.0, false).is_none());
-
-        let mut asm = VideoDatagramAssembler::new();
-        for id in 1..=30u64 {
-            let wire = sample_wire_frame(id, 3000);
-            let pkts = packetize_video_datagrams(id, &wire, 1200, 0.0, false).unwrap();
-            let _ = asm.receive(&pkts[0]);
-            assert!(asm.pending_len() <= MAX_PENDING_DATAGRAM_FRAMES);
-        }
+        self.complete_frames = self.complete_frames.saturating_add(sample.complete_frames);
+        self.recovered_frames = self
+            .recovered_frames
+            .saturating_add(sample.recovered_frames);
+        self.gaps = self.gaps.saturating_add(sample.gaps);
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -30,6 +30,7 @@ impl ClipboardSender {
 }
 
 pub struct ClipboardReader {
+    input_copy: Option<crate::input_copy::Receiver>,
     incoming: mpsc::Receiver<ControlMsg>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -151,6 +152,7 @@ impl ClipboardReader {
         (
             Self {
                 incoming,
+                input_copy: None,
                 tasks: vec![sender, receiver],
             },
             ClipboardSender {
@@ -160,9 +162,19 @@ impl ClipboardReader {
         )
     }
 
+    /// The out-of-band clipboard inbox has no control-stream sequence number.
+    pub fn enable_input_copies(&mut self, conn: RvpConnection) {
+        self.input_copy = crate::input_copy::Receiver::new(conn);
+    }
+
     pub async fn next(&mut self, control: &mut ControlSource) -> Option<Result<ControlItem>> {
         tokio::select! {
-            item = control.next() => item,
+            item = async {
+                match &mut self.input_copy {
+                    Some(rx)=>rx.next(control).await,
+                    None=>control.next().await,
+                }
+            } => item,
             Some(message) = self.incoming.recv() => Some(Ok(ControlItem::Msg(Box::new(message)))),
         }
     }

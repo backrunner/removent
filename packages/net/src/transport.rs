@@ -7,6 +7,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(crate) const DATAGRAM_SEND_CAPACITY: usize = 256 * 1024;
+
 /// QUIC parameters (protocol.md §7.2): idle 10s / keep-alive 2s.
 fn transport_config() -> Result<quinn::TransportConfig> {
     let mut tc = quinn::TransportConfig::default();
@@ -23,10 +25,10 @@ fn transport_config() -> Result<quinn::TransportConfig> {
     tc.send_window(512 * 1024);
     // Bounded RFC 9221 QUIC DATAGRAM buffers for real-time FEC video delta frames.
     tc.datagram_receive_buffer_size(Some(512 * 1024));
-    tc.datagram_send_buffer_size(256 * 1024);
+    tc.datagram_send_buffer_size(DATAGRAM_SEND_CAPACITY);
     // Loss-based congestion control compounds badly inside a lossy relay
     // tunnel. Estimate delivery rate/RTT while retaining QUIC pacing and bounds.
-    tc.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    tc.congestion_controller_factory(Arc::new(crate::ack_rate::Factory));
     // Bound inner QUIC MTU below typical 1400-1500B WAN outer QUIC DATAGRAM
     // capacity (leaving room for the 16-byte relay tunnel header) so inner
     // packets traverse QUIC relays unfragmented instead of splitting in two.
@@ -88,7 +90,7 @@ pub async fn accept_tcp_connection(
     tcp: tokio::net::TcpStream,
     acceptor: &tokio_rustls::TlsAcceptor,
 ) -> Result<crate::RvpConnection> {
-    let _ = tcp.set_nodelay(true);
+    configure_tcp(&tcp);
     let tls_stream = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp))
         .await
         .map_err(|_| NetError::Timeout)?
@@ -120,7 +122,7 @@ pub async fn connect_tcp_rvp(
     let (tcp, chosen_addr) = crate::happy_eyeballs::dial_tcp_happy_eyeballs(addrs, timeout)
         .await
         .map_err(NetError::Io)?;
-    let _ = tcp.set_nodelay(true);
+    configure_tcp(&tcp);
     let tls_cfg = client_config(identity, pin)?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
     let sni = rustls::pki_types::ServerName::try_from(server_name.to_owned())
@@ -140,4 +142,33 @@ pub async fn connect_tcp_rvp(
         .unwrap_or_default();
     let mux = crate::tcp_mux::TcpMuxConnection::new(tls_stream, false, certs);
     Ok((crate::RvpConnection::from_tcp(mux), chosen_addr))
+}
+
+/// Limit unsent bytes without capping TCP's congestion window or receive window.
+/// This is only a wakeup hint on some platforms. The portable application budget
+/// remains authoritative for media admission.
+fn configure_tcp(tcp: &tokio::net::TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        #[cfg(target_vendor = "apple")]
+        const LOWAT: libc::c_int = 0x201; // XNU <netinet/tcp.h> TCP_NOTSENT_LOWAT
+        #[cfg(not(target_vendor = "apple"))]
+        const LOWAT: libc::c_int = libc::TCP_NOTSENT_LOWAT;
+        let bytes: u32 = 16 * 1024;
+        // SAFETY: the socket and the four-byte option live through setsockopt.
+        let result = unsafe {
+            libc::setsockopt(
+                tcp.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                LOWAT,
+                std::ptr::from_ref(&bytes).cast(),
+                std::mem::size_of_val(&bytes) as libc::socklen_t,
+            )
+        };
+        if result != 0 {
+            tracing::debug!(error = %std::io::Error::last_os_error(), "TCP unsent low water mark unavailable");
+        }
+    }
 }

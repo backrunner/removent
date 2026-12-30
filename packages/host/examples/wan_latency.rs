@@ -6,14 +6,14 @@ mod link;
 #[path = "wan/step.rs"]
 mod step;
 use anyhow::{Context, Result, ensure};
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use link::{Link, Proxy};
 use removent_core::{
     AdaptationController, DataPaths, QualityPreset, QualityState, identity,
     removent_uri::RelayTransport,
 };
 use removent_host::{
-    delivery::DeliveryHealth,
+    delivery::{DeliveryHealth, DeltaDisposition, VideoPacer},
     input_sink::InputSink,
     session::{ControlPumpDeps, spawn_control_pump},
 };
@@ -53,7 +53,8 @@ impl InputSink for Inputs {
     }
     fn key(&self, key: u16, _: KeyModifiers, kind: KeyKind, _: Option<char>) -> Result<(), String> {
         if kind == KeyKind::Down {
-            self.downs.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(self.ups.load(Ordering::Relaxed), u64::from(key));
+            assert_eq!(self.downs.fetch_add(1, Ordering::Relaxed), u64::from(key));
             self.ages.lock().unwrap().push(
                 self.starts.lock().unwrap()[key as usize]
                     .elapsed()
@@ -61,7 +62,8 @@ impl InputSink for Inputs {
                     * 1000.,
             );
         } else if kind == KeyKind::Up {
-            self.ups.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(self.downs.load(Ordering::Relaxed), u64::from(key) + 1);
+            assert_eq!(self.ups.fetch_add(1, Ordering::Relaxed), u64::from(key));
         }
         Ok(())
     }
@@ -88,6 +90,11 @@ async fn run(
     datagram_video: bool,
 ) -> Result<()> {
     let bandwidth_step = label == "bandwidth-step";
+    let seed = std::env::args()
+        .find_map(|arg| arg.strip_prefix("seed=").map(str::parse))
+        .transpose()?
+        .unwrap_or(42u32);
+    ensure!(seed != 0, "seed must be nonzero");
     let rate = Arc::new(AtomicU64::new(kbps));
     let directory = tempfile::tempdir()?;
     let id = |name: &str| {
@@ -119,7 +126,7 @@ async fn run(
         stall_ms: stall,
     };
     let target = if carrier == "direct" {
-        proxies.push(Proxy::udp(host_ep.local_addr()?, link, 42, rate.clone()).await?);
+        proxies.push(Proxy::udp(host_ep.local_addr()?, link, seed, rate.clone()).await?);
         proxies[0].address
     } else {
         let endpoint = removent_relay::server_endpoint("127.0.0.1:0".parse()?, &relay_id)?;
@@ -154,7 +161,7 @@ async fn run(
                 removent_relay::server::serve(endpoint, cfg, cancel).await
             }
         });
-        for seed in [42, 137] {
+        for seed in [seed, seed ^ 163] {
             proxies.push(if ws {
                 Proxy::tcp(address, link, rate.clone()).await?
             } else {
@@ -202,11 +209,19 @@ async fn run(
     )?;
     let viewer = RvpConnection::new(viewer);
     let host = RvpConnection::new(host);
+    let mut features = if datagram_video {
+        removent_proto::feature_bits::VIDEO_DATAGRAM | removent_proto::feature_bits::VIDEO_DELIVERY
+    } else {
+        0
+    };
+    if !std::env::args().any(|arg| arg == "no-input-copy") {
+        features |= removent_proto::feature_bits::INPUT_COPY;
+    }
     let (client_control, host_control) = tokio::join!(
         viewer.connect_handshake(HandshakeClient {
             magic: removent_proto::MAGIC,
             proto_version: 1,
-            feature_bits: 0,
+            feature_bits: features,
             hello: Hello {
                 app_version: "bench".into(),
                 device_name: "bench".into(),
@@ -217,17 +232,21 @@ async fn run(
         }),
         host.accept_handshake(|_| HandshakeServer {
             proto_version: 1,
-            feature_bits: 0,
+            feature_bits: features,
             device_name: "bench".into(),
             resume_accepted: None,
             peer_known: true
         })
     );
-    let (_, mut tx, mut rx) = client_control?;
+    let (_, sink_client, mut rx) = client_control?;
+    let mut tx = removent_net::control_writer::ControlWriter::new(sink_client);
+    if features & removent_proto::feature_bits::INPUT_COPY != 0 {
+        tx.enable_input_copies(viewer.clone());
+    }
     let (_, sink, source) = host_control?;
     let inputs = Arc::new(Inputs::default());
     let mut health = DeliveryHealth::new(host.clone());
-    health.video_datagram = datagram_video;
+    health.configure_media(features);
     let health = Arc::new(health);
     let quality = QualityState {
         bitrate_kbps: 12000,
@@ -271,11 +290,12 @@ async fn run(
         pump.await?;
         Ok(())
     });
+    let delivery = Arc::new(Mutex::new(removent_proto::VideoDelivery::default()));
     let total = Arc::new(AtomicU64::new(0));
     let step = bandwidth_step.then(|| Arc::new(step::Step::new()));
     if video {
         let mut send = host.open_media_stream().await?;
-        let host_dgram = host.clone();
+        let mut pacer = VideoPacer::default();
         let quality = quality_rx.clone();
         let stop_video = stop.clone();
         let source_step = step.clone();
@@ -283,6 +303,7 @@ async fn run(
             let work = async {
                 let mut frame_id = 0u64;
                 loop {
+                    let frame_start = tokio::time::Instant::now();
                     frame_id += 1;
                     let q = *quality.borrow();
                     let size = (q.bitrate_kbps as usize * 1000 / 8 / usize::from(q.fps)).max(32);
@@ -294,46 +315,25 @@ async fn run(
                         );
                     }
                     if datagram_video && frame_id > 1 {
-                        let max_dgram = host_dgram.inner().max_datagram_size().unwrap_or(0);
-                        let loss_pct = health.recent_loss_pct();
-                        let is_wan = health.is_wan();
-                        if let Some(pkts) = removent_proto::packetize_video_datagrams(
-                            frame_id, &bytes, max_dgram, loss_pct, is_wan,
-                        ) {
-                            health.begin_write();
-                            let dl = tokio::time::Instant::now() + Duration::from_millis(45);
-                            let mut sent_bytes = 0usize;
-                            let mut stalled = false;
-                            for pkt in pkts {
-                                let len = pkt.len();
-                                match tokio::time::timeout_at(
-                                    dl,
-                                    host_dgram.inner().send_datagram_wait(pkt),
+                        match pacer.send_delta(&health, frame_id, &bytes).await {
+                            DeltaDisposition::Closed => return Ok(()),
+                            DeltaDisposition::Sent | DeltaDisposition::Stalled => {
+                                tokio::time::sleep_until(
+                                    frame_start + Duration::from_secs_f64(1. / f64::from(q.fps)),
                                 )
-                                .await
-                                {
-                                    Ok(Ok(())) => sent_bytes += len,
-                                    Ok(Err(_)) => return Ok(()),
-                                    Err(_) => {
-                                        stalled = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if stalled {
-                                health.note_write_stall();
-                            } else {
-                                health.end_write_bytes(sent_bytes);
-                            }
-                            tokio::time::sleep(Duration::from_secs_f64(1. / f64::from(q.fps)))
                                 .await;
-                            continue;
+                                continue;
+                            }
+                            DeltaDisposition::Stream => {}
                         }
                     }
                     health.begin_write();
                     removent_net::session::write_media(&mut send, &bytes).await?;
                     health.end_write_bytes(bytes.len());
-                    tokio::time::sleep(Duration::from_secs_f64(1. / f64::from(q.fps))).await;
+                    tokio::time::sleep_until(
+                        frame_start + Duration::from_secs_f64(1. / f64::from(q.fps)),
+                    )
+                    .await;
                 }
                 #[allow(unreachable_code)]
                 Ok::<_, anyhow::Error>(())
@@ -373,12 +373,14 @@ async fn run(
         });
         if datagram_video {
             let viewer_dgram = viewer.clone();
+            let receiver_delivery = delivery.clone();
             let bytes = total.clone();
             let receiver_step = step.clone();
             tasks.spawn(async move {
                 let mut asm = removent_proto::VideoDatagramAssembler::new();
                 while let Ok(pkt) = viewer_dgram.inner().read_datagram().await {
-                    if let Some((_, frame)) = asm.receive(&pkt) {
+                    if let Some((_, frame, sample)) = asm.receive_timed(&pkt, Instant::now()) {
+                        receiver_delivery.lock().unwrap().record(sample);
                         bytes.fetch_add(frame.len() as u64, Ordering::Relaxed);
                         if let Some(step) = &receiver_step
                             && frame.len() >= 12
@@ -415,26 +417,44 @@ async fn run(
     // Fixed-rate input independent of responses: a slow Pong must not reduce
     // offered input load (coordinated omission would hide weak-link tails).
     let timing = inputs.clone();
+    let (pongs, mut probes) = tokio::sync::mpsc::channel(4);
     let sender = tokio::spawn(async move {
         let mut sent = 0u16;
+        let mut report = tokio::time::interval(Duration::from_millis(250));
+        report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while started.elapsed() < Duration::from_secs(seconds) {
-            tick.tick().await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = report.tick(), if datagram_video => {
+                    let sample = std::mem::take(&mut *delivery.lock().unwrap());
+                    if sample.complete_frames > 0 {
+                        tx.enqueue(ControlMsg::VideoDelivery(sample))?;
+                        tx.progress().await?;
+                    }
+                    continue;
+                }
+                Some(ts_us) = probes.recv() => {
+                    tx.enqueue(ControlMsg::Pong {ts_us})?;
+                    tx.progress().await?;
+                    continue;
+                }
+            }
             timing.starts.lock().unwrap().push(Instant::now());
             for kind in [KeyKind::Down, KeyKind::Up] {
-                tx.send(ControlMsg::KeyEvent {
+                tx.enqueue(ControlMsg::KeyEvent {
                     vk_code: sent,
                     modifiers: KeyModifiers::empty(),
                     kind,
                     unicode: None,
-                })
-                .await?;
+                })?;
+                tx.progress().await?;
             }
-            tx.send(ControlMsg::Ping {
+            tx.enqueue(ControlMsg::Ping {
                 ts_us: u64::from(sent),
-            })
-            .await?;
+            })?;
+            tx.progress().await?;
             sent += 1;
         }
         Ok::<_, anyhow::Error>((sent, tx))
@@ -453,9 +473,12 @@ async fn run(
             }
             item = rx.next() => {
                 let item = item.context("control closed")??;
-                if let ControlItem::Msg(msg) = item
-                    && let ControlMsg::Pong { ts_us } = *msg {
-                    rtts.push(inputs.starts.lock().unwrap()[ts_us as usize].elapsed().as_secs_f64() * 1000.);
+                if let ControlItem::Msg(msg) = item {
+                    match *msg {
+                        ControlMsg::Pong {ts_us} => rtts.push(inputs.starts.lock().unwrap()[ts_us as usize].elapsed().as_secs_f64() * 1000.),
+                        ControlMsg::Ping {ts_us} => { let _ = pongs.try_send(ts_us); }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -472,6 +495,19 @@ async fn run(
         )
     });
     let ages = inputs.ages.lock().unwrap().clone();
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "scenario": label,
+            "seed": seed,
+            "input_copy_negotiated": features & removent_proto::feature_bits::INPUT_COPY != 0,
+            "input_p99_ms": p(&ages, 99),
+            "late_150ms": ages.iter().filter(|&&v| v > 150.).count(),
+            "input_count": ages.len(),
+            "viewer_datagrams": viewer.inner().stats().udp_tx.datagrams,
+            "viewer_bytes": viewer.inner().stats().udp_tx.bytes,
+        })
+    );
     let downs = inputs.downs.load(Ordering::Relaxed);
     let ups = inputs.ups.load(Ordering::Relaxed);
     println!(
@@ -534,6 +570,14 @@ async fn main() -> Result<()> {
         )
         .await?;
     }
+    let only = args.iter().find_map(|arg| arg.strip_prefix("only="));
+    ensure!(
+        only.is_none_or(|name| matches!(
+            name,
+            "idle" | "video-overload" | "loss-or-stall" | "severe"
+        )),
+        "unknown scenario"
+    );
     let ws = carrier == "websocket";
     for (label, rtt, kbps, loss, stall, video) in [
         ("idle", 80, 8000, 0, 0, false),
@@ -555,6 +599,9 @@ async fn main() -> Result<()> {
             true,
         ),
     ] {
+        if only.is_some_and(|name| name != label) {
+            continue;
+        }
         tokio::time::timeout(
             Duration::from_secs(seconds * 4 + 40),
             run(

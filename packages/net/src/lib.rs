@@ -1,10 +1,12 @@
 //! removent-net: QUIC transport, mDNS discovery, SPAKE2 pairing, and session stream wrappers.
 
+mod ack_rate;
 pub mod clipboard;
 pub mod control_writer;
 pub mod discovery;
 pub mod error;
 pub mod happy_eyeballs;
+mod input_copy;
 pub mod pairing;
 pub mod session;
 pub mod tcp_mux;

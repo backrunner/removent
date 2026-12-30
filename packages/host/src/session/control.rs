@@ -44,8 +44,16 @@ pub fn spawn_control_pump_with_pause(
                 deps.conn.clone(),
                 Some(automation_tx),
             );
+        if deps.caps.input && deps.delivery.as_ref().is_some_and(|d| d.input_copy) {
+            clipboard.enable_input_copies(deps.conn.clone());
+        }
         let mut writer =
             removent_net::control_writer::ControlWriter::with_clipboard(sink, clipboard_tx);
+        let (probe_tx, mut probe_rx) = mpsc::channel(1);
+        if let Some(health) = &deps.delivery {
+            let _ = health.probes.set(probe_tx);
+        }
+        let mut last_profile = None;
         let work = async {
             let mut last_kf: Option<std::time::Instant> = None;
             let mut input_bucket = TokenBucket::new(INPUT_RATE_LIMIT_PER_SEC);
@@ -76,6 +84,10 @@ pub fn spawn_control_pump_with_pause(
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
+                    Some(train) = probe_rx.recv(), if !writer.has_pending() && deps.delivery.is_some() => {
+                        if let Some(ts_us) = deps.delivery.as_ref().and_then(|d| d.probe_ping(train))
+                            && writer.enqueue(ControlMsg::Ping { ts_us }).is_err() { break; }
+                    }
                     result = writer.progress(), if writer.has_pending() => {
                         if !matches!(result, Ok(false)) { break; }
                     }
@@ -98,6 +110,17 @@ pub fn spawn_control_pump_with_pause(
                                     }
                                 }
                                 match *m {
+                                ControlMsg::VideoDelivery(report) => {
+                                    if let Some(d) = &deps.delivery { d.observe_delivery(report); }
+                                }
+                                ControlMsg::VideoRepair { frame_id, missing, remaining_ms } => {
+                                    if let Some(d) = &deps.delivery {
+                                        d.repair(frame_id, missing, remaining_ms);
+                                    }
+                                }
+                                ControlMsg::Pong { ts_us } => {
+                                    if let Some(health) = &deps.delivery { health.observe_pong(ts_us); }
+                                }
                                 ControlMsg::Ping { ts_us } => {
                                     if writer.enqueue(ControlMsg::Pong { ts_us }).is_err() {
                                         break;
@@ -367,6 +390,8 @@ pub fn spawn_control_pump_with_pause(
                                     }
                                 }
                                 ControlMsg::MediaPause { paused } => {
+                                    if let Some(d) = &deps.delivery { d.reset_path(); }
+                                    remote_sample = None;
                                     tracing::info!(paused, "client media pause updated");
                                     if let Some(tx) = &media_paused {
                                         tx.send_replace(paused);
@@ -382,6 +407,12 @@ pub fn spawn_control_pump_with_pause(
                                 } => {
                                     let decision = deps.controller.as_ref().and_then(|controller| {
                                         let mut controller = controller.lock().unwrap();
+                                        if last_profile.replace(profile).is_some_and(|old| old != profile)
+                                            && let Some(d) = &deps.delivery
+                                        {
+                                            d.reset_path();
+                                            remote_sample = None;
+                                        }
                                         let updated = controller.set_network_hint(
                                             profile,
                                             max_bitrate_kbps,
@@ -460,18 +491,14 @@ pub fn spawn_control_pump_with_pause(
                                 .is_some_and(|age| age <= Duration::from_millis(500))
                         });
                         let remote = remote_sample.as_ref().filter(|(at, _)| at.elapsed() <= Duration::from_millis(1000)).map(|(_, sample)| *sample);
-                        let sample = match (local, remote) {
-                            (Some(_), remote) => {
-                                let mut sample = remote.unwrap_or(Sample { rtt_ms: 0., loss_pct: 0., recv_kbps: 0, jitter_ms: 0., decode_ms: 0. });
-                                sample.loss_pct = sample.loss_pct.max(snap.downstream_loss_pct);
-                                if snap.network_pressure { sample.jitter_ms = sample.jitter_ms.max(100.); }
-                                Some(sample)
-                            }
-                            (None, remote) => remote.map(|mut s| {
-                                s.loss_pct = s.loss_pct.max(snap.downstream_loss_pct);
-                                s
-                            }),
-                        };
+                        let sample = remote.or_else(|| local.map(|_| Sample {
+                            rtt_ms: 0., loss_pct: 0., recv_kbps: 0, jitter_ms: 0., decode_ms: 0.
+                        })).map(|mut s| {
+                            // StatsReport.loss_pct is the opposite direction.
+                            s.loss_pct = if snap.measured_downstream { snap.downstream_loss_pct }
+                                else { s.loss_pct.max(snap.downstream_loss_pct) };
+                            s
+                        });
                         let decision = deps.controller.as_ref().and_then(|controller| {
                             let mut controller = controller.lock().unwrap();
                             let before = controller.state();
@@ -488,9 +515,14 @@ pub fn spawn_control_pump_with_pause(
                                     elapsed.min(1000),
                                     removent_core::DeliveryContext {
                                         write_backpressure,
+                                        queue_congested: snap.queue_congested,
+                                        measured_downstream: snap.measured_downstream,
+                                        ack_deficit: snap.ack_deficit,
+                                        residual_gaps: snap.residual_gaps,
                                         encoder_pressure: snap.encoder_pressure,
                                         transport_kbps: snap.transport_kbps,
                                         cwnd_kbps: snap.cwnd_kbps,
+                                        recovery_kbps: snap.recovery_kbps,
                                         queue_delay_ms: snap.queue_delay_ms,
                                         active_interaction,
                                     },

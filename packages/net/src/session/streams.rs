@@ -212,6 +212,15 @@ impl RvpInner {
         }
     }
 
+    /// Estimate locally queued bytes, excluding packets already in flight.
+    pub fn queued_media_bytes(&self) -> usize {
+        match self {
+            Self::Quic(c) => crate::transport::DATAGRAM_SEND_CAPACITY
+                .saturating_sub(c.datagram_send_buffer_space()),
+            Self::Tcp(c) => c.queued_media_bytes(),
+        }
+    }
+
     pub fn max_datagram_size(&self) -> Option<usize> {
         match self {
             Self::Quic(c) => c.max_datagram_size(),
@@ -261,6 +270,14 @@ impl RvpInner {
         match self {
             Self::Quic(c) => c.close_reason(),
             Self::Tcp(c) => c.close_reason(),
+        }
+    }
+
+    /// Confirmed wire delivery over the last four complete 25 ms intervals.
+    pub fn recent_ack_kbps(&self) -> Option<u32> {
+        match self {
+            Self::Quic(c) => crate::ack_rate::recent_kbps(c),
+            Self::Tcp(_) => None,
         }
     }
 

@@ -90,7 +90,7 @@ async fn udp_blackhole_staggered_connect_falls_back_to_same_port_tcp_and_streams
         .expect("serve TCP connection");
 
         let mut d = removent_host::delivery::DeliveryHealth::new(conn.clone());
-        d.video_datagram = established.video_datagram;
+        d.configure_media(established.media_features);
         let delivery_dgram = Arc::new(d);
         let pump_deps = removent_host::ControlPumpDeps {
             automation: None,
@@ -377,7 +377,7 @@ async fn live_quic_session_under_severe_isp_udp_qos_hot_switches_to_tcp_via_resu
             let (video_tx, video_rx) =
                 removent_core::latest::channel::<removent_media_capture::CapturedVideoFrame>();
             let mut d = removent_host::delivery::DeliveryHealth::new(conn.clone());
-            d.video_datagram = established.video_datagram;
+            d.configure_media(established.media_features);
             let delivery = Arc::new(d);
             let pump_deps = removent_host::ControlPumpDeps {
                 automation: None,

@@ -100,35 +100,34 @@ impl TcpMuxSendStream {
                     let cur = self.conn.core.queued_media_bytes.load(Ordering::Acquire);
                     if window > 0 && cur < window {
                         let len = chunk.len();
+                        let permit = tokio::select! {
+                            _ = &mut closed => continue,
+                            _ = &mut stopped => continue,
+                            result = self.conn.core.media_tx.reserve() => result,
+                        }
+                        .map_err(|_| {
+                            self.check_send_error()
+                                .unwrap_or(quinn::WriteError::ClosedStream)
+                        })?;
+                        if let Some(err) = self.check_send_error() {
+                            return Err(err);
+                        }
+                        if self.conn.queued_media_bytes()
+                            >= self.conn.core.media_send_window.load(Ordering::Acquire) as usize
+                        {
+                            continue;
+                        }
                         self.conn
                             .core
                             .queued_media_bytes
                             .fetch_add(len, Ordering::AcqRel);
-                        match self
-                            .conn
-                            .core
-                            .media_tx
-                            .send(OutFrame {
-                                tag: TAG_STREAM_DATA,
-                                id: self.id,
-                                payload: Bytes::copy_from_slice(chunk),
-                                accounted_media_bytes: len,
-                            })
-                            .await
-                        {
-                            Ok(()) => break,
-                            Err(_) => {
-                                self.conn.core.release_media_bytes(len);
-                                return Err(self.check_send_error().unwrap_or_else(|| {
-                                    quinn::WriteError::ConnectionLost(
-                                        self.conn
-                                            .core
-                                            .close_reason()
-                                            .unwrap_or(quinn::ConnectionError::Reset),
-                                    )
-                                }));
-                            }
-                        }
+                        permit.send(OutFrame {
+                            tag: TAG_STREAM_DATA,
+                            id: self.id,
+                            payload: Bytes::copy_from_slice(chunk),
+                            accounted_media_bytes: len,
+                        });
+                        break;
                     }
                     tokio::select! {
                         _ = &mut space => {}
@@ -476,6 +475,68 @@ impl AsyncRead for TcpMuxRecvStream {
                 Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionAborted, ce)))
             }
             Poll::Ready(Err(other)) => Poll::Ready(Err(io::Error::other(other.to_string()))),
+        }
+    }
+}
+
+impl TcpMuxConnection {
+    pub async fn send_datagram_wait(
+        &self,
+        data: Bytes,
+    ) -> std::result::Result<(), quinn::SendDatagramError> {
+        if data.len() > TCP_MAX_DATAGRAM_SIZE {
+            return Err(quinn::SendDatagramError::TooLarge);
+        }
+        let len = data.len();
+        loop {
+            let notified = self.core.media_space_notify.notified();
+            let closed = self.core.closed_notify.notified();
+            tokio::pin!(notified);
+            tokio::pin!(closed);
+            notified.as_mut().enable();
+            closed.as_mut().enable();
+            if let Some(err) = self.core.close_reason() {
+                return Err(quinn::SendDatagramError::ConnectionLost(err));
+            }
+            let window = self.core.media_send_window.load(Ordering::Acquire) as usize;
+            let cur = self.core.queued_media_bytes.load(Ordering::Acquire);
+            if window > 0 && cur < window {
+                // A deadline may cancel this future while the channel is full.
+                // Reserve first. Never await while holding a byte charge.
+                let permit = tokio::select! {
+                    _ = &mut closed => continue,
+                    result = self.core.dgram_tx.reserve() => result,
+                }
+                .map_err(|_| {
+                    quinn::SendDatagramError::ConnectionLost(
+                        self.core
+                            .close_reason()
+                            .unwrap_or(quinn::ConnectionError::Reset),
+                    )
+                })?;
+                if let Some(err) = self.core.close_reason() {
+                    return Err(quinn::SendDatagramError::ConnectionLost(err));
+                }
+                if self.queued_media_bytes()
+                    >= self.core.media_send_window.load(Ordering::Acquire) as usize
+                {
+                    continue;
+                }
+                self.core
+                    .queued_media_bytes
+                    .fetch_add(len, Ordering::AcqRel);
+                permit.send(OutFrame {
+                    tag: TAG_DATAGRAM,
+                    id: 0,
+                    payload: data,
+                    accounted_media_bytes: len,
+                });
+                return Ok(());
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = &mut closed => {}
+            }
         }
     }
 }

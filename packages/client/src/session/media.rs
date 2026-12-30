@@ -1,10 +1,12 @@
 use super::*;
 
+mod datagrams;
+mod reorder;
 mod sequencer;
 
 use sequencer::{
     DecoderDriver, FrameDecodeAction, IncomingVideoFrame, request_keyframe_with_interval,
-    video_datagram_ingest_loop, video_sequenced_recv_loop, video_stream_ingest_loop,
+    video_sequenced_recv_loop, video_stream_ingest_loop,
 };
 
 /// Accept media uni-streams (and QUIC datagrams when `VIDEO_DATAGRAM` was
@@ -59,9 +61,14 @@ pub(super) async fn media_dispatch_loop(
 ) {
     use removent_proto::{STREAM_TYPE_AUDIO, STREAM_TYPE_VIDEO};
     let mut media = tokio::task::JoinSet::new();
-    let (hevc_fallback, video_datagram) = {
+    let (hevc_fallback, video_datagram, delivery, repair) = {
         let state = network_state.lock().unwrap();
-        (state.hevc_fallback, state.video_datagram)
+        (
+            state.hevc_fallback,
+            state.video_datagram,
+            state.video_delivery,
+            state.video_repair,
+        )
     };
     let _reporter = AbortOnDrop(tokio::spawn(crate::video_feedback::report_loop(
         conn.clone(),
@@ -80,17 +87,26 @@ pub(super) async fn media_dispatch_loop(
     let mut active_video_streams = 0usize;
     let mut video_tx = if video_datagram {
         let (in_tx, in_rx) = mpsc::channel::<IncomingVideoFrame>(16);
-        let dgram_conn = conn.clone();
-        let dgram_tx = in_tx.clone();
-        _datagram_reader = Some(AbortOnDrop(tokio::spawn(async move {
-            video_datagram_ingest_loop(dgram_conn, dgram_tx).await;
-        })));
+        let order = Arc::new(reorder::Reorder::default());
+        let seq_conn = conn.clone();
+        let ingest = datagrams::Ingest {
+            conn: conn.clone(),
+            order: order.clone(),
+            feedback: feedback.clone(),
+            commands: cmd_tx.clone(),
+            last_kf: last_kf.clone(),
+            delivery,
+            repair,
+        };
+        _datagram_reader = Some(AbortOnDrop(tokio::spawn(ingest.run(in_tx.clone()))));
         let seq_cmd = cmd_tx.clone();
         let seq_kf = last_kf.clone();
         let seq_fb = feedback.clone();
         media.spawn(async move {
             video_sequenced_recv_loop(
                 in_rx,
+                seq_conn,
+                order,
                 bgra_tx,
                 seq_cmd,
                 seq_kf,

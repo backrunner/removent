@@ -15,6 +15,8 @@
 
 mod io;
 mod streams;
+#[cfg(test)]
+mod tests;
 
 pub use streams::{TcpMuxRecvStream, TcpMuxSendStream};
 
@@ -517,59 +519,6 @@ impl TcpMuxConnection {
         Ok(())
     }
 
-    pub async fn send_datagram_wait(
-        &self,
-        data: Bytes,
-    ) -> std::result::Result<(), quinn::SendDatagramError> {
-        if data.len() > TCP_MAX_DATAGRAM_SIZE {
-            return Err(quinn::SendDatagramError::TooLarge);
-        }
-        let len = data.len();
-        loop {
-            let notified = self.core.media_space_notify.notified();
-            let closed = self.core.closed_notify.notified();
-            tokio::pin!(notified);
-            tokio::pin!(closed);
-            notified.as_mut().enable();
-            closed.as_mut().enable();
-            if let Some(err) = self.core.close_reason() {
-                return Err(quinn::SendDatagramError::ConnectionLost(err));
-            }
-            let window = self.core.media_send_window.load(Ordering::Acquire) as usize;
-            let cur = self.core.queued_media_bytes.load(Ordering::Acquire);
-            if window > 0 && cur < window {
-                self.core
-                    .queued_media_bytes
-                    .fetch_add(len, Ordering::AcqRel);
-                match self
-                    .core
-                    .dgram_tx
-                    .send(OutFrame {
-                        tag: TAG_DATAGRAM,
-                        id: 0,
-                        payload: data,
-                        accounted_media_bytes: len,
-                    })
-                    .await
-                {
-                    Ok(()) => return Ok(()),
-                    Err(_) => {
-                        self.core.release_media_bytes(len);
-                        return Err(quinn::SendDatagramError::ConnectionLost(
-                            self.core
-                                .close_reason()
-                                .unwrap_or(quinn::ConnectionError::Reset),
-                        ));
-                    }
-                }
-            }
-            tokio::select! {
-                _ = &mut notified => {}
-                _ = &mut closed => {}
-            }
-        }
-    }
-
     pub async fn read_datagram(&self) -> std::result::Result<Bytes, quinn::ConnectionError> {
         let closed = self.core.closed_notify.notified();
         tokio::pin!(closed);
@@ -613,6 +562,10 @@ impl TcpMuxConnection {
 
     pub fn rtt(&self) -> Duration {
         Duration::from_micros(self.core.smoothed_rtt_us.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn queued_media_bytes(&self) -> usize {
+        self.core.queued_media_bytes.load(Ordering::Acquire)
     }
 
     pub fn set_send_window(&self, window: u64) {

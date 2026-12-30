@@ -46,6 +46,9 @@ mod admission;
 #[path = "session_loopback/media.rs"]
 mod media;
 
+#[path = "session_loopback/repair.rs"]
+mod repair;
+
 #[path = "session_loopback/resume.rs"]
 mod resume;
 

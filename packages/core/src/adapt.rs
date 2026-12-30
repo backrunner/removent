@@ -222,9 +222,26 @@ impl AdaptationController {
             (1000.0 / f32::from(self.state.fps)).max(40.0)
         };
         let decoder_bound = sample.decode_ms > decode_budget_ms;
-        let network_pressure = ctx.write_backpressure
+        // Random loss already covered by FEC should inhibit growth, but should
+        // not repeatedly cut a stream delivering its target without queueing.
+        let isolated_loss = ctx.measured_downstream
+            && !ctx.residual_gaps
+            && sample.loss_pct <= 8.
+            && sample.jitter_ms < 10.
+            && (0.0..15.).contains(&ctx.queue_delay_ms)
+            && sample.recv_kbps > 0
+            && u64::from(sample.recv_kbps) * 5 >= u64::from(self.state.bitrate_kbps) * 4;
+        let abrupt_drop = ctx.measured_downstream
+            && ctx.ack_deficit
+            && ctx.queue_delay_ms.is_finite()
+            && ctx.queue_delay_ms >= 15.
+            && ctx.transport_kbps > 0
+            && u64::from(ctx.transport_kbps) * 3 < u64::from(self.state.bitrate_kbps);
+        let network_pressure = abrupt_drop
+            || ctx.write_backpressure
+            || ctx.queue_congested
             || self.client_congested
-            || sample.loss_pct > 2.0
+            || (sample.loss_pct > 2.0 && !isolated_loss)
             || sample.jitter_ms > 20.0;
         let processing_pressure = decoder_bound || ctx.encoder_pressure;
         let bad = network_pressure || processing_pressure;
@@ -268,8 +285,16 @@ impl AdaptationController {
             && sample.jitter_ms < 8.0
             && queue_delay_ms < 22.0;
         let bbr_safe_kbps = (u64::from(ctx.cwnd_kbps) * 85 / 100).min(u64::from(u32::MAX)) as u32;
+        // Reserve room for framing and parity after a drop. Old BBR cwnd
+        // and high-water observations can both predate the new bottleneck.
+        let recovery_budget = if ctx.recovery_kbps > 0 {
+            (u64::from(ctx.recovery_kbps) * 82 / 100) as u32
+        } else {
+            u32::MAX
+        };
         let fast_target_kbps = ((u64::from(self.high_water_kbps) * 85 / 100) as u32)
             .max(bbr_safe_kbps)
+            .min(recovery_budget)
             .min(self.max_bitrate_kbps);
         let upgrade_wait_ms = if active_tested && self.state.bitrate_kbps < fast_target_kbps {
             FAST_RECOVERY_UPGRADE_MS
@@ -287,10 +312,29 @@ impl AdaptationController {
         {
             self.fast_cut_used = false;
         }
-        let fast_down = !self.fast_cut_used
-            && self
-                .write_backpressure_since_ms
-                .is_some_and(|t| self.now_ms.saturating_sub(t) >= WRITE_BACKPRESSURE_MS);
+        // A burst overflowing the router queue may never block the local
+        // socket. Shed load before reliable control packets time out.
+        let severe_loss = sample.loss_pct >= 35.
+            && u64::from(ctx.transport_kbps) * 3 < u64::from(self.state.bitrate_kbps);
+        let overload = abrupt_drop
+            || ctx.measured_downstream
+                && ctx.transport_kbps > 0
+                && (sample.loss_pct >= 12. || ctx.queue_congested)
+                && u64::from(ctx.transport_kbps) * 10 < u64::from(self.state.bitrate_kbps) * 9
+                && self.pressure_since_ms.is_some_and(|t| {
+                    self.now_ms.saturating_sub(t)
+                        >= if severe_loss {
+                            250
+                        } else {
+                            WRITE_BACKPRESSURE_MS
+                        }
+                });
+        let severe_deficit = abrupt_drop || (overload && severe_loss);
+        let fast_down = overload
+            || !self.fast_cut_used
+                && self
+                    .write_backpressure_since_ms
+                    .is_some_and(|t| self.now_ms.saturating_sub(t) >= WRITE_BACKPRESSURE_MS);
         let guided_severe_down = self.dynamic.is_some()
             && network_pressure
             && ctx.write_backpressure
@@ -300,7 +344,9 @@ impl AdaptationController {
             && self
                 .healthy_since_ms
                 .is_some_and(|t| self.now_ms.saturating_sub(t) >= upgrade_wait_ms);
-        let cooldown = if fast_down {
+        let cooldown = if severe_deficit {
+            500
+        } else if fast_down {
             FAST_DOWNGRADE_INTERVAL_MS
         } else if guided_severe_down {
             GUIDED_DOWNGRADE_INTERVAL_MS
@@ -323,6 +369,12 @@ impl AdaptationController {
                 self.high_water_kbps = ((u64::from(self.high_water_kbps) * 85) / 100) as u32;
             }
             let mut bitrate = (u64::from(self.state.bitrate_kbps) * 7 / 10) as u32;
+            if overload {
+                bitrate = bitrate.min(
+                    ((u64::from(ctx.transport_kbps) * 4 / 5) as u32)
+                        .max(self.state.bitrate_kbps / if severe_deficit { 8 } else { 4 }),
+                );
+            }
             let mut fps = self.state.fps;
             if self.dynamic.is_some() {
                 if processing_pressure {
@@ -343,11 +395,11 @@ impl AdaptationController {
                 }
                 self.state.bitrate_kbps = bitrate.max(self.bitrate_floor_kbps());
                 self.refresh_dynamic();
-            } else if fps > 15 {
+            } else if !overload && fps > 15 {
                 fps = ((u16::from(fps) * 7 / 10) as u8).max(15);
                 bitrate = (u64::from(self.state.bitrate_kbps) * u64::from(fps)
                     / u64::from(self.state.fps)) as u32;
-            } else if observed_kbps > 0 {
+            } else if !overload && observed_kbps > 0 {
                 let observed = (u64::from(observed_kbps) * 85 / 100) as u32;
                 bitrate = bitrate.min(observed.max(self.state.bitrate_kbps / 2));
             }
@@ -372,7 +424,13 @@ impl AdaptationController {
             } else {
                 (cur * 5).div_ceil(4)
             };
-            self.state.bitrate_kbps = next_bitrate.min(u64::from(self.max_bitrate_kbps)) as u32;
+            // Natural, unpaced trains can detect a faster path independently.
+            // Repeated percentage probes would compound past a stable bottleneck.
+            // A stale or low estimate must never cut bitrate on the upgrade path.
+            let probe_limit = u64::from(recovery_budget).max(cur);
+            self.state.bitrate_kbps = next_bitrate
+                .min(probe_limit)
+                .min(u64::from(self.max_bitrate_kbps)) as u32;
             if self.processing_tier > 0 {
                 self.processing_tier -= 1;
             } else {
@@ -383,7 +441,10 @@ impl AdaptationController {
                 .clamp(1, u64::from(self.base_fps)) as u8;
             self.state.fps = self.state.fps.max(affordable);
             self.refresh_dynamic();
-            self.healthy_since_ms = Some(self.now_ms);
+            // If capped, stay ready for the next pair of fresh measurements.
+            if self.state != before {
+                self.healthy_since_ms = Some(self.now_ms);
+            }
         }
         if self.state != before {
             let changed_bitrate_or_fps_from_adapt = fast_down
@@ -394,7 +455,7 @@ impl AdaptationController {
                         .is_some_and(|t| self.now_ms.saturating_sub(t) >= PRESSURE_DOWNGRADE_MS));
             if changed_bitrate_or_fps_from_adapt {
                 self.fast_cut_used |= fast_down;
-                self.change_cooldown_from_ms = if fast_down && !guided_severe_down {
+                self.change_cooldown_from_ms = if fast_down && !guided_severe_down && !overload {
                     self.change_cooldown_from_ms
                         .saturating_add(MIN_CHANGE_INTERVAL_MS)
                         .max(

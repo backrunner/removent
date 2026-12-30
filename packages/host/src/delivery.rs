@@ -1,4 +1,7 @@
 //! Measurements from actual media writes, shared with the control pump.
+mod feedback;
+mod pacing;
+pub use pacing::{DeltaDisposition, VideoPacer};
 use removent_net::RvpConnection;
 use std::sync::{
     Mutex,
@@ -19,12 +22,16 @@ pub(crate) struct DeliverySnapshot {
     pub healthy: Option<bool>,
     pub write_backpressure: bool,
     pub encoder_pressure: bool,
-    pub network_pressure: bool,
+    pub queue_congested: bool,
+    pub measured_downstream: bool,
+    pub ack_deficit: bool,
+    pub residual_gaps: bool,
     pub downstream_loss_pct: f32,
     pub min_rtt_ms: Option<f32>,
     pub queue_delay_ms: f32,
     pub transport_kbps: u32,
     pub cwnd_kbps: u32,
+    pub recovery_kbps: u32,
 }
 
 pub struct DeliveryHealth {
@@ -34,7 +41,11 @@ pub struct DeliveryHealth {
     pub(crate) allow_fallback: bool,
     /// Negotiated RFC 9221 QUIC DATAGRAM real-time delta video mode.
     pub video_datagram: bool,
+    video_delivery: bool,
+    video_repair: bool,
+    pub(crate) input_copy: bool,
     fallback: std::sync::atomic::AtomicBool,
+    pub(crate) probes: std::sync::OnceLock<tokio::sync::mpsc::Sender<pacing::Train>>,
     window: Mutex<Window>,
     conn: Option<RvpConnection>,
 }
@@ -47,6 +58,10 @@ impl Default for DeliveryHealth {
             last_discrete_input_ms: AtomicU64::new(0),
             allow_fallback: false,
             video_datagram: false,
+            video_delivery: false,
+            video_repair: false,
+            input_copy: false,
+            probes: Default::default(),
             fallback: Default::default(),
             window: Mutex::default(),
             conn: None,
@@ -56,6 +71,8 @@ impl Default for DeliveryHealth {
 
 #[derive(Default)]
 struct Window {
+    link: pacing::LinkRate,
+    feedback: feedback::Feedback,
     started: Option<Instant>,
     last_completed: Option<(Instant, bool)>,
     slow: bool,
@@ -82,6 +99,10 @@ impl DeliveryHealth {
             last_discrete_input_ms: AtomicU64::new(0),
             allow_fallback: false,
             video_datagram: false,
+            video_delivery: false,
+            video_repair: false,
+            input_copy: false,
+            probes: Default::default(),
             fallback: Default::default(),
             window: Mutex::new(Window {
                 sent_packets: path.sent_packets,
@@ -94,6 +115,17 @@ impl DeliveryHealth {
             }),
             conn: Some(conn),
         }
+    }
+
+    pub fn configure_media(&mut self, features: u64) {
+        use removent_proto::feature_bits::*;
+        self.input_copy =
+            features & INPUT_COPY != 0 && self.conn.as_ref().is_some_and(|c| !c.is_tcp());
+        self.video_datagram = features & VIDEO_DATAGRAM != 0;
+        self.video_delivery = self.video_datagram && features & VIDEO_DELIVERY != 0;
+        self.video_repair = self.video_datagram
+            && features & VIDEO_REPAIR != 0
+            && self.conn.as_ref().is_some_and(|c| !c.is_tcp());
     }
 
     fn stamp_ms(&self) -> u64 {
@@ -159,21 +191,16 @@ impl DeliveryHealth {
         }
     }
 
-    /// Latest observed downstream packet loss ratio (%) from the most recent window,
-    /// used to select real-time datagram FEC redundancy without extra locks on hot paths.
+    /// Exponentially weighted packet counts across adjacent observation windows.
     pub fn recent_loss_pct(&self) -> f32 {
-        let Some(conn) = &self.conn else {
-            return 0.0;
-        };
-        let window = self.window.lock().unwrap();
-        let path = conn.inner().stats().path;
-        let sent = path.sent_packets.saturating_sub(window.sent_packets);
-        let lost = path.lost_packets.saturating_sub(window.lost_packets);
-        if sent.max(lost) >= 4 {
-            (lost as f32 * 100.0 / sent.max(lost) as f32).min(100.0)
-        } else {
-            0.0
-        }
+        self.window.lock().unwrap().link.loss_pct(Instant::now())
+    }
+
+    pub(crate) fn reset_path(&self) {
+        let mut window = self.window.lock().unwrap();
+        window.link.reset();
+        window.feedback = Default::default();
+        window.queue_bloat_streak = 0;
     }
 
     pub fn encoder_limited(&self) {
@@ -253,6 +280,8 @@ impl DeliveryHealth {
         let mut min_rtt_ms = None;
         let mut queue_delay_ms = 0.0f32;
         let mut queue_congested = false;
+        let mut measured_downstream = false;
+        let mut ack_deficit = false;
         let mut transport_kbps = 0u32;
         let mut cwnd_kbps = 0u32;
         let media_bytes = std::mem::take(&mut window.media_written_bytes);
@@ -271,15 +300,15 @@ impl DeliveryHealth {
             window.lost_packets = path.lost_packets;
             window.tx_bytes = stats.udp_tx.bytes;
 
+            window.link.observe_loss(now, sent, lost);
             let loss_ratio = if sent.max(lost) > 0 {
                 lost as f64 / sent.max(lost) as f64
             } else {
                 0.0
             };
-            if lost > 0 && sent.max(lost) >= 4 {
-                downstream_loss_pct = (loss_ratio * 100.0).min(100.0) as f32;
-            }
-            loss = lost > 0 && loss_ratio > 0.02;
+            measured_downstream = sent >= 4 && !path.min_rtt.is_zero() && !conn.is_tcp();
+            downstream_loss_pct = window.link.loss_pct(now);
+            loss = downstream_loss_pct > 2.;
 
             if path.min_rtt > Duration::ZERO && path.sent_packets > 0 {
                 let base_ms = path.min_rtt.as_secs_f32() * 1000.0;
@@ -306,10 +335,17 @@ impl DeliveryHealth {
                 let rtt_kbps =
                     (path.cwnd as f64 * 8.0 / rtt_s / 1000.0).min(f64::from(u32::MAX)) as u32;
                 cwnd_kbps = bdp_kbps.min(rtt_kbps);
+                if let Some(rate) = window.link.estimate(now) {
+                    cwnd_kbps = cwnd_kbps.min(rate);
+                }
             }
 
             if sent >= 4 && elapsed_s >= 0.05 {
-                let good_ratio = (1.0 - loss_ratio).clamp(0.25, 1.0);
+                // QUIC declares losses for previous windows. A short interval
+                // after a cut can report more losses than new sends. Smooth
+                // the correction before using it as a rate signal.
+                let good_ratio =
+                    (1.0 - loss_ratio.min(f64::from(downstream_loss_pct) * 0.01)).clamp(0.05, 1.0);
                 let udp_kbps = (tx_bytes as f64 * 8.0 * good_ratio / elapsed_s / 1000.0)
                     .min(f64::from(u32::MAX)) as u32;
                 let drained_kbps = if media_bytes > 0 {
@@ -317,8 +353,35 @@ impl DeliveryHealth {
                 } else {
                     0
                 };
-                let raw_kbps = if drained_kbps > 0 {
-                    // Application media writes bounded by send_window reflect true ACK-drained rate.
+                // A short, populated ACK window can detect an abrupt drop before
+                // either cwnd or smoothed losses have caught up. Require three
+                // independent signals, and never infer capacity from idle traffic.
+                let ack = if measured_downstream
+                    && sent >= 32
+                    && lost <= sent
+                    && loss_ratio >= 0.10
+                    && queue_delay_ms >= 15.
+                    && drained_kbps > 0
+                    && !window.link.under_pressure(now)
+                {
+                    conn.inner()
+                        .recent_ack_kbps()
+                        .filter(|&r| u64::from(r) * 3 < u64::from(drained_kbps.min(udp_kbps)))
+                } else {
+                    None
+                };
+                ack_deficit = ack.is_some();
+                let overloaded =
+                    ack_deficit || queue_congested || (downstream_loss_pct >= 12. && lost > 0);
+                if overloaded && media_bytes > 0 {
+                    window.link.note_pressure(now, ack.unwrap_or(udp_kbps));
+                }
+                let raw_kbps = if let Some(rate) = ack {
+                    rate
+                } else if overloaded && udp_kbps > 0 {
+                    udp_kbps
+                } else if drained_kbps > 0 {
+                    // Exclude FEC bytes from useful throughput. Local writes alone do not imply delivery.
                     drained_kbps.min(udp_kbps.max(drained_kbps / 2))
                 } else {
                     udp_kbps
@@ -338,7 +401,8 @@ impl DeliveryHealth {
             .started
             .is_some_and(|t| t.elapsed() >= Duration::from_millis(100));
         let write_backpressure = std::mem::take(&mut window.slow_write) || stalled;
-        let healthy = if write_backpressure || window.slow || loss || queue_congested {
+        let healthy = if write_backpressure || window.slow || loss || queue_congested || ack_deficit
+        {
             Some(false)
         } else {
             window
@@ -349,7 +413,10 @@ impl DeliveryHealth {
         let encoder_pressure = std::mem::take(&mut window.slow);
         DeliverySnapshot {
             encoder_pressure,
-            network_pressure: write_backpressure || loss || queue_congested,
+            queue_congested,
+            measured_downstream,
+            ack_deficit,
+            residual_gaps: window.feedback.has_gaps(now),
             downstream_loss_pct,
             healthy,
             write_backpressure,
@@ -357,6 +424,7 @@ impl DeliveryHealth {
             queue_delay_ms,
             transport_kbps,
             cwnd_kbps,
+            recovery_kbps: window.link.recovery_rate(now).unwrap_or_default(),
         }
     }
 }

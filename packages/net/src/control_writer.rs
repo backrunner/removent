@@ -16,6 +16,7 @@ pub struct ControlWriter {
     pending_bytes: usize,
     write: Option<Write>,
     ending: bool,
+    input_copy: Option<crate::input_copy::Sender>,
     clipboard: Option<crate::clipboard::ClipboardSender>,
 }
 
@@ -28,8 +29,14 @@ impl ControlWriter {
             pending_bytes: 0,
             write: None,
             ending: false,
+            input_copy: None,
             clipboard: None,
         }
+    }
+
+    /// Enable only on the negotiated viewer-to-host stream, before the first command.
+    pub fn enable_input_copies(&mut self, conn: crate::RvpConnection) {
+        self.input_copy = crate::input_copy::Sender::new(conn);
     }
 
     pub fn with_clipboard(sink: ControlSink, clipboard: crate::clipboard::ClipboardSender) -> Self {
@@ -88,9 +95,13 @@ impl ControlWriter {
             };
             self.pending_bytes -= queued_size(&message);
             let mut sink = self.sink.take().expect("one control writer");
+            let copy = self.input_copy.as_mut().and_then(|tx| tx.prepare(&message));
             self.write = Some(Box::pin(async move {
                 let end = matches!(message, ControlMsg::SessionEnd { .. });
                 crate::session::send_control(&mut sink, message).await?;
+                if let Some(ticket) = copy {
+                    ticket.written();
+                }
                 if end {
                     sink.get_mut()
                         .finish()

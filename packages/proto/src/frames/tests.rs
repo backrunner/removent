@@ -405,6 +405,25 @@ fn appended_mobile_gesture_and_video_controls_roundtrip() {
             30,
         ),
         (ControlMsg::RequestH264, 33),
+        (
+            ControlMsg::VideoDelivery(crate::VideoDelivery {
+                frame_id: 88,
+                bytes_after_first: 7000,
+                span_us: 8123,
+                complete_frames: 12,
+                recovered_frames: 2,
+                gaps: 1,
+            }),
+            34,
+        ),
+        (
+            ControlMsg::VideoRepair {
+                frame_id: 95,
+                missing: 1 << 63,
+                remaining_ms: 32,
+            },
+            35,
+        ),
     ] {
         let wire = encode_control(&msg).unwrap();
         let (idx, _) = parse_varint(&wire[4..]).unwrap();
@@ -413,7 +432,7 @@ fn appended_mobile_gesture_and_video_controls_roundtrip() {
         assert_eq!(used, wire.len());
         assert_eq!(outcome, ControlDecodeOutcome::Msg(Box::new(msg)));
     }
-    assert_eq!(CONTROL_MSG_VARIANTS, 34);
+    assert_eq!(CONTROL_MSG_VARIANTS, 36);
 }
 
 #[test]

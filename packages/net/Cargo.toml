@@ -10,6 +10,7 @@ removent-core = { workspace = true }
 tokio = { workspace = true }
 futures = { workspace = true }
 quinn = { workspace = true }
+quinn-proto = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = "0.26"
 rcgen = { workspace = true }

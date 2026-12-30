@@ -1,9 +1,8 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const DATAGRAM_KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(200);
+pub(super) const DATAGRAM_KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_REORDER_FRAMES: usize = 8;
-const GAP_WAIT_THRESHOLD: Duration = Duration::from_millis(22);
 
 pub(super) fn request_keyframe_with_interval(
     cmd_tx: &mpsc::Sender<ControlMsg>,
@@ -97,37 +96,6 @@ pub(super) async fn video_stream_ingest_loop(
             .is_err()
         {
             return MediaTaskOutcome::VideoStreamClosed;
-        }
-    }
-}
-
-pub(super) async fn video_datagram_ingest_loop(
-    conn: RvpConnection,
-    out_tx: mpsc::Sender<IncomingVideoFrame>,
-) {
-    let mut assembler = removent_proto::VideoDatagramAssembler::new();
-    while let Ok(pkt) = conn.inner().read_datagram().await {
-        if pkt.first() != Some(&removent_proto::STREAM_TYPE_VIDEO_DATAGRAM) {
-            continue;
-        }
-        let Some((_frame_id, wire)) = assembler.receive(&pkt) else {
-            continue;
-        };
-        let Ok((hdr, _)) = parse_video_header(&wire) else {
-            continue;
-        };
-        if !payload_len_ok(hdr.payload_len)
-            || wire.len() != removent_proto::VIDEO_HEADER_LEN + hdr.payload_len as usize
-        {
-            continue;
-        }
-        let payload = wire[removent_proto::VIDEO_HEADER_LEN..].to_vec();
-        if out_tx
-            .send(IncomingVideoFrame { hdr, payload })
-            .await
-            .is_err()
-        {
-            break;
         }
     }
 }
@@ -327,10 +295,12 @@ impl DecoderDriver {
 /// - Absorbs brief reordering between reliable keyframe streams and QUIC datagram P-frames.
 /// - Jumps straight to newer keyframes across reference gaps without decoder corruption.
 /// - Requests a single throttled keyframe if an unrecovered multi-packet burst loss leaves
-///   a reference gap past [`GAP_WAIT_THRESHOLD`].
+///   a reference gap past the adaptive reorder deadline.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn video_sequenced_recv_loop(
     mut in_rx: mpsc::Receiver<IncomingVideoFrame>,
+    conn: RvpConnection,
+    order: Arc<reorder::Reorder>,
     bgra_tx: removent_core::latest::Sender<DecodedFrame>,
     cmd_tx: mpsc::Sender<ControlMsg>,
     last_kf: Arc<Mutex<Option<Instant>>>,
@@ -345,14 +315,23 @@ pub(super) async fn video_sequenced_recv_loop(
     let mut reorder_buf: BTreeMap<u64, (Instant, removent_proto::VideoFrameHeader, Vec<u8>)> =
         BTreeMap::new();
 
+    let mut window = reorder::ReorderWindow::default();
     while !bgra_tx.is_closed() {
-        let gap_deadline = if !reorder_buf.is_empty() {
-            reorder_buf
-                .values()
-                .next()
-                .map(|(at, _, _)| tokio::time::Instant::from_std(*at + GAP_WAIT_THRESHOLD))
+        let gap_deadline = if let Some(last) = last_decoded_id
+            && awaiting_keyframe_since.is_none()
+            && !reorder_buf.is_empty()
+        {
+            reorder_buf.values().map(|v| v.0).min().map(|start| {
+                order
+                    .deadline(
+                        last.saturating_add(1),
+                        start,
+                        window.wait(conn.inner().rtt()),
+                    )
+                    .into()
+            })
         } else if awaiting_keyframe_since.is_some() || driver.needs_retry_poll() {
-            let base = last_kf_poll_at.unwrap_or_else(Instant::now);
+            let base = *last_kf_poll_at.get_or_insert_with(Instant::now);
             Some(tokio::time::Instant::from_std(
                 base + Duration::from_millis(450),
             ))
@@ -384,7 +363,12 @@ pub(super) async fn video_sequenced_recv_loop(
                         reorder_buf.remove(&oldest_id);
                     }
                 }
-                reorder_buf.insert(id, (Instant::now(), incoming.hdr, incoming.payload));
+                let now = Instant::now();
+                if last_decoded_id.and_then(|n| n.checked_add(1)) == Some(id) {
+                    let first = reorder_buf.values().map(|v| v.0).min().unwrap_or(now);
+                    window.observe(now.saturating_duration_since(first));
+                }
+                reorder_buf.entry(id).or_insert((now, incoming.hdr, incoming.payload));
             }
             _ = async {
                 match gap_deadline {
@@ -392,7 +376,7 @@ pub(super) async fn video_sequenced_recv_loop(
                     None => std::future::pending::<()>().await,
                 }
             }, if gap_deadline.is_some() => {
-                if reorder_buf.is_empty()
+                if (reorder_buf.is_empty() || last_decoded_id.is_none())
                     && (awaiting_keyframe_since.is_some() || driver.needs_retry_poll())
                 {
                     let now = Instant::now();
@@ -434,6 +418,7 @@ pub(super) async fn video_sequenced_recv_loop(
                         .await
                     {
                         FrameDecodeAction::Decoded => {
+                            order.retire(kf_id);
                             last_decoded_id = Some(kf_id);
                             awaiting_keyframe_since = None;
                             last_kf_poll_at = None;
@@ -456,7 +441,7 @@ pub(super) async fn video_sequenced_recv_loop(
             let Some(last) = last_decoded_id else {
                 break;
             };
-            let next_id = last + 1;
+            let next_id = last.saturating_add(1);
             if let Some((_, hdr, payload)) = reorder_buf.remove(&next_id) {
                 match driver
                     .process_frame(
@@ -473,6 +458,7 @@ pub(super) async fn video_sequenced_recv_loop(
                     .await
                 {
                     FrameDecodeAction::Decoded => {
+                        order.retire(next_id);
                         last_decoded_id = Some(next_id);
                         awaiting_keyframe_since = None;
                         last_kf_poll_at = None;
@@ -512,6 +498,7 @@ pub(super) async fn video_sequenced_recv_loop(
                     .await
                 {
                     FrameDecodeAction::Decoded => {
+                        order.retire(kf_id);
                         last_decoded_id = Some(kf_id);
                         awaiting_keyframe_since = None;
                         continue;
@@ -525,10 +512,10 @@ pub(super) async fn video_sequenced_recv_loop(
                 }
             }
 
-            if let Some(&(earliest_at, _, _)) = reorder_buf.values().next() {
+            if let Some(earliest_at) = reorder_buf.values().map(|v| v.0).min() {
                 let now = Instant::now();
-                if now.saturating_duration_since(earliest_at) >= GAP_WAIT_THRESHOLD
-                    || reorder_buf.len() >= 3
+                if now >= order.deadline(next_id, earliest_at, window.wait(conn.inner().rtt()))
+                    || reorder_buf.len() >= MAX_REORDER_FRAMES
                 {
                     for (_, (_, hdr, payload)) in std::mem::take(&mut reorder_buf) {
                         let _ = feedback.received(hdr.pts_us, payload.len() + 27);

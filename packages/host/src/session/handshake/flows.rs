@@ -40,7 +40,7 @@ pub(super) async fn complete_quick_resume<F, Fut>(
     dynamic_video: bool,
     inline_video_quality: Option<removent_proto::VideoQuality>,
     allow_hevc_fallback: bool,
-    video_datagram: bool,
+    media_features: u64,
     cfg: &HostConfig,
     prepare_display: F,
 ) -> Result<ServedConnection, HostError>
@@ -147,7 +147,7 @@ where
     };
     Ok(finalize_established_session(
         allow_hevc_fallback,
-        video_datagram,
+        media_features,
         video_quality,
         hello.hello.device_name,
         peer_fp,
@@ -210,7 +210,7 @@ pub(super) fn build_fast_negotiation(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finalize_established_session(
     allow_hevc_fallback: bool,
-    video_datagram: bool,
+    media_features: u64,
     video_quality: Option<removent_proto::VideoQuality>,
     peer_name: String,
     peer_fp: String,
@@ -239,7 +239,8 @@ pub(super) fn finalize_established_session(
     (
         EstablishedSession {
             allow_hevc_fallback,
-            video_datagram,
+            video_datagram: media_features & removent_proto::feature_bits::VIDEO_DATAGRAM != 0,
+            media_features,
             video_quality,
             peer_name,
             peer_fp_hex: peer_fp,

@@ -37,8 +37,6 @@ impl Drop for AbortTaskOnDrop {
     }
 }
 
-/// Real-time deadline for queuing all QUIC datagram shards of one delta frame.
-const DATAGRAM_FRAME_SEND_DEADLINE: Duration = Duration::from_millis(45);
 /// Minimum stall time before an in-progress reliable keyframe write yields to
 /// a newer waiting keyframe via QUIC `RESET_STREAM` + fresh GOP stream.
 const GOP_RESET_STALL_THRESHOLD: Duration = Duration::from_millis(2500);
@@ -70,12 +68,21 @@ pub(super) fn spawn_video_writer(
     tokio::spawn(async move {
         let video_datagram = delivery.as_ref().is_some_and(|d| d.video_datagram);
         let mut stream_dirty = false;
+        let mut awaiting_anchor = false;
+        let mut pacer = crate::delivery::VideoPacer::default();
 
         while let Some(batch) = rx.recv().await {
             let mut batch_all_sent = true;
             for frame in batch.frames {
                 if frame.is_keyframe {
                     newer_kf_waiting.store(false, Ordering::Release);
+                    awaiting_anchor = false;
+                    if let Some(d) = &delivery {
+                        d.clear_repairs();
+                    }
+                } else if awaiting_anchor {
+                    batch_all_sent = false;
+                    continue;
                 }
 
                 // Real-time delta path: send non-keyframes over FEC-protected QUIC DATAGRAMs
@@ -83,76 +90,28 @@ pub(super) fn spawn_video_writer(
                 if video_datagram
                     && !frame.is_keyframe
                     && let Some(health) = &delivery
-                    && let Some(conn) = health.conn()
                 {
-                    let max_dgram = conn.inner().max_datagram_size().unwrap_or(0);
-                    // Native TLS-1.3 TCP already provides reliable ordered byte delivery,
-                    // so disable redundant XOR FEC parity shards on TCP while retaining
-                    // 1.3 KiB priority-preemptible datagram framing and pre-socket deadline shedding.
-                    let loss_pct = if conn.is_tcp() {
-                        0.0
-                    } else {
-                        health.recent_loss_pct()
-                    };
-                    let is_wan = !conn.is_tcp() && health.is_wan();
-                    if let Some(packets) = removent_proto::packetize_video_datagrams(
-                        frame.hdr.frame_id,
-                        &frame.wire,
-                        max_dgram,
-                        loss_pct,
-                        is_wan,
-                    ) {
-                        health.begin_write();
-                        let started = std::time::Instant::now();
-                        let deadline = tokio::time::Instant::now() + DATAGRAM_FRAME_SEND_DEADLINE;
-                        let mut total_bytes = 0usize;
-                        let mut dropped = false;
-                        let mut fallback_stream = false;
-
-                        for pkt in packets {
-                            let len = pkt.len();
-                            match tokio::time::timeout_at(
-                                deadline,
-                                conn.inner().send_datagram_wait(pkt),
-                            )
-                            .await
-                            {
-                                Ok(Ok(())) => {
-                                    total_bytes += len;
-                                }
-                                Ok(Err(
-                                    removent_net::quinn::SendDatagramError::ConnectionLost(_),
-                                )) => {
-                                    health.end_write();
-                                    return;
-                                }
-                                Ok(Err(_)) => {
-                                    fallback_stream = true;
-                                    break;
-                                }
-                                Err(_) => {
-                                    dropped = true;
-                                    break;
-                                }
-                            }
-                        }
-
-                        write_us_acc
-                            .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-                        if !fallback_stream {
-                            if dropped {
-                                health.note_write_stall();
-                                shared_dedup.lock().unwrap().reset();
-                                need_recovery_kf.store(true, Ordering::Release);
-                                writer_wake.notify_one();
-                                batch_all_sent = false;
-                            } else {
-                                health.end_write_bytes(total_bytes);
-                                sent_frames_acc.fetch_add(1, Ordering::Relaxed);
-                            }
+                    use crate::delivery::DeltaDisposition::*;
+                    let started = std::time::Instant::now();
+                    let disposition = pacer
+                        .send_delta(health, frame.hdr.frame_id, &frame.wire)
+                        .await;
+                    write_us_acc.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    match disposition {
+                        Closed => return,
+                        Stalled => {
+                            awaiting_anchor = true;
+                            shared_dedup.lock().unwrap().reset();
+                            need_recovery_kf.store(true, Ordering::Release);
+                            writer_wake.notify_one();
+                            batch_all_sent = false;
                             continue;
                         }
-                        health.end_write();
+                        Sent => {
+                            sent_frames_acc.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        Stream => {}
                     }
                 }
 
@@ -225,6 +184,7 @@ pub(super) fn spawn_video_writer(
                             health.note_write_stall();
                         }
                         shared_dedup.lock().unwrap().reset();
+                        awaiting_anchor = true;
                         stream_dirty = true;
                         batch_all_sent = false;
                         break;

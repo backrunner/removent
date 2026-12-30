@@ -40,11 +40,21 @@ impl Sample {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DeliveryContext {
     pub write_backpressure: bool,
+    /// Consecutive windows with elevated RTT during active sends.
+    pub queue_congested: bool,
+    /// Downstream packet counters and a base RTT were available this window.
+    pub measured_downstream: bool,
+    /// Fresh ACK throughput collapsed during simultaneous queue growth and loss.
+    pub ack_deficit: bool,
+    /// A reference gap remained after receiver recovery.
+    pub residual_gaps: bool,
     pub encoder_pressure: bool,
     /// Drained/delivered media throughput observed by the sender (kbps, 0 when unavailable).
     pub transport_kbps: u32,
     /// BBR congestion-window implied link capacity (kbps, 0 when unavailable).
     pub cwnd_kbps: u32,
+    /// Recent post-congestion packet dispersion estimate, zero outside recovery.
+    pub recovery_kbps: u32,
     /// Sender-observed QUIC queueing delay above base `min_rtt` (ms).
     pub queue_delay_ms: f32,
     /// True while the user is performing continuous interaction (drag, scroll, pointer/touch/gesture).

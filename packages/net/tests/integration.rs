@@ -623,3 +623,57 @@ async fn tcp_mux_handshake_control_media_reset_datagram_and_priority_preemption(
         .await
         .expect("dropping TcpMuxConnection handles must close peer promptly without leaking");
 }
+
+#[tokio::test]
+async fn input_copy_can_arrive_before_the_control_stream_without_double_delivery() {
+    use removent_proto::{KeyKind, KeyModifiers, feature_bits::INPUT_COPY, input_copy};
+    let (client, host, _, _, _eps, _cd, _hd) = setup_pair().await;
+    let mut hello = sample_hello("ClientMac");
+    hello.feature_bits |= INPUT_COPY;
+    let (c, h) = tokio::join!(
+        client.connect_handshake(hello),
+        host.accept_handshake(|_| HandshakeServer {
+            proto_version: PROTO_VERSION,
+            feature_bits: INPUT_COPY,
+            device_name: "HostLoop".into(),
+            resume_accepted: None,
+            peer_known: false,
+        })
+    );
+    let (_, mut tx, _client_rx) = c.unwrap();
+    let (_, _host_tx, mut rx) = h.unwrap();
+    let (mut reader, _clipboard) = removent_net::clipboard::ClipboardReader::new(host.clone());
+    reader.enable_input_copies(host);
+    let pair = [KeyKind::Down, KeyKind::Up].map(|kind| ControlMsg::KeyEvent {
+        vk_code: 9,
+        modifiers: KeyModifiers::SHIFT,
+        kind,
+        unicode: None,
+    });
+    let wire = input_copy::encode(1, &pair).unwrap();
+    client.inner().send_datagram(wire.clone().into()).unwrap();
+    for msg in &pair {
+        assert_eq!(
+            timeout(Duration::from_secs(2), reader.next(&mut rx))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            ControlItem::Msg(Box::new(msg.clone()))
+        );
+    }
+    client.inner().send_datagram(wire.into()).unwrap();
+    for msg in pair {
+        tx.send(msg).await.unwrap();
+    }
+    let ping = ControlMsg::Ping { ts_us: 77 };
+    tx.send(ping.clone()).await.unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), reader.next(&mut rx))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        ControlItem::Msg(Box::new(ping))
+    );
+}

@@ -10,6 +10,7 @@ pub const RESUME_WINDOW_SECS: u64 = 60;
 pub const STREAM_TYPE_VIDEO: u8 = 0x01;
 pub const STREAM_TYPE_AUDIO: u8 = 0x02;
 pub const STREAM_TYPE_VIDEO_DATAGRAM: u8 = 0x03;
+pub const STREAM_TYPE_INPUT_COPY: u8 = 0x04;
 /// QUIC `RESET_STREAM` code signaling an intentional GOP stream replacement
 /// (a fresh `STREAM_TYPE_VIDEO` uni-stream follows with a new keyframe).
 pub const VIDEO_STREAM_GOP_RESET: u32 = 1;
@@ -109,4 +110,12 @@ pub mod feature_bits {
     pub const FAST_START: u64 = 1 << 23;
     pub const FAST_QUALITY_SHIFT: u32 = 24;
     pub const FAST_QUALITY_MASK: u64 = 0b11 << FAST_QUALITY_SHIFT;
+    /// Receiver-local video packet dispersion and gap reports.
+    pub const VIDEO_DELIVERY: u64 = 1 << 26;
+    /// Deadline-limited selective retransmission of QUIC video data shards.
+    pub const VIDEO_REPAIR: u64 = 1 << 27;
+    pub const VIDEO_TRANSPORT: u64 = VIDEO_DATAGRAM | VIDEO_DELIVERY | VIDEO_REPAIR;
+    /// A viewer may send bounded duplicate QUIC datagrams for sparse input.
+    pub const INPUT_COPY: u64 = 1 << 28;
+    pub const INTERACTIVE_TRANSPORT: u64 = VIDEO_TRANSPORT | INPUT_COPY;
 }

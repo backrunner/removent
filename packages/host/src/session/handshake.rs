@@ -182,8 +182,8 @@ where
 
     let allow_hevc_fallback =
         hello.feature_bits & host_features & removent_proto::feature_bits::HEVC_WITH_FALLBACK != 0;
-    let video_datagram =
-        hello.feature_bits & host_features & removent_proto::feature_bits::VIDEO_DATAGRAM != 0;
+    let media_features =
+        hello.feature_bits & host_features & removent_proto::feature_bits::INTERACTIVE_TRANSPORT;
     let dynamic_video = hello.feature_bits & removent_proto::feature_bits::DYNAMIC_VIDEO != 0;
 
     let inline_video_quality = if !dynamic_video {
@@ -211,7 +211,7 @@ where
             dynamic_video,
             inline_video_quality,
             allow_hevc_fallback,
-            video_datagram,
+            media_features,
             cfg,
             prepare_display,
         )
@@ -296,7 +296,7 @@ where
                 .await?;
                 return Ok(finalize_established_session(
                     allow_hevc_fallback,
-                    video_datagram,
+                    media_features,
                     video_quality,
                     hello.hello.device_name,
                     peer_fp,
@@ -495,7 +495,7 @@ where
         sink.flush().await?;
         return Ok(finalize_established_session(
             allow_hevc_fallback,
-            video_datagram,
+            media_features,
             video_quality,
             hello.hello.device_name,
             peer_fp,
@@ -579,7 +579,7 @@ where
 
     Ok(finalize_established_session(
         allow_hevc_fallback,
-        video_datagram,
+        media_features,
         video_quality,
         hello.hello.device_name,
         peer_fp,

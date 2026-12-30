@@ -1,5 +1,5 @@
-Connect to a Removent 0.2.5 host over Wi-Fi, 5G cellular, or a private relay. Check text sharpness on static desktops, smooth scrolling and pointer motion during active gestures, fast reconnection after switching networks or resuming from background, and automatic connection fallback on networks that restrict UDP or QUIC traffic.
+Connect to a computer running Removent 0.2.7. Scroll a document, drag a window and type over Wi-Fi and cellular. Check how quickly the computer responds when bandwidth drops and how the picture recovers when the connection improves.
 
-During a session, hide and show the controls, switch between direct touch and trackpad, and rotate the device with the keyboard open.
+Try typing continuously, holding modifier keys and clicking repeatedly. Watch for missed, repeated or stuck keys and mouse buttons. Reconnect after changing networks.
 
-Please include your device, OS version, network type, protocol and steps to reproduce any issue. Leave out credentials and private screen content.
+Please include your device, OS version, connection type, network conditions and steps to reproduce any issue. Leave out credentials and private screen content.

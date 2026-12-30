@@ -269,7 +269,7 @@ pub fn capture_frame_rate(id: u32) -> u8 {
         .unwrap_or(0.0);
     if freq.is_finite() && freq > 0.0 {
         freq.ceil()
-            .clamp(1.0, f64::from(removent_proto::MAX_VIDEO_FPS)) as u8
+            .clamp(1.0, f32::from(removent_proto::MAX_VIDEO_FPS)) as u8
     } else {
         60
     }

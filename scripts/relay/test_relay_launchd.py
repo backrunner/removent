@@ -103,7 +103,7 @@ shutil.copyfile(source, args[args.index("--output") + 1])
             cli("restart", ok=False)
             assert status()["pid"] == pid and status()["running"]
             server.write_bytes(saved["server.toml"])
-            assert "Relay listening" in cli("logs", "--lines", "30")
+            assert f"address=127.0.0.1:{port}" in cli("logs", "--lines", "30")
             cli("stop")
             assert not status()["running"] and not status()["loaded"]
             assert not (config / "run/ready.pid").exists()

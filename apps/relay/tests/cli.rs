@@ -49,12 +49,25 @@ async fn generated_profiles_connect_to_the_binary_and_sigterm_preserves_identity
     assert!(!String::from_utf8_lossy(&output.stdout).contains(&client_config.token));
     let log_path = temp.path().join("relay.log");
     let log = fs::File::create(&log_path).unwrap();
+    // Wait for the same post-bind signal as the service manager, independent of log wording.
+    let mut command = Command::new(BINARY);
+    command
+        .arg("serve")
+        .arg(dir.join("server.toml"))
+        .env_remove("NOTIFY_SOCKET")
+        .env_remove("REMOVENT_RELAY_READY_FILE");
+    #[cfg(target_os = "linux")]
+    let notify = {
+        let ready_path = temp.path().join("notify.sock");
+        command.env("NOTIFY_SOCKET", &ready_path);
+        tokio::net::UnixDatagram::bind(&ready_path).unwrap()
+    };
+    #[cfg(target_os = "macos")]
+    let ready_path = dir.join("run/ready.pid");
+    #[cfg(target_os = "macos")]
+    command.env("REMOVENT_RELAY_READY_FILE", &ready_path);
     let mut process = Process(
-        Command::new(BINARY)
-            .arg("serve")
-            .arg(dir.join("server.toml"))
-            .env_remove("NOTIFY_SOCKET")
-            .env_remove("REMOVENT_RELAY_READY_FILE")
+        command
             .env("RUST_LOG", "info")
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
@@ -64,16 +77,33 @@ async fn generated_profiles_connect_to_the_binary_and_sigterm_preserves_identity
     );
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let log = fs::read_to_string(&log_path).unwrap();
-            assert!(process.0.try_wait().unwrap().is_none(), "{log}");
-            if log.contains("Relay listening") {
+            if let Some(status) = process.0.try_wait().unwrap() {
+                panic!(
+                    "Relay exited before readiness ({status}): {}",
+                    fs::read_to_string(&log_path).unwrap()
+                );
+            }
+            #[cfg(target_os = "macos")]
+            if fs::read_to_string(&ready_path).is_ok_and(|pid| pid == process.0.id().to_string()) {
                 break;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let mut buf = [0; 64];
+                match notify.try_recv(&mut buf) {
+                    Ok(n) => {
+                        assert_eq!(&buf[..n], b"READY=1");
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("Cannot read relay readiness: {e}"),
+                }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap();
+    .expect("Relay did not signal readiness within 10 seconds");
     let host = identity::load_or_create(
         &DataPaths {
             root: temp.path().join("host"),
@@ -115,7 +145,7 @@ async fn generated_profiles_connect_to_the_binary_and_sigterm_preserves_identity
     .unwrap();
     assert!(status.success());
     let local_log = fs::read_to_string(dir.join("data/logs/removent-relay.log")).unwrap();
-    assert!(local_log.contains("Relay listening"));
+    assert!(local_log.contains(&format!("address={address}")));
     assert!(!local_log.contains(&host_config.token));
     assert!(!local_log.contains(&client_config.token));
     drop((host_tunnel, viewer_tunnel));

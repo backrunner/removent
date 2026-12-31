@@ -424,6 +424,28 @@ fn appended_mobile_gesture_and_video_controls_roundtrip() {
             },
             35,
         ),
+        (ControlMsg::WatchTextInput { enabled: true }, 36),
+        (
+            ControlMsg::Gamepad(Some(crate::GamepadState {
+                buttons: 0xf3ff,
+                lx: i16::MIN,
+                ry: i16::MAX,
+                right_trigger: 255,
+                ..Default::default()
+            })),
+            38,
+        ),
+        (ControlMsg::Gamepad(None), 38),
+        (ControlMsg::WatchGamepad { enabled: true }, 39),
+        (ControlMsg::GamepadUnavailable, 40),
+        (
+            ControlMsg::TextInputFocus(crate::TextInputFocus::Inactive),
+            37,
+        ),
+        (
+            ControlMsg::TextInputFocus(crate::TextInputFocus::Active([10, 20, 30, 65535])),
+            37,
+        ),
     ] {
         let wire = encode_control(&msg).unwrap();
         let (idx, _) = parse_varint(&wire[4..]).unwrap();
@@ -432,7 +454,7 @@ fn appended_mobile_gesture_and_video_controls_roundtrip() {
         assert_eq!(used, wire.len());
         assert_eq!(outcome, ControlDecodeOutcome::Msg(Box::new(msg)));
     }
-    assert_eq!(CONTROL_MSG_VARIANTS, 36);
+    assert_eq!(CONTROL_MSG_VARIANTS, 41);
 }
 
 #[test]

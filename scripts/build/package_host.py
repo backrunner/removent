@@ -52,6 +52,7 @@ shutil.copy2('assets/branding/AppIcon.icns', host / 'Contents/Resources/AppIcon.
     'CFBundleLocalizations': ['en', 'zh-Hans'],
     'LSMinimumSystemVersion': '26.0',
     'LSUIElement': True,
+    'GCSupportedGameControllers': [{'ProfileName': 'ExtendedGamepad'}],
     'NSScreenCaptureUsageDescription': 'Share your screen with devices you approve.',
     'NSAccessibilityUsageDescription': 'Let approved devices control this Mac.',
 }))

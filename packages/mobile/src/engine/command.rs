@@ -65,6 +65,10 @@ pub enum Command {
     Keyframe {
         generation: u64,
     },
+    WatchTextInput {
+        generation: u64,
+        enabled: bool,
+    },
     Sync {
         command: removent_client::cloud_sync::Command,
     },

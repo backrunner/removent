@@ -186,7 +186,7 @@ WSS 容器冷启动时，仅允许凭据唯一定位一个离线房间的控制�
 Hello{ app_version, device_name, os_ver, caps[] }
 HelloAck{ proto_version, caps[], resume_token_opt }
 ```
-- `feature_bits`：按位声明扩展（bit0=file-transfer, bit1=two-way-audio, bit2=hdr, bit5=software AV1 temporal units, bit9=dynamic video profiles, bit10=automation RPC, bit11=automation handover, bit12=H264_ONLY（兼容模式下使用 H.264）, bit13=automation driver（桌面 Cua Driver 窗口与浏览器桥接）, bit14=mobile host（移动触控被控端）, bit15=trackpad gestures（触控板手势转发）, bit19=MEDIA_PAUSE, bit20=NETWORK_HINT, bit21=HEVC_WITH_FALLBACK（可切回 H.264）, bit22=VIDEO_DATAGRAM（QUIC Datagram + 自适应 XOR FEC 实时增量视频与可重置关键帧流）, bit23=FAST_START（1-RTT 合并会话准入、协商与恢复，bit24..=25 内联携带初始 `VideoQuality` 档位）, bit26=VIDEO_DELIVERY, bit27=VIDEO_REPAIR, bit28=INPUT_COPY）。
+- `feature_bits`：按位声明扩展（bit0=file-transfer, bit1=two-way-audio, bit2=hdr, bit5=software AV1 temporal units, bit9=dynamic video profiles, bit10=automation RPC, bit11=automation handover, bit12=H264_ONLY（兼容模式下使用 H.264）, bit13=automation driver（桌面 Cua Driver 窗口与浏览器桥接）, bit14=mobile host（移动触控被控端）, bit15=trackpad gestures（触控板手势转发）, bit19=MEDIA_PAUSE, bit20=NETWORK_HINT, bit21=HEVC_WITH_FALLBACK（可切回 H.264）, bit22=VIDEO_DATAGRAM（QUIC Datagram + 自适应 XOR FEC 实时增量视频与可重置关键帧流）, bit23=FAST_START（1-RTT 合并会话准入、协商与恢复，bit24..=25 内联携带初始 `VideoQuality` 档位）, bit26=VIDEO_DELIVERY, bit27=VIDEO_REPAIR, bit28=INPUT_COPY, bit29=TEXT_INPUT_FOCUS, bit30=GAMEPAD, bit31=LOCAL_GAMEPAD）。
 - 版本不兼容且无公共特性集 → `Error{code=VersionMismatch}` 后关流。
 
 ### 5.2 会话协商
@@ -288,6 +288,18 @@ enum ControlMsg {
     RequestH264,
     VideoDelivery(VideoDelivery), // 34
     VideoRepair { frame_id: u64, missing: u64, remaining_ms: u16 }, // 35
+    WatchTextInput { enabled: bool }, // 36
+    TextInputFocus(TextInputFocus), // 37
+    Gamepad(Option<GamepadState>), // 38
+    WatchGamepad { enabled: bool }, // 39
+    GamepadUnavailable, // 40
+}
+
+enum TextInputFocus { Inactive, Active([u16; 4]) }
+
+struct GamepadState {
+    buttons: u16, left_trigger: u8, right_trigger: u8,
+    lx: i16, ly: i16, rx: i16, ry: i16,
 }
 
 struct VideoDelivery {
@@ -296,6 +308,27 @@ struct VideoDelivery {
 }
 ```
 注：鼠标坐标为目标显示器像素空间（逻辑像素 × 缩放后）的 `f32`；移动端 `TouchEvent`（最多 10 个触点）采用相对当前视频帧区域的 `[0..=65535]` 归一化坐标 `u16`，并支持 `MOBILE_HOST` 导航与锁屏/通知栏等 `SystemAction`。`MOBILE_HOST` 会声明 `AUTOMATION | AUTOMATION_HANDOVER`，不声明 `AUTOMATION_DRIVER`（不在移动端开启 Browser Use）。声明 `TRACKPAD_GESTURES`（bit 15）时，控制端可通过 `TrackpadGesture` 转发双指缩放、旋转、智能缩放、页面导航及系统调度中心/桌面切换手势（`delta` 为增量变化量）。枚举变体只增不改义（§8）。
+
+被控端声明 `TEXT_INPUT_FOCUS`（bit 29）且会话允许输入时，控制端可发送
+`WatchTextInput { enabled: true }` 订阅输入焦点，发送 `false` 取消。默认不订阅。
+macOS 被控端通过辅助功能查询当前共享显示器上的输入框或插入位置，每 250 毫秒
+最多查询一次，媒体暂停时停止查询。仅在首次订阅、焦点变化或再次点击后发送结果。
+`Active` 的四个值依次为左、上、右、下边界，相对共享显示器归一化至 `[0..=65535]`。
+`Inactive` 表示当前没有可见输入焦点，或前台应用明确不提供输入焦点。查询超时等临时错误不发送结果。通知不含输入内容、
+选择范围索引、应用身份或控件名称。旧版被控端不会收到订阅请求。
+
+手柄的两个方向分别协商，均要求会话具有输入权限，默认关闭。
+
+- 双方声明 `GAMEPAD`（bit 30）时，控制端可用 `Gamepad(Some(state))` 接入并更新一个虚拟手柄。
+  Windows 被控端需要可用的 ViGEmBus，Linux 被控端需要能读写 `/dev/uinput`。macOS 被控端仅支持手柄回传和键盘映射。
+  全零保持连接并松开所有按键，`Gamepad(None)` 断开。设备创建或写入失败时，被控端回复
+  `GamepadUnavailable` 并停止注入，直到收到断开请求。控制端不会自动改发键盘事件。
+- 双方声明 `LOCAL_GAMEPAD`（bit 31）时，控制端可用 `WatchGamepad` 单独订阅或取消被控端的实体手柄。
+  被控端在订阅期间每隔至少 4 毫秒采样，首次订阅及状态改变时返回 `Gamepad`，无设备时返回 `None`。
+  本机游戏直接接收硬件输入，远端收到的状态只用于本地手柄接口和显示，不回送。
+- 按键位沿用 XInput 布局，bit 10 和 11 必须为零。左右扳机各取 0 到 255，两个摇杆的横轴向右为正，纵轴向上为正。
+  相邻模拟量更新可合并，按键变化、扳机离开零位或跨越 30、摇杆回中或离开中心、设备断开均分开传递。
+  媒体暂停或会话结束时，被控端停止采样并释放虚拟手柄。恢复后需要重新订阅。
 
 原生会话的 `ClipboardSync` 由独立低优先级 bidi 流发送：`CLP1` 四字节魔数，
 随后一条上述长度前缀消息，最后 FIN。每份快照最多 4 MiB、30 秒期限；每端同时
@@ -362,7 +395,9 @@ QUIC 可靠流在流内有序重传。Datagram 允许丢失和乱序，接收端
 - 主机仅缓存最近至多 8 帧、512 KiB 的原始数据分片，只响应 100 ms 内的帧，每帧最多一次，两次补发至少相隔 8 ms。发送队列超过 4 KiB、掩码越界或时间不足均忽略。补发使用原始 Datagram，入队最多等 2 ms。TCP 依赖自身可靠传输，不发 XOR 校验片和补发请求。
 - 缺口到期时丢弃依赖旧参考的增量帧，按 200 ms 最小间隔请求关键帧。两项扩展分别协商，旧端都不支持时沿用 XOR 和关键帧恢复。
 
-双方协商 `INPUT_COPY` 且会话允许输入时，控制端可通过同一条 QUIC 连接额外发送一次键盘事件（含修饰键变化）或鼠标按钮按下、松开的副本。所有事件仍经原有可靠流发送。TCP、旧端以及未授权输入的接收端只处理原有通道。
+双方协商 `INPUT_COPY` 且会话允许输入时，控制端可通过同一条 QUIC 连接额外发送一次键盘事件、鼠标按钮事件或已协商的手柄报告副本。所有事件仍经原有可靠流发送。TCP、旧端以及未授权输入的接收端只处理原有通道。
+
+手柄报告单独处理。Datagram 队列不超过 4 KiB 时，在开始可靠写入时立即尝试发送一个副本。下述 RTT、等待和批量发送策略仅适用于键盘及鼠标按钮。
 
 - 最小 RTT 至少 120 ms，或当前 RTT 至少 25 ms 且最近 3 秒观察到丢包，才启用副本。可靠写入成功后，后台任务等待至少 5 ms 再尝试提交副本。每 25 ms 最多一包，最多等待入队 2 ms。事件积压超过 25 ms 或 Datagram 队列超过 4 KiB 时放弃副本。
 - Datagram 为 `[0x04][u64 首序号，大端][1 至 8 个连续的完整控制帧]`，总长最多 384 字节。序号从每次会话协商结束后的 1 开始，合并移动事件后按实际控制流顺序递增。Ping、Pong、StatsReport、VideoDelivery 和 VideoRepair 不计数。独立剪贴板流也不参与计数。其余控制帧，包括未知控制帧，都占一个序号。

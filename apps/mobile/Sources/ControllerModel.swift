@@ -26,6 +26,11 @@ final class ControllerModel: ObservableObject {
     @Published var hostOS: RemoteHostOS = .macOS
     @Published var networkProfile: RemoteNetworkProfile = .normal
     @Published var supportsMediaPause = false
+    @Published private(set) var textFocusSession: UUID?
+    @Published private(set) var gamepadSession: UUID?
+    @Published private(set) var supportsGamepad = false
+    @Published private(set) var supportsLocalGamepad = false
+    let gameInput = GamepadInput()
     @Published var isBackgrounded = false { didSet { updateDisplayLinkPaused() } }
     @Published var authenticationMode = "pairing_code"
     @Published var certificatePrompt: CertificatePrompt?
@@ -79,12 +84,13 @@ final class ControllerModel: ObservableObject {
     var onFrame: ((CGImage) -> Void)?
     var onSurface: ((CVPixelBuffer, Int64, UInt64) -> Void)?
     var onCursor: ((RemoteCursorUpdate) -> Void)?
+    var onTextFocus: ((RemoteTextFocus) -> Void)?
     private var lastPresentedPTS: Int64?
     private var lastPresentedTime: CFTimeInterval?
     private var presentationGaps: [Double] = []
     let managesServices: Bool
     var servicesStarted = false
-    private var handle: OpaquePointer?
+    private(set) var handle: OpaquePointer?
     var credentialStoragePath: String?
     var generation: UInt64 = 0
     var displayLink: CADisplayLink?
@@ -277,6 +283,8 @@ final class ControllerModel: ObservableObject {
             throw MobileError.message("Controller returned an invalid session")
         }
         generation = value.uint64Value
+        endGamepadSession()
+        textFocusSession = nil
         clipboardSync.resetForNewSession()
         retryCommand = command; sessionTitle = title; error = nil; sessionFailure = nil
         recovering = false; cancelReconnectBanner(); networkOverlay = false; networkOffline = false
@@ -297,8 +305,10 @@ final class ControllerModel: ObservableObject {
         }
     }
     func disconnect(dismiss: Bool = true) {
+        endGamepadSession()
         let result = try? call(["op":"disconnect"]) as? [String:Any]
         generation = (result?["generation"] as? NSNumber)?.uint64Value ?? generation + 1
+        textFocusSession = nil
         clipboardSync.sessionDidEnd()
         recovering = false; cancelReconnectBanner(); networkOverlay = false; networkOffline = false
         suspendedInBackground = false; wasActiveBeforeBackground = false
@@ -335,27 +345,6 @@ final class ControllerModel: ObservableObject {
             status = authenticationMode == "pairing_code" ? L("Waiting for the computer…", "正在等待电脑确认…") : L("Authenticating…", "正在验证身份…")
         } catch { self.error = error.localizedDescription }
     }
-    func input(_ event: [String:Any]) {
-        guard ready && !recovering else { return }
-        do { try call(["op":"input", "generation":generation, "event":event]) }
-        catch { self.error = error.localizedDescription; disconnect(dismiss:false) }
-    }
-    func text(_ text: String) {
-        // Bound the cross-language input queue. IME commits are usually short.
-        if text.unicodeScalars.count > 64 {
-            error = L("Use clipboard to send longer text.", "请通过剪贴板发送较长文本。")
-        } else { input(["kind":"text", "text":text]) }
-    }
-    func key(_ code: Int, modifiers: Int = 0) {
-        input(["kind":"key", "code":code, "modifiers":modifiers, "down":true])
-        input(["kind":"key", "code":code, "modifiers":0, "down":false])
-    }
-    func sendTouch(phase: String, points: [[String: Any]]) {
-        input(["kind": "touch", "phase": phase, "points": points])
-    }
-    func sendSystemAction(_ action: MobileSystemAction) {
-        input(["kind": "system_action", "action": action.rawValue])
-    }
     @discardableResult
     func sendClipboard(_ text: String) -> Bool {
         do {
@@ -390,10 +379,13 @@ final class ControllerModel: ObservableObject {
             error = nil; return true
         } catch { self.error = error.localizedDescription; return false }
     }
-    func refresh() {
-        do { try call(["op":"keyframe", "generation":generation]) }
-        catch { self.error = error.localizedDescription }
+    private func endGamepadSession() {
+        gameInput.stop(release: false)
+        gamepadSession = nil
+        supportsGamepad = false
+        supportsLocalGamepad = false
     }
+
     func startDiscovery() {
         discovery.start(removent:discoverRemovent, vnc:discoverVNC, rdp:discoverRDP)
     }
@@ -541,6 +533,8 @@ final class ControllerModel: ObservableObject {
             default: status = L("Enter the PIN shown on the computer", "输入电脑上显示的配对码")
             }
         case "recovery":
+            endGamepadSession()
+            textFocusSession = nil
             recovering = true; audio.stop(); needsPIN = false; certificatePrompt = nil
             clipboardSync.sessionDidPause()
             networkOffline = event["offline"] as? Bool ?? false
@@ -575,6 +569,10 @@ final class ControllerModel: ObservableObject {
             isMobileHost = event["mobile_host"] as? Bool ?? false
             hostOS = RemoteHostOS.resolve(event["host_os"] as? String, codec: codec, isMobileHost: isMobileHost)
             supportsMediaPause = event["supports_media_pause"] as? Bool ?? false
+            gamepadSession = UUID()
+            supportsGamepad = event["gamepad"] as? Bool == true
+            supportsLocalGamepad = event["local_gamepad"] as? Bool == true
+            textFocusSession = event["supports_text_focus"] as? Bool == true ? UUID() : nil
             audioSampleRate = event["sample_rate"] as? Double ?? 48000
             audioChannels = event["channels"] as? Int ?? 2
             audioActive = false
@@ -600,6 +598,16 @@ final class ControllerModel: ObservableObject {
                 if sessionBookmarkID != nil { temporaryEditor = nil }
             }
             clipboardSync.sessionDidBecomeReady(generation: generation, enabled: remoteClipboard)
+        case "gamepad_unavailable":
+            guard ready, !recovering else {return}
+            if gameInput.configuration?.route == .native { gameInput.stop() }
+            supportsGamepad = false
+            error = L("The computer couldn't create a gamepad. Choose keyboard mapping in Game mode.",
+                      "电脑无法创建手柄，请在游戏模式中选择键盘映射。")
+        case "text_input_focus":
+            guard ready, !recovering, !isBackgrounded, textFocusSession != nil,
+                  let focus = RemoteTextFocus(bounds: event["bounds"]) else { return }
+            onTextFocus?(focus)
         case "audio_activity":
             audioActive = event["active"] as? Bool ?? false
             updateAudioOutput()
@@ -610,6 +618,8 @@ final class ControllerModel: ObservableObject {
                 ? L("Could not read Keychain. Enter the credentials again.", "无法读取钥匙串，请重新输入凭据。")
                 : L("Could not save credentials. Check Keychain access.", "无法保存凭据，请检查钥匙串权限。")
         case "closed":
+            endGamepadSession()
+            textFocusSession = nil
             recovering = false; cancelReconnectBanner(); networkOverlay = false; networkOffline = false
             clipboardSync.sessionDidEnd()
             ready = false; needsPIN = false; certificatePrompt = nil; isConnecting = false; isMobileHost = false; supportsMediaPause = false; audio.stop(); UIApplication.shared.isIdleTimerDisabled = false

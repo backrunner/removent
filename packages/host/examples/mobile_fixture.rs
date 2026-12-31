@@ -3,6 +3,7 @@
 use removent_core::{DataPaths, MemoryClipboard, PeersStore, TextClipboard};
 use removent_host::{HostConfig, HostInteractions, RecorderInputSink};
 use removent_net::{PinState, RvpConnection};
+use removent_proto::{KeyKind, MouseKind, TextInputFocus};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -129,7 +130,24 @@ async fn main() -> anyhow::Result<()> {
     }
     let pin = Arc::new(Mutex::new(String::new()));
     let pin_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let recorder = Arc::new(RecorderInputSink::default());
+    let gamepad = std::env::var("REMOVENT_FIXTURE_GAMEPAD").as_deref() == Ok("1");
+    let recorder = Arc::new(RecorderInputSink {
+        gamepad: gamepad.then(|| {
+            Arc::new(Mutex::new(removent_host::input_sink::RecordedGamepad {
+                local: Some(removent_proto::GamepadState {
+                    buttons: 0x2000,
+                    ly: 18000,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        }),
+        ..Default::default()
+    });
+    let text_focus = std::env::var("REMOVENT_FIXTURE_TEXT_FOCUS").as_deref() == Ok("1");
+    if text_focus {
+        *recorder.text_focus.lock().unwrap() = Some(TextInputFocus::Inactive);
+    }
     let clipboard = MemoryClipboard::new();
     clipboard
         .write("Removent mobile clipboard fixture")
@@ -192,11 +210,21 @@ async fn main() -> anyhow::Result<()> {
                 }
                 (touches, actions)
             };
+            let (reports, watching) = status_input
+                .gamepad
+                .as_ref()
+                .map(|p| {
+                    let pad = p.lock().unwrap();
+                    (pad.reports.clone(), pad.watching)
+                })
+                .unwrap_or_default();
             let invitation = removent_core::pairing_invitation::Invitation::load(&status_paths)
                 .ok()
                 .flatten();
             let body = serde_json::json!({"relay":std::env::var("REMOVENT_FIXTURE_RELAY").as_deref() == Ok("1"), "auth_mode":auth_mode, "otp":auth.totp().unwrap().generate(now).to_string(), "pin":*status_pin.lock().unwrap(),
-                "mobile_host":mobile_host, "touches":touches, "system_actions":system_actions,
+                "mobile_host":mobile_host, "text_focus":text_focus, "touches":touches, "system_actions":system_actions,
+                "gamepad":gamepad, "gamepad_reports":reports, "gamepad_watching":watching,
+                "focus_queries":status_input.focus_queries.load(std::sync::atomic::Ordering::Relaxed),
                 "pin_generation":status_generation.load(std::sync::atomic::Ordering::SeqCst),
                 "inputs":status_input.events.lock().unwrap().len(),
                 "typed_text":typed_text,
@@ -287,6 +315,10 @@ async fn main() -> anyhow::Result<()> {
                 continue;
             }
         };
+        let mut delivery = removent_host::delivery::DeliveryHealth::new(conn.clone());
+        delivery.configure_media(
+            session.media_features & !removent_proto::feature_bits::VIDEO_TRANSPORT,
+        );
         let deps = removent_host::ControlPumpDeps {
             automation: None,
             conn: conn.clone(),
@@ -300,7 +332,7 @@ async fn main() -> anyhow::Result<()> {
             clip_state: session.clip_state.clone(),
             cancel: session.cancel.clone(),
             peer_fp: Some(session.peer_fp_hex.clone()),
-            delivery: None,
+            delivery: Some(Arc::new(delivery)),
         };
         let pump = removent_host::spawn_control_pump(source, sink, deps, commands);
         let (tx, rx) = removent_core::latest::channel();
@@ -333,6 +365,11 @@ async fn main() -> anyhow::Result<()> {
         };
         let mut tick = tokio::time::interval(Duration::from_millis(10));
         let mut index = 0u64;
+        let mut processed = recorder.events.lock().unwrap().len();
+        let mut active = TextInputFocus::Inactive;
+        if text_focus {
+            *recorder.text_focus.lock().unwrap() = Some(active);
+        }
         loop {
             tokio::select! { _ = conn.inner().closed() => break, _ = tick.tick() => {} }
             if index.is_multiple_of(3) {
@@ -354,6 +391,29 @@ async fn main() -> anyhow::Result<()> {
                         for xx in x..x + 20 {
                             frame[(y * width + xx) * 4..(y * width + xx) * 4 + 4]
                                 .copy_from_slice(&[255, 255, 255, 255]);
+                        }
+                    }
+                    if text_focus {
+                        let events = recorder.events.lock().unwrap();
+                        for event in &events[processed..] {
+                            active = field_after(event, active, width, height);
+                        }
+                        processed = events.len();
+                        drop(events);
+                        *recorder.text_focus.lock().unwrap() = Some(active);
+                        for field in FIELDS {
+                            let [left, top, right, bottom] = field.map(usize::from);
+                            let color = if active == TextInputFocus::Active(field) {
+                                [255, 221, 130, 255]
+                            } else {
+                                [245, 245, 245, 255]
+                            };
+                            for y in top * height / 65535..bottom * height / 65535 {
+                                for x in left * width / 65535..right * width / 65535 {
+                                    let offset = (y * width + x) * 4;
+                                    frame[offset..offset + 4].copy_from_slice(&color);
+                                }
+                            }
                         }
                     }
                 }
@@ -392,4 +452,46 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+const FIELDS: [[u16; 4]; 2] = [[22000, 10500, 43535, 15500], [22000, 50035, 43535, 55035]];
+
+fn field_after(
+    event: &removent_host::RecordedInput,
+    active: TextInputFocus,
+    width: usize,
+    height: usize,
+) -> TextInputFocus {
+    use removent_host::RecordedInput::*;
+    match event {
+        Mouse {
+            kind: MouseKind::LeftUp,
+            x,
+            y,
+            ..
+        } => {
+            let (x, y) = (
+                (*x * 65535. / width as f32) as u16,
+                (*y * 65535. / height as f32) as u16,
+            );
+            FIELDS
+                .into_iter()
+                .find(|[l, t, r, b]| *l <= x && x <= *r && *t <= y && y <= *b)
+                .map_or(TextInputFocus::Inactive, TextInputFocus::Active)
+        }
+        Key {
+            kind: KeyKind::Down,
+            vk: 48,
+            ..
+        } => {
+            let next = usize::from(active == TextInputFocus::Active(FIELDS[0]));
+            TextInputFocus::Active(FIELDS[next])
+        }
+        Key {
+            kind: KeyKind::Down,
+            vk: 53,
+            ..
+        } => TextInputFocus::Inactive,
+        _ => active,
+    }
 }

@@ -2,7 +2,7 @@
 
 use removent_proto::{
     GestureKind, GesturePhase, KeyKind, KeyModifiers, MouseKind, ScrollPhase, SystemAction,
-    TouchPhase, TouchPoint,
+    TextInputFocus, TouchPhase, TouchPoint,
 };
 
 /// Mouse button bits carried in `MouseEvent.buttons` (client convention:
@@ -13,6 +13,12 @@ pub const BUTTON_MIDDLE: u8 = 1 << 2;
 
 /// Host-side input injection surface.
 pub trait InputSink: Send + Sync {
+    fn gamepad_features(&self) -> u64 {
+        0
+    }
+    fn gamepad_backend(&self) -> Option<Box<dyn crate::gamepad::Backend>> {
+        None
+    }
     /// Stateful sinks return a fresh coordinate mapper for each session.
     /// Stateless recorders may keep sharing the original sink.
     fn for_session(&self) -> Option<std::sync::Arc<dyn InputSink>> {
@@ -45,6 +51,13 @@ pub trait InputSink: Send + Sync {
     /// Default no-op (test recorders don't need it).
     fn set_capture_dims(&self, _width_px: u32, _height_px: u32) {}
     fn set_capture_display(&self, _display_id: u64) {}
+    fn supports_text_focus(&self) -> bool {
+        false
+    }
+    /// Blocking OS query. None means unavailable rather than loss of focus.
+    fn text_input_focus(&self) -> Option<TextInputFocus> {
+        None
+    }
     fn touch(&self, _phase: TouchPhase, _points: &[TouchPoint]) -> Result<(), String> {
         Ok(())
     }
@@ -89,6 +102,7 @@ fn display_geometry(display_id: u64) -> Option<removent_input::DisplayGeometry> 
 
 /// Real implementation: CGEvent injection (requires Accessibility permission).
 pub struct RealInputSink {
+    login_window: bool,
     /// Capture-frame pixel dims the peer's wire coordinates refer to. The
     /// capture is capped at 1920×1080, so on Retina displays capture pixels
     /// are smaller than physical pixels and must be rescaled before the
@@ -108,8 +122,15 @@ struct SessionInjection {
 }
 
 impl RealInputSink {
+    pub fn for_login_window() -> Self {
+        Self {
+            login_window: true,
+            ..Self::new()
+        }
+    }
     pub fn new() -> Self {
         Self {
+            login_window: false,
             capture_dims: std::sync::Mutex::new(None),
             capture_display: std::sync::atomic::AtomicU64::new(0),
             injection: Default::default(),
@@ -124,8 +145,38 @@ impl Default for RealInputSink {
 }
 
 impl InputSink for RealInputSink {
+    fn gamepad_features(&self) -> u64 {
+        if self.login_window {
+            0
+        } else {
+            crate::gamepad::capabilities()
+        }
+    }
+    fn gamepad_backend(&self) -> Option<Box<dyn crate::gamepad::Backend>> {
+        if self.login_window {
+            None
+        } else {
+            crate::gamepad::native()
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fn supports_text_focus(&self) -> bool {
+        true
+    }
+    #[cfg(target_os = "macos")]
+    fn text_input_focus(&self) -> Option<TextInputFocus> {
+        let id = self
+            .capture_display
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let display = removent_input::DisplayGeometry::by_id(id)?;
+        removent_automation::text_input_focus(display)
+    }
     fn for_session(&self) -> Option<std::sync::Arc<dyn InputSink>> {
-        Some(std::sync::Arc::new(Self::new()))
+        Some(std::sync::Arc::new(if self.login_window {
+            Self::for_login_window()
+        } else {
+            Self::new()
+        }))
     }
     fn mouse(
         &self,
@@ -230,6 +281,7 @@ impl InputSink for RealInputSink {
 /// loss, where the client never gets to send the release events.
 #[derive(Clone, Default)]
 pub struct InputReleaseTracker {
+    pub(crate) gamepad_held: bool,
     keys: std::collections::HashSet<u16>,
     /// Modifier keys currently held (tracked via FlagsChanged direction
     /// inference, since macOS FlagsChanged has no explicit down/up).
@@ -243,7 +295,8 @@ pub struct InputReleaseTracker {
 
 impl InputReleaseTracker {
     pub fn has_held_input(&self) -> bool {
-        !self.keys.is_empty()
+        self.gamepad_held
+            || !self.keys.is_empty()
             || self.mod_keys.iter().any(|vk| *vk != 0x39)
             || self.buttons != 0
             || self.scrolling.is_some()
@@ -407,9 +460,56 @@ pub enum RecordedInput {
 #[derive(Default)]
 pub struct RecorderInputSink {
     pub events: std::sync::Mutex<Vec<RecordedInput>>,
+    pub text_focus: std::sync::Mutex<Option<TextInputFocus>>,
+    pub focus_queries: std::sync::atomic::AtomicUsize,
+    pub gamepad: Option<std::sync::Arc<std::sync::Mutex<RecordedGamepad>>>,
+}
+
+#[derive(Default)]
+pub struct RecordedGamepad {
+    pub local: Option<removent_proto::GamepadState>,
+    pub reports: Vec<Option<removent_proto::GamepadState>>,
+    pub watching: bool,
+    pub samples: usize,
+    pub fail_attach: bool,
+}
+
+impl crate::gamepad::Backend for std::sync::Arc<std::sync::Mutex<RecordedGamepad>> {
+    fn write(&mut self, state: Option<removent_proto::GamepadState>) -> Result<(), String> {
+        let mut pad = self.lock().unwrap();
+        if state.is_some() && pad.fail_attach {
+            return Err("fixture unavailable".into());
+        }
+        pad.reports.push(state);
+        Ok(())
+    }
+    fn sample(&mut self, enabled: bool) -> Option<removent_proto::GamepadState> {
+        let mut pad = self.lock().unwrap();
+        pad.watching = enabled;
+        pad.samples += enabled as usize;
+        pad.local.filter(|_| enabled)
+    }
 }
 
 impl InputSink for RecorderInputSink {
+    fn gamepad_features(&self) -> u64 {
+        if self.gamepad.is_some() {
+            removent_proto::feature_bits::GAMEPAD | removent_proto::feature_bits::LOCAL_GAMEPAD
+        } else {
+            0
+        }
+    }
+    fn gamepad_backend(&self) -> Option<Box<dyn crate::gamepad::Backend>> {
+        Some(Box::new(self.gamepad.clone()?))
+    }
+    fn supports_text_focus(&self) -> bool {
+        self.text_focus.lock().unwrap().is_some()
+    }
+    fn text_input_focus(&self) -> Option<TextInputFocus> {
+        self.focus_queries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *self.text_focus.lock().unwrap()
+    }
     fn mouse(
         &self,
         display_id: u64,

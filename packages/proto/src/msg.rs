@@ -378,6 +378,65 @@ pub enum ControlMsg {
         missing: u64,
         remaining_ms: u16,
     },
+    /// Client → host. Opt in only on a host advertising TEXT_INPUT_FOCUS.
+    WatchTextInput {
+        enabled: bool,
+    },
+    /// Host → subscribed controller. Never carries text, selection offsets or app identity.
+    TextInputFocus(TextInputFocus),
+    /// Viewer -> host virtual device, or host -> viewer local-device mirror.
+    /// None disconnects the device. A neutral state keeps it attached.
+    Gamepad(Option<GamepadState>),
+    WatchGamepad {
+        enabled: bool,
+    },
+    /// The requested virtual device could not be attached or updated.
+    GamepadUnavailable,
+}
+
+/// One standard controller. The button word uses the XInput positions except
+/// the two reserved bits (10, 11). Positive Y is up. Triggers are independent.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(C)]
+pub struct GamepadState {
+    pub buttons: u16,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub lx: i16,
+    pub ly: i16,
+    pub rx: i16,
+    pub ry: i16,
+}
+
+impl GamepadState {
+    pub fn valid(self) -> bool {
+        self.buttons & 0x0c00 == 0
+    }
+
+    /// Replace only continuous motion. Preserve clicks, trigger transitions,
+    /// returns to center and the first report after a stick leaves center.
+    pub fn same_motion(self, next: Self) -> bool {
+        let edges = |p: Self| {
+            (
+                p.buttons,
+                p.left_trigger > 0,
+                p.right_trigger > 0,
+                p.left_trigger >= 30,
+                p.right_trigger >= 30,
+                (p.lx, p.ly) == (0, 0),
+                (p.rx, p.ry) == (0, 0),
+            )
+        };
+        edges(self) == edges(next)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextInputFocus {
+    Inactive,
+    /// Visible field or insertion rectangle [left, top, right, bottom] in
+    /// 0..=65535 coordinates of the shared display, independent of encoder scale.
+    Active([u16; 4]),
 }
 
 /// Aggregated per reporting window. Timing is local to the receiver and for

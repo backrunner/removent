@@ -25,6 +25,7 @@ pub fn ordered(msg: &ControlMsg) -> bool {
 pub fn eligible(msg: &ControlMsg) -> bool {
     match msg {
         ControlMsg::KeyEvent { .. } => true,
+        ControlMsg::Gamepad(state) => state.is_none_or(|pad| pad.valid()),
         ControlMsg::MouseEvent {
             x_px, y_px, kind, ..
         } => {
@@ -70,7 +71,7 @@ pub fn decode(packet: &[u8]) -> Option<(u64, Vec<ControlMsg>)> {
     let mut events = Vec::new();
     while !wire.is_empty() {
         // Refuse variable-length clipboard/file payloads before deserialization.
-        if events.len() == MAX_EVENTS || !matches!(wire.get(4), Some(11 | 13)) {
+        if events.len() == MAX_EVENTS || !matches!(wire.get(4), Some(11 | 13 | 38)) {
             return None;
         }
         let (ControlDecodeOutcome::Msg(msg), used) = decode_control(wire).ok()? else {

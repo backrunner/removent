@@ -71,6 +71,35 @@ pub struct DecodedFrame {
     pub pts_us: i64,
 }
 
+/// Host snapshots delivered between UI ticks. Keep short button presses and
+/// releases distinct, coalesce analog motion and bound stale data after stalls.
+#[derive(Default, Clone)]
+pub struct GamepadInbox(
+    Arc<Mutex<std::collections::VecDeque<Option<removent_proto::GamepadState>>>>,
+);
+
+impl GamepadInbox {
+    fn push(&self, report: Option<removent_proto::GamepadState>) {
+        let mut queue = self.0.lock().unwrap();
+        if let (Some(Some(prev)), Some(next)) = (queue.back_mut(), report)
+            && prev.same_motion(next)
+        {
+            *prev = next;
+            return;
+        }
+        if queue.len() == 32 {
+            queue.pop_front();
+        }
+        queue.push_back(report);
+    }
+    pub fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+    pub fn pop(&self) -> Option<Option<removent_proto::GamepadState>> {
+        self.0.lock().unwrap().pop_front()
+    }
+}
+
 /// An established client session.
 pub struct ClientSession {
     pub conn: RvpConnection,
@@ -79,6 +108,10 @@ pub struct ClientSession {
     /// Ordered UI input: coalesces adjacent motion while preserving transitions
     /// and the final pointer position during network backpressure.
     pub input_tx: crate::InputSender,
+    /// Dedicated input lane, independent of clipboard paste acknowledgements.
+    pub gamepad_tx: Option<crate::InputSender>,
+    pub local_gamepad: GamepadInbox,
+    pub gamepad_failure: removent_core::latest::Receiver<()>,
     pub negotiated: NegotiateAck,
     /// Host protocol features, distinct from the per-peer automation grant.
     pub host_features: u64,
@@ -88,6 +121,9 @@ pub struct ClientSession {
     pub decoded_bgra_rx: removent_core::latest::Receiver<DecodedFrame>,
     /// Latest remote cursor shape update (optional; hosts may omit cursor shapes).
     pub cursor_rx: removent_core::latest::Receiver<crate::CursorUpdate>,
+    /// Only available with input permission and an explicitly supporting host.
+    pub text_focus_watch: Option<tokio::sync::watch::Sender<bool>>,
+    pub text_focus_rx: removent_core::latest::Receiver<removent_proto::TextInputFocus>,
     /// Decoded PCM (consumed by playback).
     pub decoded_pcm_rx: mpsc::Receiver<crate::audio::DecodedAudio>,
     /// Most recent host quality directive (bitrate_kbps, fps, scale).

@@ -16,7 +16,9 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 mod command;
+mod input;
 pub use command::Command;
+use input::{GamepadLink, InputChannel};
 
 struct SuspendedSession {
     request: ConnectionRequest,
@@ -52,6 +54,8 @@ pub struct State {
     recovery: removent_client::recovery::Recovery,
     input: Option<InputChannel>,
     control: Option<mpsc::Sender<ControlMsg>>,
+    text_focus_watch: Option<tokio::sync::watch::Sender<bool>>,
+    gamepad: Option<GamepadLink>,
     probe: Option<mpsc::Sender<()>>,
     media_pause: Option<mpsc::Sender<bool>>,
     network_profile_tx: Option<mpsc::Sender<(removent_proto::NetworkProfile, u32)>>,
@@ -78,6 +82,8 @@ impl State {
         self.reported_audio_active = false;
         self.input = None;
         self.control = None;
+        self.text_focus_watch = None;
+        self.gamepad = None;
         self.probe = None;
         self.media_pause = None;
         self.network_profile_tx = None;
@@ -97,23 +103,6 @@ impl State {
             self.events.pop_front();
         }
         self.events.push_back(event);
-    }
-}
-
-enum InputChannel {
-    Ordered(removent_client::InputSender),
-    Rdp(mpsc::Sender<ControlMsg>),
-}
-impl InputChannel {
-    fn send(&self, message: ControlMsg) -> Result<()> {
-        match self {
-            Self::Ordered(tx) => tx
-                .try_send(message)
-                .map_err(|e| anyhow::anyhow!(e.to_string())),
-            Self::Rdp(tx) => tx
-                .try_send(message)
-                .map_err(|e| anyhow::anyhow!(e.to_string())),
-        }
     }
 }
 
@@ -296,7 +285,7 @@ impl Engine {
                     let state = changes.borrow_and_update().clone();
                     if matches!(state, removent_client::recovery::State::Offline | removent_client::recovery::State::Reconnecting { .. }) {
                         attempt.update(|s| {
-                            s.input = None; s.control = None; s.probe = None; s.media_pause = None; s.network_profile_tx = None; s.audio.clear(); s.pin = None; s.certificate = None; s.clipboard = None; s.remote_clipboard = None;
+                            s.input = None; s.control = None; s.text_focus_watch = None; s.gamepad = None; s.probe = None; s.media_pause = None; s.network_profile_tx = None; s.audio.clear(); s.pin = None; s.certificate = None; s.clipboard = None; s.remote_clipboard = None;
                             s.event(json!({"generation":attempt.generation, "type":"recovery",
                                 "offline":state == removent_client::recovery::State::Offline,
                                 "visible":matches!(state, removent_client::recovery::State::Offline | removent_client::recovery::State::Reconnecting { after_offline: true })}));
@@ -419,10 +408,20 @@ impl Engine {
             }
             Command::SetMediaPaused { generation, paused } => {
                 let s = self.shared.state.lock().unwrap();
-                if s.generation == generation
-                    && let Some(tx) = s.media_pause.as_ref()
-                {
-                    let _ = tx.try_send(paused);
+                if s.generation == generation {
+                    // Order pause/resume with controller detach/attach. A resume
+                    // overtaken by WatchGamepad would lose the subscription.
+                    if let Some(link) = &s.gamepad
+                        && link.features & removent_proto::feature_bits::MEDIA_PAUSE != 0
+                    {
+                        if link.tx.try_send(ControlMsg::MediaPause { paused }).is_err() {
+                            drop(s);
+                            self.stop();
+                            anyhow::bail!("Controller queue unavailable");
+                        }
+                    } else if let Some(tx) = s.media_pause.as_ref() {
+                        let _ = tx.try_send(paused);
+                    }
                 }
                 Ok(Value::Null)
             }
@@ -601,6 +600,17 @@ impl Engine {
                 let mut s = self.shared.state.lock().unwrap();
                 ensure!(s.generation == generation, "Connection was cancelled");
                 Ok(json!({"text": s.remote_clipboard.take()}))
+            }
+            Command::WatchTextInput {
+                generation,
+                enabled,
+            } => {
+                let s = self.shared.state.lock().unwrap();
+                ensure!(s.generation == generation, "Connection was cancelled");
+                if let Some(tx) = &s.text_focus_watch {
+                    tx.send_replace(enabled);
+                }
+                Ok(Value::Null)
             }
             Command::Keyframe { generation } => {
                 let s = self.shared.state.lock().unwrap();

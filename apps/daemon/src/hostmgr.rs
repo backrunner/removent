@@ -100,8 +100,12 @@ pub async fn run(state: Arc<DaemonState>) {
         );
         let cfg = HostRunnerConfig {
             paths: state.paths.clone(),
+            input_sink: Some(Arc::new(if settings.window_server_capture {
+                RealInputSink::for_login_window()
+            } else {
+                RealInputSink::new()
+            })),
             settings,
-            input_sink: Some(Arc::new(RealInputSink::new())),
             local_clip: Some(Arc::new(NsClipboard)),
         };
         let running = Arc::new(AtomicBool::new(true));

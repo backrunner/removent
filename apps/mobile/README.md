@@ -54,8 +54,9 @@ Session chrome caps text scaling at XXXL so controls stay above the landscape
 keyboard; forms and sheets retain full Dynamic Type, and key labels fit their rows.
 Connected sessions show the desktop behind floating controls, which fade after
 four idle seconds. Tap the up chevron to hide them and the down chevron to
-reveal them. The ellipsis opens **Session actions**. Controls stay visible
-while typing or using an action.
+reveal them. The keyboard button stays beside the down chevron so one tap
+opens the keyboard even when the other controls are hidden. The ellipsis
+opens **Session actions**. Controls stay visible while typing or using an action.
 
 Choose the input mode and open **Touch gestures** in Settings or Session
 actions. Both orientations initially fit the entire desktop. Pinch to zoom, or
@@ -64,8 +65,64 @@ target or slide one finger to pan the zoomed picture. In Trackpad, slide to
 move the pointer and tap anywhere to click at its position. Three fingers pan
 the zoomed picture in either mode. A two-finger tap right-clicks, a two-finger
 swipe scrolls the computer, and a long press followed by movement drags.
+Native touch on a supported mobile host sends touchscreen contacts.
 
-Opening the keyboard keeps the current picture scale and brings the last clicked point into the space above the shortcut row. When no field has been clicked, the fitted desktop stays entirely visible so an already-focused field can be found. A manually zoomed view keeps its center. The desktop can still be panned at its fitted scale while typing. Closing the keyboard restores the previous view center. The viewport updates with the current window size, including during rotation or folding.
+On iOS, turn on **Session actions → Game mode** to play using a connected
+extended gamepad, the on-screen controls, or both. Game mode starts off for
+each session. Tap the gamepad icon to hide the controls while keeping the
+physical controller active. The keyboard button temporarily switches to
+typing, and the close button exits game mode. Automatic keyboard opening
+pauses while playing. The layout and opacity settings persist on this device.
+
+- **Gamepad** sends one controller to a compatible Removent computer. It
+  preserves both sticks, analog triggers, directional pad and 10 buttons.
+  Windows uses an existing ViGEmBus installation to expose an Xbox 360
+  controller. Linux uses the kernel's uinput driver. The host service needs
+  read/write access to `/dev/uinput` and the game needs access to the resulting
+  input device. Removent does not install drivers or change device permissions.
+  An attachment failure stops controller output until you select another mode.
+  Linux refreshes held triggers when a game opens the controller so SDL2
+  can pick up the current pressure without another press.
+- **Keyboard mapping** is available on keyboard-capable connections including
+  macOS, older hosts, VNC and RDP. The left stick sends WASD. The right stick and
+  directional pad share the arrow keys. A, B, X and Y send Space, Esc, E and F.
+  The remaining controls show their assigned keys. This mode has no analog
+  output or independent second player.
+- **Show computer controller input** subscribes to one local physical pad on
+  supported Removent hosts. **Receive only** disables outgoing controls.
+  The computer continues to receive its own hardware input directly. The
+  host reads Game Controller on macOS, XInput on Windows or readable evdev
+  devices on Linux. Cyan shows the received state. The iOS app also drives
+  an app-local [virtual controller](https://developer.apple.com/documentation/gamecontroller/gcvirtualcontroller)
+  for the two sticks, face buttons, shoulders and triggers. The D-pad,
+  stick clicks and menu buttons remain visible on the custom overlay. Other
+  iOS apps do not receive input. No remote state feeds back to the computer.
+
+**Automatic keyboard** is off by default. Turn it on in **Settings → Remote
+session** or **Session actions → Control** to show the keyboard when a text
+field gains focus and hide it on blur. This preference applies to supported
+connections on this device. A keyboard opened manually stays open until
+dismissed. After a manual dismissal, tap a field or press Tab or Shift-Tab
+to resume automatic opening. Losing focus also clears the dismissal.
+
+**Keep input visible** is on by default in the same two menus. This setting
+works independently of automatic opening. Turn it off to keep the picture
+stationary when the keyboard opens. Both settings persist on this device.
+
+Updated Removent hosts on macOS can report the focused field or insertion
+rectangle using Accessibility. In an active session the controller requests
+this when automatic mode is on, or when the keyboard is open with **Keep
+input visible** enabled. Turning both options off stops focus queries. The
+notification contains geometry and focus state only. Some apps do not expose
+editable fields. VNC, RDP and hosts without focus reporting use manual opening.
+
+With **Keep input visible** on, the picture avoids the keyboard and shortcut
+row. It follows focus changes, including Tab and Shift-Tab, and uses the
+last click or native tap when
+field geometry is unavailable. With no target, the fitted desktop stays
+entirely visible and a manually zoomed view keeps its center. Pan even at
+fitted scale while typing. Closing the keyboard restores the previous view
+center. The viewport updates during rotation and window resizing.
 The session uses the system keyboard. Ordinary characters go directly to the
 computer, and input methods such as Pinyin forward text when it is committed.
 Hardware keyboards use US key positions and retain remote
@@ -116,6 +173,27 @@ for the one-time code test with local-only Bonjour registration. The separate
 `REMOVENT_FIXTURE_INVITATION=1` mode advertises over the LAN and listens on
 IPv4 interfaces.
 
+For the game mode and focus tests, run a desktop fixture with synthetic
+controller and text input events. No physical HID device is created.
+
+```sh
+REMOVENT_FIXTURE_AUTH=none REMOVENT_FIXTURE_GAMEPAD=1 REMOVENT_FIXTURE_TEXT_FOCUS=1 \
+  cargo run --locked -p removent-host --example mobile_fixture
+```
+
+To check native controller output, run the matching test on an isolated host
+with games closed. It connects a temporary device, presses buttons, moves
+sticks and triggers, checks the OS-reported state, then disconnects. Linux
+requires read/write access to `/dev/uinput` and read access to the created
+event device. Windows requires ViGEmBus and a free XInput slot.
+
+```sh
+# Linux
+cargo test --locked -p removent-host --lib gamepad::linux::tests::uinput_roundtrip -- --ignored --exact
+# Windows
+cargo test --locked -p removent-host --lib gamepad::windows::tests::vigem_xinput_roundtrip -- --ignored --exact
+```
+
 For `testRDPVideoAndInput`, start the one-shot loopback RDP server immediately
 before running that test. It serves synthetic frames, uses an ephemeral
 self-signed certificate, and checks that the client sends Esc. It stops after
@@ -128,6 +206,12 @@ cargo test --locked -p removent-client --test rdp_interop -- mobile_rdp_fixture 
 Set `REMOVENT_FIXTURE_MOBILE_HOST=1` and `REMOVENT_FIXTURE_AUTH=otp` to run
 `testUnattendedAuthenticationVideoAndInput` with native multi-touch. The fixture
 records touch coordinates, contact counts and system actions.
+
+For `testAutomaticKeyboardFollowsRemoteFocus`, run the loopback host with
+`REMOVENT_FIXTURE_AUTH=none REMOVENT_FIXTURE_TEXT_FOCUS=1`. It simulates
+two editable fields with click, Tab and blur events without reading the Mac's UI.
+The test checks all four combinations of the two settings. The fixture counts
+focus queries to verify that disabling both options stops polling.
 
 The suite also captures portrait, landscape, Chinese, and maximum Dynamic Type
 layouts. Repeat on an iPad simulator with dark appearance for tablet coverage.

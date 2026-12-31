@@ -342,6 +342,8 @@ async fn negotiate_on_connection(
                 | removent_proto::feature_bits::TRACKPAD_GESTURES
                 | removent_proto::feature_bits::MEDIA_PAUSE
                 | removent_proto::feature_bits::NETWORK_HINT
+                | removent_proto::feature_bits::GAMEPAD
+                | removent_proto::feature_bits::LOCAL_GAMEPAD
                 | removent_proto::feature_bits::INTERACTIVE_TRANSPORT
                 | cfg.video_quality.to_fast_feature_bits()
                 | if cfg.pairing_code.is_some() {

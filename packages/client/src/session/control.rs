@@ -15,8 +15,23 @@ pub(super) fn build_session(
     }
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlMsg>(64);
     let (input_tx, mut input_rx) = crate::input_queue::channel();
+    let (pad_tx, mut pad_rx) = crate::input_queue::bounded(64);
+    let local_gamepad = GamepadInbox::default();
+    let local_pad_tx = local_gamepad.clone();
+    let mut watching_pad = false;
+    let (failure_tx, gamepad_failure) = removent_core::latest::channel();
+    let pad_supported = cfg.caps.input
+        && host_features
+            & (removent_proto::feature_bits::GAMEPAD | removent_proto::feature_bits::LOCAL_GAMEPAD)
+            != 0;
+    let gamepad_tx = pad_supported.then_some(pad_tx);
     let (decoded_bgra_tx, decoded_bgra_rx) = removent_core::latest::channel();
     let (cursor_tx, cursor_rx) = removent_core::latest::channel();
+    let (text_focus_tx, text_focus_rx) = removent_core::latest::channel();
+    let supports_text_focus =
+        cfg.caps.input && host_features & removent_proto::feature_bits::TEXT_INPUT_FOCUS != 0;
+    let (watch_tx, mut watch_rx) = tokio::sync::watch::channel(false);
+    let text_focus_watch = supports_text_focus.then_some(watch_tx);
     let (decoded_pcm_tx, decoded_pcm_rx) = mpsc::channel(6);
 
     let resume_token = Arc::new(Mutex::new(ack.resume_token));
@@ -233,6 +248,30 @@ pub(super) fn build_session(
                         qos_bad_streak = 0;
                     }
                 }
+                Some(event) = pad_rx.recv(), if pad_supported && writer.accepts_commands() => {
+                    match &event.message {
+                        ControlMsg::MediaPause { paused } if host_features & removent_proto::feature_bits::MEDIA_PAUSE != 0 => {
+                            pump_net_state.lock().unwrap().paused = *paused;
+                            if *paused {
+                                watching_pad = false;
+                                local_pad_tx.clear();
+                            }
+                        }
+                        ControlMsg::WatchGamepad { enabled } if host_features & removent_proto::feature_bits::LOCAL_GAMEPAD != 0 => {
+                            watching_pad = *enabled;
+                            local_pad_tx.clear();
+                        }
+                        ControlMsg::Gamepad(state) if host_features & removent_proto::feature_bits::GAMEPAD != 0
+                            && state.is_none_or(|s| s.valid()) => {}
+                        _ => continue,
+                    }
+                    if writer.enqueue(event.message).is_err() {break;}
+                    pad_rx.record_sent(event.queued_at,true);
+                }
+                Ok(()) = watch_rx.changed(), if supports_text_focus && writer.accepts_commands() => {
+                    let enabled = *watch_rx.borrow_and_update();
+                    if writer.enqueue(ControlMsg::WatchTextInput { enabled }).is_err() { break; }
+                }
                 result = writer.progress(), if writer.has_pending() => {
                     if !matches!(result, Ok(false)) { break; }
                 }
@@ -283,6 +322,13 @@ pub(super) fn build_session(
                             ControlMsg::Pong { ts_us } => {
                                 pump_pong.store(ts_us, std::sync::atomic::Ordering::Relaxed);
                             }
+                            ControlMsg::TextInputFocus(focus) if supports_text_focus && *watch_rx.borrow() => {
+                                let _ = text_focus_tx.send(focus);
+                            }
+                            ControlMsg::Gamepad(pad) if watching_pad && pad.is_none_or(|p| p.valid()) => {
+                                local_pad_tx.push(pad);
+                            }
+                            ControlMsg::GamepadUnavailable if pad_supported => { let _ = failure_tx.send(()); }
                             ControlMsg::CursorShape {
                                 w,
                                 h,
@@ -369,10 +415,15 @@ pub(super) fn build_session(
         conn,
         cmd_tx,
         input_tx,
+        gamepad_tx,
+        local_gamepad,
+        gamepad_failure,
         resume_token,
         negotiated: ack,
         decoded_bgra_rx,
         cursor_rx,
+        text_focus_watch,
+        text_focus_rx,
         decoded_pcm_rx,
         last_quality,
         last_pong_us,

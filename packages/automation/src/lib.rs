@@ -14,6 +14,8 @@ pub use control::ManualInput;
 mod driver;
 #[cfg(target_os = "macos")]
 mod native;
+#[cfg(target_os = "macos")]
+pub use native::text_input_focus;
 #[cfg(any(target_os = "linux", windows))]
 mod portable;
 pub type Outcome = Result<Value, Failure>;

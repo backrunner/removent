@@ -77,7 +77,7 @@ fn running() -> Result<Vec<(Identity, Retained<NSRunningApplication>)>, Failure>
         })
         .collect())
 }
-fn frontmost() -> Option<i32> {
+pub(super) fn frontmost() -> Option<i32> {
     // Public but deprecated Process Manager compatibility API: NSWorkspace's
     // foreground getter also stays stale without a main AppKit run loop. Keep
     // this isolated until the headless host owns such a loop. Never fall back

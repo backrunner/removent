@@ -129,6 +129,7 @@ fn queued_size(message: &ControlMsg) -> usize {
 fn same_motion(a: &ControlMsg, b: &ControlMsg) -> bool {
     use removent_proto::MouseKind;
     match (a, b) {
+        (ControlMsg::Gamepad(Some(a)), ControlMsg::Gamepad(Some(b))) => a.same_motion(*b),
         (
             ControlMsg::MouseEvent {
                 display_id: a,

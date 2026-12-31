@@ -27,6 +27,19 @@ pub struct ControlPumpDeps {
     pub delivery: Option<Arc<crate::delivery::DeliveryHealth>>,
 }
 
+impl ControlPumpDeps {
+    pub(super) fn gamepad_features(&self) -> u64 {
+        self.input
+            .as_ref()
+            .filter(|_| self.caps.input)
+            .map_or(0, |sink| {
+                self.delivery
+                    .as_ref()
+                    .map_or_else(|| sink.gamepad_features(), |health| health.gamepad_features)
+            })
+    }
+}
+
 /// Minimum interval between KeyframeRequests (protocol.md §7.1).
 pub(crate) const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(500);
 

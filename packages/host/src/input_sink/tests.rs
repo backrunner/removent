@@ -1,5 +1,25 @@
 use super::*;
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_gamepad_is_receive_only() {
+    let input = RealInputSink::new().for_session().unwrap();
+    assert_eq!(
+        input.gamepad_features(),
+        removent_proto::feature_bits::LOCAL_GAMEPAD
+    );
+    let mut device = input.gamepad_backend().unwrap();
+    assert!(device.write(Some(Default::default())).is_err());
+    assert!(device.write(None).is_ok());
+}
+
+#[test]
+fn login_window_never_exposes_or_creates_gamepads() {
+    let input = RealInputSink::for_login_window().for_session().unwrap();
+    assert_eq!(input.gamepad_features(), 0);
+    assert!(input.gamepad_backend().is_none());
+}
+
 #[test]
 fn release_after_resize_keeps_the_same_relative_position() {
     let sink = RecorderInputSink::default();

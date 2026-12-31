@@ -6,6 +6,8 @@ import UIKit
 final class NativeTouchOverlay: UIView {
     weak var model: ControllerModel?
     weak var imageView: UIView?
+    var onTap: ((CGPoint) -> Void)?
+    private var tapStart: CGPoint?
     private var activeIDs: [ObjectIdentifier: UInt32] = [:]
 
     override init(frame: CGRect) {
@@ -18,6 +20,7 @@ final class NativeTouchOverlay: UIView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func cancelActiveTouches() {
+        tapStart = nil
         guard !activeIDs.isEmpty else { return }
         activeIDs.removeAll()
         // Cancel the entire contact stream at the host's last known positions.
@@ -33,6 +36,7 @@ final class NativeTouchOverlay: UIView {
                 added = true
             }
         }
+        tapStart = added && activeIDs.count == 1 && touches.count == 1 ? touches.first?.location(in: self) : nil
         guard added else { return }
         let allTouches = event?.allTouches ?? touches
         let payload = allTouches.compactMap { touch -> [String: Any]? in
@@ -45,6 +49,8 @@ final class NativeTouchOverlay: UIView {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let start = tapStart, let point = touches.first?.location(in: self),
+           hypot(point.x - start.x, point.y - start.y) > 10 { tapStart = nil }
         let source = event?.allTouches ?? touches
         let payload = source.compactMap { touch -> [String: Any]? in
             guard activeIDs[ObjectIdentifier(touch)] != nil else { return nil }
@@ -66,6 +72,12 @@ final class NativeTouchOverlay: UIView {
         }
         if !lifted.isEmpty {
             model?.sendTouch(phase: "up", points: lifted)
+            if let start = tapStart, let end = touches.first?.location(in: self),
+               hypot(end.x - start.x, end.y - start.y) <= 10, activeIDs.isEmpty, let point = lifted.first,
+               let x = point["x_norm"] as? Int, let y = point["y_norm"] as? Int {
+                onTap?(CGPoint(x: CGFloat(x) / 65535, y: CGFloat(y) / 65535))
+            }
+            tapStart = nil
         }
     }
 

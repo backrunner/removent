@@ -67,6 +67,17 @@ impl Sender {
         if !input_copy::eligible(msg) {
             return None;
         }
+        // Gamepad snapshots have a continuous real-time deadline. Send a
+        // bounded early copy now, without delaying or replacing the stream.
+        // The receiver's common sequence also covers keyboard/mouse barriers.
+        if matches!(msg, ControlMsg::Gamepad(_)) {
+            if self.conn.inner().queued_media_bytes() <= 4096
+                && let Some(wire) = input_copy::encode(self.seq, std::slice::from_ref(msg))
+            {
+                let _ = self.conn.inner().send_datagram(wire.into());
+            }
+            return None;
+        }
         let path = self.conn.inner().stats().path;
         let at = Instant::now();
         if path.lost_packets > self.lost {

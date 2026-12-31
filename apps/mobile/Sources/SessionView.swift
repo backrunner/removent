@@ -6,7 +6,12 @@ struct SessionView: View {
     @AppStorage("touchMode") private var touchMode = TouchMode.direct
     @State private var sessionTouchMode: TouchMode?
     @State private var fitRequest = 0
-    @State private var keyboard = false
+    @AppStorage("automaticRemoteKeyboard") private var automaticKeyboard = false
+    @AppStorage("keepRemoteInputVisible") private var keepInputVisible = true
+    @State private var keyboardState = SessionKeyboard.hidden
+    @State private var game = GameMode()
+    @AppStorage("gamepadSwapped") private var swapGamepad = false
+    @AppStorage("gamepadOpacity") private var gamepadOpacity = 0.85
     @State private var fnKeys = false
     @State private var stats = false
     @State private var certificateAlertPresented = false
@@ -25,6 +30,23 @@ struct SessionView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
+    private var keyboard: Bool { keyboardState.visible }
+    private var inputAllowed: Bool {
+        scenePhase == .active && model.ready && !model.recovering && !model.networkOverlay
+            && !actions && !actionsPresented
+    }
+    private var activeGame: GamepadConfiguration? {
+        guard game.enabled, !keyboard, inputAllowed, !model.isBackgrounded, let session = model.gamepadSession,
+              game.route != .native || model.supportsGamepad,
+              game.route != .monitor || model.supportsLocalGamepad else { return nil }
+        return GamepadConfiguration(session: session, route: game.route,
+                                    mirror: model.supportsLocalGamepad && (game.mirror || game.route == .monitor))
+    }
+    private var focusSubscription: UUID? {
+        guard inputAllowed, keyboardState.needsTextFocus(automatic: automaticKeyboard && !game.enabled, keepVisible: keepInputVisible) else { return nil }
+        return model.textFocusSession
+    }
+
     var body: some View {
         NavigationStack {
             GeometryReader { safeGeometry in
@@ -34,6 +56,9 @@ struct SessionView: View {
                     // and iPad window resizing, including hardware keyboard use.
                     let viewport = Self.viewportSize(available: geometry.size, window: windowSize, ready: model.ready)
                     let frame = CGRect(origin: .zero, size: viewport)
+                    let gameInsets = game.enabled && (game.showControls || game.route == .monitor) && !keyboard && model.ready
+                        ? PadControl.pictureInsets(in: viewport, safe: safeGeometry.safeAreaInsets, picture: model.frameSize)
+                        : EdgeInsets()
                     let overlap = keyboard && model.ready ? frame.intersection(keyboardFrame) : .null
                     let basePadding = safeGeometry.safeAreaInsets.bottom + 8
                     let coversShortcuts = !overlap.isEmpty && overlap.maxY > frame.maxY - basePadding - shortcutsHeight
@@ -42,16 +67,19 @@ struct SessionView: View {
                                          y: frame.minY + safeGeometry.safeAreaInsets.top,
                                          width: max(1, frame.width - safeGeometry.safeAreaInsets.leading - safeGeometry.safeAreaInsets.trailing),
                                          height: max(1, frame.height - safeGeometry.safeAreaInsets.top - bottomPadding - shortcutsHeight - 4))
-                    let typingViewport = overlap.isEmpty ? nil : Self.uncoveredArea(in: visible, avoiding: overlap)
+                    // Even with a hardware keyboard the shortcut row occupies part of the picture.
+                    let typingViewport = keyboard && model.ready && keepInputVisible
+                        ? Self.uncoveredArea(in: visible, avoiding: overlap) : nil
 
                     ZStack(alignment: .topLeading) {
-                        RemoteCanvas(model: model, keyboard: $keyboard, modifiers: $modifiers,
+                        RemoteCanvas(model: model, keyboard: $keyboardState, automaticKeyboard: automaticKeyboard && !game.enabled,
+                                     focusSubscription: focusSubscription, modifiers: $modifiers,
                                      touchMode: effectiveTouchMode, fitRequest: fitRequest, typingViewport: typingViewport,
-                                     inputAllowed: scenePhase == .active && !model.recovering && !model.networkOverlay
-                                         && !actions && !actionsPresented,
+                                     inputAllowed: inputAllowed && !(game.enabled && game.route == .monitor),
                                      onWindowSizeChange: { windowSize = $0 },
                                      onKeyboardFrameChange: { keyboardFrame = $0 })
-                            .frame(width: viewport.width, height: viewport.height)
+                            .frame(width: viewport.width, height: viewport.height - gameInsets.top - gameInsets.bottom)
+                            .padding(gameInsets)
                             .accessibilityIdentifier("remoteCanvas")
                             .accessibilityLabel(L("Remote desktop", "远程桌面"))
                             .accessibilityValue("\(model.receivedFrames)")
@@ -88,7 +116,13 @@ struct SessionView: View {
                             .padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
                             .padding(12).padding(.top, model.ready ? safeGeometry.safeAreaInsets.top + 64 : 0)
                         }
-                        if model.ready {
+                        if model.ready && game.enabled && !keyboard && !model.networkOverlay {
+                            gameControls
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .padding(safeGeometry.safeAreaInsets)
+                                .allowsHitTesting(inputAllowed)
+                        } else if model.ready && controlsVisible {
                             VStack {
                                 if !keyboard { sessionHeader }
                                 Spacer(minLength: 0)
@@ -108,20 +142,22 @@ struct SessionView: View {
                             .padding(.horizontal, max(12, max(safeGeometry.safeAreaInsets.leading, safeGeometry.safeAreaInsets.trailing)))
                             .padding(.top, safeGeometry.safeAreaInsets.top + 8)
                             .padding(.bottom, bottomPadding)
-                            .opacity(controlsVisible ? 1 : 0)
-                            .allowsHitTesting(controlsVisible && !model.networkOverlay)
-                            .accessibilityHidden(!controlsVisible || model.networkOverlay)
-                            if !controlsVisible && !model.networkOverlay {
+                            .allowsHitTesting(!model.networkOverlay)
+                            .accessibilityHidden(model.networkOverlay)
+                        } else if model.ready && !model.networkOverlay {
+                            HStack(spacing: 0) {
+                                keyboardButton
                                 Button(action: revealControls) {
                                     Image(systemName: "chevron.down").frame(width: 44, height: 44).contentShape(Rectangle())
                                 }
-                                    .modifier(SessionGlass())
-                                    .padding(.top, safeGeometry.safeAreaInsets.top + 8)
-                                    .padding(.trailing, max(12, safeGeometry.safeAreaInsets.trailing))
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                                    .accessibilityLabel(L("Show controls", "显示操作栏"))
-                                    .accessibilityIdentifier("showSessionControls")
+                                .accessibilityLabel(L("Show controls", "显示操作栏"))
+                                .accessibilityIdentifier("showSessionControls")
                             }
+                            .buttonStyle(.plain)
+                            .modifier(SessionGlass())
+                            .padding(.top, safeGeometry.safeAreaInsets.top + 8)
+                            .padding(.trailing, max(12, safeGeometry.safeAreaInsets.trailing))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                         }
                         if model.ready && model.reconnectingBanner && !model.networkOverlay {
                             HStack(spacing: 8) {
@@ -165,20 +201,34 @@ struct SessionView: View {
         .ignoresSafeArea(.keyboard, edges: model.ready ? .all : [])
         .onChange(of: model.ready) { _, ready in
             if !ready {
+                game = GameMode()
                 scrollingShortcuts = false
                 sessionTouchMode = nil
-                keyboard = false; fnKeys = false; modifiers = 0; keyboardFrame = .zero
+                keyboardState = .hidden; fnKeys = false; modifiers = 0; keyboardFrame = .zero
                 actions = false
             }
             revealControls()
         }
         .onChange(of: model.recovering) { _, recovering in
             if recovering {
-                keyboard = false; fnKeys = false; modifiers = 0; keyboardFrame = .zero
+                keyboardState = .hidden; fnKeys = false; modifiers = 0; keyboardFrame = .zero
                 actions = false
             }
         }
         .onChange(of: keyboard) { _, _ in scrollingShortcuts = false; revealControls() }
+        .onChange(of: focusSubscription, initial: true) { _, session in
+            model.watchTextInput(session != nil)
+        }
+        .onChange(of: game.enabled) { _, enabled in
+            if enabled { keyboardState = .hidden; fnKeys = false; modifiers = 0 }
+            revealControls()
+        }
+        .onChange(of: model.supportsGamepad) { _, supported in
+            if !supported && game.route == .native { game = GameMode() }
+        }
+        .onChange(of: activeGame, initial: true) { _, config in model.configureGamepad(config) }
+        .onDisappear { model.gameInput.stop(); model.watchTextInput(false) }
+        .onChange(of: automaticKeyboard) { keyboardState.automaticChanged() }
         .onChange(of: fnKeys) { _, _ in scrollingShortcuts = false; revealControls() }
         .onChange(of: windowSize) {
             // A rotation or window resize moves every target. Allow a full idle
@@ -248,7 +298,7 @@ struct SessionView: View {
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { controlsVisible = false }
     }
     private var canHideControls: Bool {
-        model.ready && !keyboard && !actions && !actionsPresented && !scrollingShortcuts
+        model.ready && !game.enabled && !keyboard && !actions && !actionsPresented && !scrollingShortcuts
             && !UIAccessibility.isVoiceOverRunning && !UIAccessibility.isSwitchControlRunning
     }
     private func shortcutScrollChanged(_ previous: ScrollPhase, _ current: ScrollPhase) {
@@ -265,6 +315,42 @@ struct SessionView: View {
         }
             .accessibilityLabel(L("Session actions", "会话操作"))
             .disabled(!model.ready).accessibilityIdentifier("sessionMenu")
+    }
+    private var gameControls: some View {
+        ZStack(alignment: .topTrailing) {
+            if game.showControls || game.route == .monitor {
+                GamepadOverlay(input: model.gameInput, route: game.route, swapped: swapGamepad)
+                    .opacity(gamepadOpacity)
+                    .padding(.top, 50)
+            }
+            HStack(spacing: 8) {
+                if game.mirror || game.route == .monitor {
+                    ComputerGamepadStatus(input: model.gameInput)
+                }
+                Spacer(minLength: 0)
+                gameToolbar.layoutPriority(1)
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+    }
+
+    private var gameToolbar: some View {
+        HStack(spacing: 0) {
+            if game.route != .monitor {
+                Button { game.showControls.toggle() } label: {
+                    Image(systemName: game.showControls ? "gamecontroller.fill" : "gamecontroller")
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel(game.showControls ? L("Hide controller", "隐藏屏幕手柄") : L("Show controller", "显示屏幕手柄"))
+                .accessibilityIdentifier("toggleGamepad")
+                keyboardButton
+            }
+            actionsButton
+            Button { game = GameMode() } label: {
+                Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel(L("Exit game mode", "退出游戏模式"))
+            .accessibilityIdentifier("exitGameMode")
+        }.buttonStyle(.plain).modifier(SessionGlass())
     }
     private var sessionHeader: some View {
         HStack {
@@ -291,32 +377,6 @@ struct SessionView: View {
         .accessibilityElement(children: .contain)
     }
 
-    private var connectionState: some View {
-        GeometryReader { geometry in
-            ScrollView {
-                VStack(spacing: 16) {
-                    if model.certificateDestination != nil {
-                        Image(systemName: "checkmark.shield").font(.system(size: 32)).foregroundStyle(.tint)
-                        Text(model.status).font(.headline).multilineTextAlignment(.center)
-                    } else if model.isConnecting {
-                        ProgressView().controlSize(.large)
-                        Text(model.status).font(.headline).multilineTextAlignment(.center)
-                    } else {
-                        disconnected
-                    }
-                    if (model.certificateDestination != nil || model.isConnecting), let error = model.error {
-                        Label(error, systemImage: "exclamationmark.circle")
-                            .font(.footnote).textSelection(.enabled)
-                    }
-                }
-                .frame(maxWidth: 420).padding(24)
-                .frame(maxWidth: .infinity, minHeight: geometry.size.height.isFinite ? max(0, geometry.size.height) : 0)
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .background(Color(uiColor: .systemGroupedBackground))
-        }
-    }
-
     private var networkRecovery: some View {
         ScrollView {
             VStack(spacing: 16) {
@@ -338,63 +398,6 @@ struct SessionView: View {
         .defaultScrollAnchor(.center, for: .alignment)
         .dynamicTypeSize(dynamicTypeSize)
         .accessibilityIdentifier("networkDisconnectedOverlay")
-    }
-
-    private var disconnected: some View {
-        let editor = model.sessionEditor
-        let updateCredentials = (model.savedCredentialsRejected || model.sessionFailure == .vncAuthentication)
-            && editor != nil
-        return VStack(spacing: 16) {
-            Image(systemName: updateCredentials ? "key" : "network.slash")
-                .font(.system(size: 32)).foregroundStyle(.secondary).accessibilityHidden(true)
-            Text(updateCredentials ? L("Check sign-in details", "请检查登录信息") : model.status)
-                .font(.title3.bold()).multilineTextAlignment(.center)
-            if let failure = model.sessionFailure {
-                Text(failure.advice).font(.subheadline).foregroundStyle(Color(.mobileSecondaryText))
-                    .multilineTextAlignment(.center)
-                    .accessibilityIdentifier("sessionRecoveryHint")
-            } else if let error = model.error {
-                Text(error).font(.subheadline).foregroundStyle(Color(.mobileSecondaryText))
-                    .multilineTextAlignment(.center).textSelection(.enabled)
-            }
-            if updateCredentials, let editor {
-                editButton(editor).buttonStyle(PrimaryActionStyle())
-            } else {
-                reconnectButton.buttonStyle(PrimaryActionStyle())
-            }
-            if updateCredentials {
-                reconnectButton.buttonStyle(.glass)
-            } else if let editor {
-                editButton(editor).buttonStyle(.glass)
-            }
-            if model.sessionFailure != nil, !model.savedCredentialsRejected, let error = model.error {
-                DisclosureGroup {
-                    Text(error).font(.footnote).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityIdentifier("sessionDiagnostic")
-                } label: {
-                    Text(L("Technical details", "技术详情")).font(.subheadline)
-                        .frame(minHeight: 44)
-                }
-                .tint(Color(.mobileLink))
-            }
-        }
-        .controlSize(.large)
-    }
-
-    private var reconnectButton: some View {
-        Button { model.retry() } label: {
-            Label(L("Reconnect", "重新连接"), systemImage: "arrow.clockwise")
-                .frame(maxWidth: .infinity)
-        }
-    }
-
-    private func editButton(_ editor: ConnectionEditor) -> some View {
-        Button { editConnection(editor) } label: {
-            Label(L("Edit connection", "编辑连接"), systemImage: "pencil")
-                .frame(maxWidth: .infinity)
-        }
-        .accessibilityIdentifier("editDisconnectedConnection")
     }
 
     static let functionKeys: [(title: String, code: Int)] = [
@@ -449,19 +452,26 @@ struct SessionView: View {
             .accessibilityIdentifier("remoteKeys")
             .onScrollPhaseChange(shortcutScrollChanged)
             Divider().frame(height: 24)
-            Button { keyboard.toggle() } label: {
-                Image(systemName: keyboard ? "keyboard.chevron.compact.down" : "keyboard")
-                    .frame(width: 48, height: 44).contentShape(Rectangle())
-            }
-                .accessibilityLabel(L("Keyboard", "键盘"))
-                .accessibilityValue(keyboard ? L("Shown", "已显示") : L("Hidden", "已隐藏"))
-                .accessibilityIdentifier("remoteKeyboard")
+            keyboardButton
         }
         .font(.callout.weight(.medium)).buttonStyle(.plain).foregroundStyle(.primary)
         .padding(6).modifier(SessionGlass())
         .frame(maxWidth: 780)
         .accessibilityElement(children: .contain)
     }
+    private var keyboardButton: some View {
+        Button {
+            keyboardState = keyboard ? .dismissed : .manual
+        } label: {
+            Image(systemName: keyboard ? "keyboard.chevron.compact.down" : "keyboard")
+                .frame(width: 48, height: 44).contentShape(Rectangle())
+        }
+        .accessibilityLabel(L("Keyboard", "键盘"))
+        .accessibilityValue(keyboard ? L("Shown", "已显示") : L("Hidden", "已隐藏"))
+        .accessibilityIdentifier("remoteKeyboard")
+        .disabled(!inputAllowed)
+    }
+
     private func toggleButton(_ title: String, name: String, selected: Bool, id: String? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) { shortcutLabel(title) }
             .background(selected ? Color.accentColor.opacity(0.22) : .clear, in: RoundedRectangle(cornerRadius: 12))
@@ -478,7 +488,12 @@ struct SessionView: View {
         }
     }
     private func key(_ title: String, name: String, code: Int) -> some View {
-        Button { model.key(code, modifiers: modifiers); revealControls() } label: { shortcutLabel(title) }
+        Button {
+            // Tab and Shift-Tab intentionally select a new field, just like a tap.
+            if code == 48 && modifiers & ~2 == 0 { keyboardState.selectedTarget() }
+            model.key(code, modifiers: modifiers)
+            revealControls()
+        } label: { shortcutLabel(title) }
             .accessibilityLabel(name).accessibilityIdentifier(title)
     }
     private func shortcutLabel(_ title: String) -> some View {
@@ -526,7 +541,7 @@ struct SessionView: View {
         }
         .modifier(MobileContentWidth())
         .navigationTitle(L("Clipboard", "剪贴板")).navigationBarTitleDisplayMode(.inline)
-        .onAppear { keyboard = false }
+        .onAppear { keyboardState.userDismissed() }
         .toolbar { doneAction }
     }
 
@@ -546,12 +561,15 @@ struct SessionView: View {
                     )
                     NavigationLink {
                         TouchGestureGuide(mode: effectiveTouchMode)
-                            .onAppear { keyboard = false }
+                            .onAppear { keyboardState.userDismissed() }
                             .toolbar { doneAction }
                     } label: {
                         Label(L("Touch gestures", "触控手势"), systemImage: "hand.draw")
                     }
+                    SessionKeyboardSettings(supported: model.textFocusSession != nil)
                 }
+                GameModeSettings(game: $game, swapped: $swapGamepad, opacity: $gamepadOpacity,
+                                 native: model.supportsGamepad, monitor: model.supportsLocalGamepad)
                 Section(L("Display", "画面")) {
                     Button { fitRequest += 1; actions = false } label: {
                         Label(L("Fit to screen", "适应屏幕"), systemImage: "arrow.down.right.and.arrow.up.left")

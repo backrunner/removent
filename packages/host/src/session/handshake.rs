@@ -135,8 +135,22 @@ where
         None => conn.read_client_hello().await?,
     };
 
-    let host_features =
+    let mut host_features =
         super::negotiation::server_feature_bits(cfg.mobile_host, automation_supported);
+    let pad_bits =
+        removent_proto::feature_bits::GAMEPAD | removent_proto::feature_bits::LOCAL_GAMEPAD;
+    if hello.feature_bits & pad_bits != 0
+        && let Some(sink) = &cfg.input_sink
+    {
+        host_features |= sink.gamepad_features() & hello.feature_bits & pad_bits;
+    }
+    if cfg
+        .input_sink
+        .as_ref()
+        .is_some_and(|sink| sink.supports_text_focus())
+    {
+        host_features |= removent_proto::feature_bits::TEXT_INPUT_FOCUS;
+    }
     let fast_start =
         (hello.feature_bits & host_features & removent_proto::feature_bits::FAST_START) != 0;
 
@@ -182,8 +196,9 @@ where
 
     let allow_hevc_fallback =
         hello.feature_bits & host_features & removent_proto::feature_bits::HEVC_WITH_FALLBACK != 0;
-    let media_features =
-        hello.feature_bits & host_features & removent_proto::feature_bits::INTERACTIVE_TRANSPORT;
+    let media_features = hello.feature_bits
+        & host_features
+        & (removent_proto::feature_bits::INTERACTIVE_TRANSPORT | pad_bits);
     let dynamic_video = hello.feature_bits & removent_proto::feature_bits::DYNAMIC_VIDEO != 0;
 
     let inline_video_quality = if !dynamic_video {

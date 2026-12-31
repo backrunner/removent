@@ -2923,6 +2923,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "evdev"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "25b686663ba7f08d92880ff6ba22170f1df4e83629341cba34cf82cd65ebea99"
+dependencies = [
+ "bitvec",
+ "cfg-if",
+ "libc",
+ "nix",
+]
+
+[[package]]
 name = "event-listener"
 version = "5.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6972,6 +6984,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-game-controller"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1962c1882c5abcedb18e5f01acffeaad7b3cbd0a9d4cd8f5ca259ba8a64cb9a3"
+dependencies = [
+ "bitflags 2.13.2",
+ "block2 0.6.2",
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "objc2-io-surface"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8792,9 +8819,13 @@ dependencies = [
  "bytes",
  "core-foundation 0.10.1",
  "des",
+ "evdev",
  "futures",
  "hex",
+ "inotify",
  "libc",
+ "objc2 0.6.5",
+ "objc2-game-controller",
  "pam-client",
  "rand 0.10.3",
  "removent-automation",
@@ -8811,6 +8842,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "vigem-client",
  "windows-sys 0.61.2",
  "zeroize",
 ]
@@ -11754,6 +11786,15 @@ version = "0.21.0"
 dependencies = [
  "apple-cf",
  "doom-fish-utils",
+]
+
+[[package]]
+name = "vigem-client"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b857e6f99efe1e1eb1e4dfb035de8ae7ec8ec56bd1928edcbd7c6e4427634d52"
+dependencies = [
+ "winapi",
 ]
 
 [[package]]

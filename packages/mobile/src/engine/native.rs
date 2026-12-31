@@ -266,7 +266,14 @@ pub(super) async fn run_native(
         let mut carried_local_clipboard = None;
         attempt.update(|s| {
             s.input = Some(InputChannel::Ordered(session.input_tx.clone()));
+            s.gamepad = session.gamepad_tx.clone().map(|tx| GamepadLink {
+                features: session.host_features,
+                tx,
+                local: session.local_gamepad.clone(),
+                watching: false,
+            });
             s.control = Some(session.cmd_tx.clone());
+            s.text_focus_watch = session.text_focus_watch.clone();
             s.probe = Some(probe_tx);
             s.media_pause = Some(pause_tx);
             s.network_profile_tx = Some(profile_tx);
@@ -294,6 +301,9 @@ pub(super) async fn run_native(
             "clipboard":clipboard, "refresh":true, "mobile_host":session.is_mobile_host(),
             "host_os":session.host_os(),
             "supports_media_pause":session.supports_media_pause(),
+            "supports_text_focus":session.text_focus_watch.is_some(),
+            "gamepad":session.gamepad_tx.is_some() && session.host_features & removent_proto::feature_bits::GAMEPAD != 0,
+            "local_gamepad":session.gamepad_tx.is_some() && session.host_features & removent_proto::feature_bits::LOCAL_GAMEPAD != 0,
             "supports_network_hint":session.supports_network_hint(),
             "fingerprint":hex::encode(peer_pin), "resolved":resolved}),
         );
@@ -314,6 +324,16 @@ pub(super) async fn run_native(
                         }
                         None => break,
                     }
+                }
+                Some(()) = session.gamepad_failure.recv(), if session.gamepad_tx.is_some() => {
+                    attempt.event(json!({"type":"gamepad_unavailable"}));
+                }
+                Some(focus) = session.text_focus_rx.recv(), if session.text_focus_watch.is_some() => {
+                    let bounds = match focus {
+                        removent_proto::TextInputFocus::Inactive => None,
+                        removent_proto::TextInputFocus::Active(bounds) => Some(bounds),
+                    };
+                    attempt.event(json!({"type":"text_input_focus", "bounds":bounds}));
                 }
                 cursor = session.cursor_rx.recv(), if cursor_open => {
                     match cursor {
@@ -368,7 +388,9 @@ pub(super) async fn run_native(
         };
         attempt.update(|s| {
             s.input = None;
+            s.gamepad = None;
             s.control = None;
+            s.text_focus_watch = None;
             s.probe = None;
             s.media_pause = None;
             s.network_profile_tx = None;

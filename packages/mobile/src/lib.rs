@@ -18,8 +18,62 @@ mod android_host;
 pub mod jni;
 
 use engine::Engine;
+use removent_proto::{ControlMsg, GamepadState};
 use serde_json::json;
 use std::ffi::{CStr, CString, c_char};
+
+/// Fixed-size gamepad reports bypass JSON. A null input detaches the device.
+/// # Safety
+/// Serialized live engine. A non-null state points to one initialized report.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_gamepad_send(
+    engine: *mut Engine,
+    generation: u64,
+    state: *const GamepadState,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        engine
+            .as_mut()
+            .is_some_and(|e| e.send_pad(generation, ControlMsg::Gamepad(state.as_ref().copied())))
+    }))
+    .unwrap_or(false)
+}
+/// # Safety
+/// Serialized live engine.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_gamepad_watch(
+    engine: *mut Engine,
+    generation: u64,
+    enabled: bool,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        engine
+            .as_mut()
+            .is_some_and(|e| e.send_pad(generation, ControlMsg::WatchGamepad { enabled }))
+    }))
+    .unwrap_or(false)
+}
+/// # Safety
+/// Serialized live engine. Output points to writable report storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_gamepad_read(
+    engine: *const Engine,
+    generation: u64,
+    out: *mut GamepadState,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        match engine.as_ref().and_then(|e| e.local_pad(generation)) {
+            None => 0,
+            Some(None) => -1,
+            Some(Some(report)) if !out.is_null() => {
+                out.write(report);
+                1
+            }
+            _ => 0,
+        }
+    }))
+    .unwrap_or(0)
+}
 
 fn string(value: impl ToString) -> *mut c_char {
     CString::new(value.to_string().replace('\0', "�"))

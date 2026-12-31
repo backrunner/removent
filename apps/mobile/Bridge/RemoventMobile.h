@@ -1,11 +1,21 @@
 #ifndef REMOVENT_MOBILE_H
 #define REMOVENT_MOBILE_H
 #include <stdint.h>
+#include <stdbool.h>
 #include <stddef.h>
 
 // Serialized calls (Swift MainActor). No callbacks or borrowed output buffers.
 // Free every returned string/frame/audio object with its matching function.
 typedef struct Engine RMEngine;
+typedef struct {
+    uint16_t buttons;
+    uint8_t left_trigger, right_trigger;
+    int16_t lx, ly, rx, ry;
+} RMGamepad;
+bool rm_gamepad_send(RMEngine *, uint64_t generation, const RMGamepad *state);
+bool rm_gamepad_watch(RMEngine *, uint64_t generation, bool enabled);
+// 1 = new local controller state, -1 = local device detached, 0 = unchanged.
+int32_t rm_gamepad_read(const RMEngine *, uint64_t generation, RMGamepad *state);
 typedef struct {
     uint8_t *data;
     size_t len;

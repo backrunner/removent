@@ -1,8 +1,111 @@
 import XCTest
+import GameController
 @testable import RemoventMobile
 
 @MainActor
 final class ControllerTests: XCTestCase {
+    func testComputerReportsDriveOnlyTheIncomingIOSController() async throws {
+        let input = GamepadInput()
+        defer { input.stop() }
+        var reports = [PadState?]()
+        input.send = { reports.append($0) }
+        input.setConfiguration(.init(session: UUID(), route: .native, mirror: true))
+        input.receive(PadState(buttons: 8192, rt: 191, lx: 16000))
+        for _ in 0..<100 {
+            if input.incoming?.controller?.extendedGamepad?.buttonB.isPressed == true {break}
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let profile = try XCTUnwrap(input.incoming?.controller?.extendedGamepad)
+        XCTAssertTrue(profile.buttonB.isPressed)
+        XCTAssertEqual(profile.rightTrigger.value, 191.0 / 255, accuracy: 0.02)
+        XCTAssertEqual(profile.leftThumbstick.xAxis.value, 16000.0 / 32767, accuracy: 0.02)
+        input.receive(PadState())
+        for _ in 0..<50 where profile.buttonB.isPressed {try await Task.sleep(for: .milliseconds(10))}
+        XCTAssertFalse(profile.buttonB.isPressed)
+        input.receive(nil)
+        XCTAssertNil(input.incoming)
+        XCTAssertEqual(reports, [PadState()])
+    }
+
+    func testGamepadMergesPhoneAndTouchButNeverComputerReports() async throws {
+        let input = GamepadInput()
+        var reports = [PadState?]()
+        var subscriptions = [Bool]()
+        input.send = { reports.append($0) }
+        input.watch = { subscriptions.append($0) }
+        let id = UUID()
+        input.setConfiguration(.init(session: id, route: .native, mirror: true))
+        let controller = GCController.withExtendedGamepad()
+        let profile = try XCTUnwrap(controller.extendedGamepad)
+        profile.buttonA.setValue(1)
+        profile.leftThumbstick.setValueForXAxis(0.5, yAxis: -1)
+        profile.rightTrigger.setValue(0.5)
+        input.bind(controller)
+        let held = PadState(buttons: 4096, rt: 128, lx: 16384, ly: -32767)
+        XCTAssertEqual(input.sent, held)
+        let count = reports.count
+        input.receive(PadState(buttons: 8192))
+        XCTAssertEqual(reports.count, count)
+        input.updateTouch(PadState(buttons: 0x4000, lt: 255))
+        XCTAssertEqual(input.sent, PadState(buttons: 0x5000, lt: 255, rt: 128, lx: 16384, ly: -32767))
+        input.bind(nil)
+        XCTAssertEqual(input.sent, PadState(buttons: 0x4000, lt: 255))
+        input.updateTouch(PadState())
+        XCTAssertEqual(input.sent, PadState())
+        input.setConfiguration(.init(session: id, route: .monitor, mirror: true))
+        XCTAssertNil(reports.last!)
+        let ended = reports.count
+        input.receive(held)
+        input.updateTouch(held)
+        input.stop()
+        XCTAssertNil(input.mirrored)
+        XCTAssertEqual(reports.count, ended)
+        XCTAssertEqual(subscriptions, [true, false, true, false])
+    }
+
+    func testGamepadStopsPendingMotionAndReleasesSharedMappedKeys() async throws {
+        let input = GamepadInput()
+        var reports = [PadState?]()
+        var keys = [Int]()
+        input.send = { reports.append($0) }
+        input.key = { code, down in keys.append(down ? code : -code) }
+        let id = UUID()
+        input.setConfiguration(.init(session: id, route: .native, mirror: false))
+        input.updateTouch(PadState(lx: 20))
+        input.updateTouch(PadState(lx: 300))
+        input.updateTouch(PadState(lx: 350))
+        input.setConfiguration(.init(session: id, route: .keys, mirror: false))
+        let ended = reports.count
+        input.updateTouch(PadState(buttons: 1))
+        input.updateTouch(PadState(buttons: 1, ry: 18000))
+        input.updateTouch(PadState(ry: 18000))
+        XCTAssertEqual(keys, [126])
+        input.updateTouch(PadState(ly: 17000))
+        input.stop()
+        input.stop()
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(keys, [126, -126, 13, -13])
+        XCTAssertEqual(ended, reports.count)
+        XCTAssertNil(reports.last!)
+    }
+
+    func testGamepadLayoutKeepsTargetsSeparateAcrossRotations() {
+        for (w,h) in [(320,480), (370,700), (682,266), (720,306), (1000,650), (722,920), (550,402)] {
+            let size = CGSize(width:w, height:h)
+            for swapped in [false,true] {
+                let layout = PadControl.layout(in: size, swapped: swapped)
+                XCTAssertEqual(layout.count, 18)
+                for (control, frame) in layout {
+                    XCTAssertTrue(CGRect(origin:.zero, size:size).insetBy(dx:-0.01,dy:-0.01).contains(frame))
+                    for (other, target) in layout where other != control {
+                        XCTAssertFalse(frame.insetBy(dx:0.01,dy:0.01).intersects(target),
+                                       "\(control) overlaps \(other) in \(size)")
+                    }
+                }
+            }
+        }
+    }
+
     func testRemoteAudioFollowsSoundAndReleasesOnMuteOrSilence() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let model = ControllerModel(storageDirectory: directory, startServices: false)
@@ -449,6 +552,146 @@ final class ControllerTests: XCTestCase {
         XCTAssertEqual(SessionView.viewportSize(available: portrait, window: original, ready: true), portrait, "Do not use a stale window orientation")
         XCTAssertEqual(SessionView.viewportSize(available: .zero, window: original, ready: false), CGSize(width: 1, height: 1))
         XCTAssertEqual(SessionView.viewportSize(available: CGSize(width: CGFloat.nan, height: -20), window: .zero, ready: false), CGSize(width: 1, height: 1))
+    }
+
+    func testRemoteFocusHonorsManualKeyboardOverridesAndValidatesBounds() throws {
+        let focus = try XCTUnwrap(RemoteTextFocus(bounds: [1024, 16384, 60000, 65535]))
+        guard case .active(let rect) = focus else { return XCTFail("Expected a field") }
+        XCTAssertEqual(rect.minY, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(rect.maxY, 1, accuracy: 0.0001)
+        XCTAssertEqual(RemoteTextFocus(bounds: NSNull()), .inactive)
+        XCTAssertNil(RemoteTextFocus(bounds: nil))
+        XCTAssertNil(RemoteTextFocus(bounds: [10, 10, 0, 30]))
+        XCTAssertNil(RemoteTextFocus(bounds: [0, 1, 65536, 100]))
+        XCTAssertNil(RemoteTextFocus(bounds: [0, 1, 2]))
+        var keyboard = SessionKeyboard.hidden
+        keyboard.focusChanged(focus)
+        XCTAssertEqual(keyboard, .automatic)
+        keyboard.userDismissed()
+        keyboard.focusChanged(focus)
+        XCTAssertFalse(keyboard.visible)
+        keyboard.selectedTarget()
+        keyboard.focusChanged(focus)
+        XCTAssertTrue(keyboard.visible)
+        keyboard.focusChanged(.inactive)
+        XCTAssertFalse(keyboard.visible)
+        keyboard = .manual
+        keyboard.focusChanged(focus)
+        keyboard.focusChanged(.inactive)
+        XCTAssertEqual(keyboard, .manual)
+    }
+
+    func testTextFocusIsScopedToTheConnectedAttempt() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let model = ControllerModel(storageDirectory: directory, startServices: false)
+        defer { model.disconnect(); try? FileManager.default.removeItem(at: directory) }
+        var updates: [RemoteTextFocus] = []
+        model.onTextFocus = { updates.append($0) }
+        let event: [String: Any] = ["generation": 0, "type": "text_input_focus", "bounds": [0, 0, 100, 80]]
+        model.accept(["generation": 0, "type": "ready"])
+        model.accept(event)
+        XCTAssertTrue(updates.isEmpty)
+        model.accept(["generation": 0, "type": "ready", "supports_text_focus": true])
+        let first = try XCTUnwrap(model.textFocusSession)
+        model.accept(event)
+        model.accept(["generation": 1, "type": "text_input_focus", "bounds": NSNull()])
+        model.accept(["generation": 0, "type": "recovery"])
+        model.accept(event)
+        XCTAssertEqual(updates.count, 1)
+        model.accept(["generation": 0, "type": "ready", "supports_text_focus": true])
+        XCTAssertNotEqual(model.textFocusSession, first)
+        model.accept(["generation": 0, "type": "text_input_focus", "bounds": NSNull()])
+        XCTAssertEqual(updates.last, .inactive)
+        XCTAssertEqual(updates.count, 2)
+    }
+
+    func testKeyboardAndViewportPreferencesAreIndependent() {
+        for state in [SessionKeyboard.hidden, .dismissed, .manual, .automatic] {
+            XCTAssertFalse(state.needsTextFocus(automatic: false, keepVisible: false))
+            XCTAssertEqual(state.needsTextFocus(automatic: false, keepVisible: true), state.visible)
+            XCTAssertTrue(state.needsTextFocus(automatic: true, keepVisible: false))
+            XCTAssertTrue(state.needsTextFocus(automatic: true, keepVisible: true))
+            var afterChange = state
+            afterChange.automaticChanged()
+            XCTAssertEqual(afterChange, state == .manual ? .manual : .hidden)
+        }
+    }
+
+    func testDelayedBlurCannotHideKeyboardAfterRefocusOrSessionChange() async throws {
+        let canvas = CanvasView()
+        canvas.setConnected(true)
+        canvas.focusSubscription = UUID()
+        var changes: [RemoteTextFocus] = []
+        canvas.onTextFocus = { changes.append($0) }
+        let field = RemoteTextFocus.active(CGRect(x: 0.2, y: 0.7, width: 0.5, height: 0.1))
+        canvas.applyTextFocus(.inactive)
+        canvas.applyTextFocus(field)
+        canvas.applyTextFocus(.inactive)
+        canvas.focusSubscription = UUID()
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(changes, [field])
+        canvas.applyTextFocus(.inactive)
+        canvas.focusSubscription = nil
+        canvas.applyTextFocus(field)
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(changes, [field])
+    }
+
+    func testTypingFollowsFocusAtFixedViewportWithoutLosingZoomOrPan() throws {
+        let canvas = CanvasView(frame: CGRect(x: 0, y: 0, width: 840, height: 390))
+        let scroll = try XCTUnwrap(canvas.subviews.compactMap { $0 as? UIScrollView }.first)
+        let picture = try XCTUnwrap(canvas.viewForZooming(in: scroll))
+        let frame = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 160, height: 90)).image { _ in }.cgImage)
+        canvas.setConnected(true)
+        canvas.layoutIfNeeded()
+        canvas.show(frame)
+        canvas.focusSubscription = UUID()
+        scroll.setZoomScale(2, animated: false)
+        scroll.contentOffset = CGPoint(x: 110, y: 95)
+        let original = picture.convert(picture.bounds, to: canvas)
+        let viewport = CGRect(x: 34, y: 10, width: 752, height: 104)
+        canvas.selectTarget(CGPoint(x: 0.4, y: 0.8))
+        canvas.typingViewport = viewport
+        canvas.layoutIfNeeded()
+        let image = picture.bounds
+        for y in [0.03, 0.88, 0.42] {
+            let rect = CGRect(x: 0.57, y: y, width: 0.18, height: 0.065)
+            canvas.applyTextFocus(.active(rect))
+            canvas.layoutIfNeeded()
+            let field = picture.convert(rect.applying(CGAffineTransform(scaleX: image.width, y: image.height)), to: canvas)
+            XCTAssertTrue(viewport.insetBy(dx: -1, dy: -1).contains(field), "Field should remain above shortcuts")
+            XCTAssertEqual(scroll.zoomScale, 2)
+        }
+        canvas.typingViewport = nil
+        canvas.layoutIfNeeded()
+        let restored = picture.convert(picture.bounds, to: canvas)
+        XCTAssertEqual(restored.minX, original.minX, accuracy: 1)
+        XCTAssertEqual(restored.minY, original.minY, accuracy: 1)
+        XCTAssertEqual(scroll.zoomScale, 2)
+    }
+
+    func testLateFocusReplacesOnlyTheAutomaticOverview() throws {
+        let canvas = CanvasView(frame: CGRect(x: 0, y: 0, width: 820, height: 380))
+        let scroll = try XCTUnwrap(canvas.subviews.compactMap { $0 as? UIScrollView }.first)
+        let picture = try XCTUnwrap(canvas.viewForZooming(in: scroll))
+        let frame = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 160, height: 90)).image { _ in }.cgImage)
+        canvas.setConnected(true)
+        canvas.layoutIfNeeded()
+        canvas.show(frame)
+        let original = picture.frame.height
+        let viewport = CGRect(x: 0, y: 0, width: 820, height: 130)
+        canvas.focusSubscription = UUID()
+        canvas.typingViewport = viewport
+        canvas.layoutIfNeeded()
+        XCTAssertEqual(picture.frame.height, viewport.height, accuracy: 1)
+        let field = RemoteTextFocus.active(CGRect(x: 0.3, y: 0.8, width: 0.4, height: 0.1))
+        canvas.applyTextFocus(field)
+        canvas.layoutIfNeeded()
+        XCTAssertEqual(picture.frame.height, original, accuracy: 1)
+        canvas.fitRequest += 1
+        canvas.applyTextFocus(field)
+        canvas.layoutIfNeeded()
+        XCTAssertEqual(picture.frame.height, viewport.height, accuracy: 1)
     }
 
     func testTypingViewportSurvivesLiveWindowResize() throws {

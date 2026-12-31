@@ -360,6 +360,7 @@ struct SettingsView: View {
                     } label: {
                         settingLabel(L("Touch gestures", "触控手势"), systemImage: "hand.draw")
                     }
+                    SessionKeyboardSettings()
                     Toggle(isOn: $model.audioEnabled) {
                         settingLabel(L("Remote audio", "远程音频"), systemImage: "speaker.wave.2")
                     }
@@ -405,6 +406,7 @@ struct SettingsView: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .accessibilityIdentifier("settingsList")
             .modifier(MobileContentWidth())
             .navigationTitle(L("Settings", "设置"))
             .navigationBarTitleDisplayMode(.inline)

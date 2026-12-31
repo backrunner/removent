@@ -3,6 +3,7 @@
 pub mod admission;
 pub mod delivery;
 pub mod frame_dedup;
+pub mod gamepad;
 pub mod input_sink;
 pub mod runner;
 pub mod sender;

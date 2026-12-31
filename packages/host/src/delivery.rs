@@ -44,6 +44,7 @@ pub struct DeliveryHealth {
     video_delivery: bool,
     video_repair: bool,
     pub(crate) input_copy: bool,
+    pub(crate) gamepad_features: u64,
     fallback: std::sync::atomic::AtomicBool,
     pub(crate) probes: std::sync::OnceLock<tokio::sync::mpsc::Sender<pacing::Train>>,
     window: Mutex<Window>,
@@ -61,6 +62,7 @@ impl Default for DeliveryHealth {
             video_delivery: false,
             video_repair: false,
             input_copy: false,
+            gamepad_features: 0,
             probes: Default::default(),
             fallback: Default::default(),
             window: Mutex::default(),
@@ -102,6 +104,7 @@ impl DeliveryHealth {
             video_delivery: false,
             video_repair: false,
             input_copy: false,
+            gamepad_features: 0,
             probes: Default::default(),
             fallback: Default::default(),
             window: Mutex::new(Window {
@@ -119,6 +122,7 @@ impl DeliveryHealth {
 
     pub fn configure_media(&mut self, features: u64) {
         use removent_proto::feature_bits::*;
+        self.gamepad_features = features & (GAMEPAD | LOCAL_GAMEPAD);
         self.input_copy =
             features & INPUT_COPY != 0 && self.conn.as_ref().is_some_and(|c| !c.is_tcp());
         self.video_datagram = features & VIDEO_DATAGRAM != 0;

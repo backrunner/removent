@@ -1,5 +1,5 @@
 //! Ordered input with enough headroom for transient stalls. Only adjacent
-//! pointer motion with identical button state may be replaced; transitions,
+//! pointer or stick motion with identical button state may be replaced; transitions,
 //! scrolls, geometry, and the final pointer position retain their FIFO order.
 
 use removent_proto::{ControlMsg, GesturePhase, MouseKind, TouchPhase};
@@ -36,6 +36,7 @@ struct State {
 }
 
 struct Shared {
+    capacity: usize,
     state: Mutex<State>,
     ready: Notify,
     space: Notify,
@@ -45,7 +46,12 @@ pub struct InputSender(Arc<Shared>);
 pub(super) struct InputReceiver(Arc<Shared>);
 
 pub(super) fn channel() -> (InputSender, InputReceiver) {
+    bounded(CAPACITY)
+}
+
+pub(super) fn bounded(capacity: usize) -> (InputSender, InputReceiver) {
     let shared = Arc::new(Shared {
+        capacity,
         state: Mutex::new(State {
             queue: VecDeque::new(),
             senders: 1,
@@ -78,7 +84,7 @@ impl InputSender {
             }
         }
         if let Some(message) = pending {
-            if state.queue.len() == CAPACITY {
+            if state.queue.len() == self.0.capacity {
                 return Err(TrySendError::Full(message));
             }
             state.queue.push_back(PendingInput {
@@ -237,6 +243,7 @@ fn can_replace(previous: &ControlMsg, next: &ControlMsg) -> bool {
         return true;
     }
     match (previous, next) {
+        (ControlMsg::Gamepad(Some(a)), ControlMsg::Gamepad(Some(b))) => a.same_motion(*b),
         (
             ControlMsg::TouchEvent {
                 phase: TouchPhase::Move,
@@ -313,6 +320,41 @@ mod tests {
                     ..
                 }
             ));
+        }
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn gamepad_replaces_only_adjacent_analog_motion() {
+        let (tx, mut rx) = bounded(10);
+        let pad = |buttons, lx, left_trigger| {
+            ControlMsg::Gamepad(Some(removent_proto::GamepadState {
+                buttons,
+                lx,
+                left_trigger,
+                ..Default::default()
+            }))
+        };
+        let events = [
+            pad(0, 0, 0),
+            pad(0, 100, 0),
+            pad(0, 200, 0),
+            pad(1, 200, 0),
+            pad(1, 0, 0),
+            pad(1, 0, 5),
+            pad(1, 0, 30),
+            pad(1, 0, 245),
+            pad(1, 0, 0),
+            pad(0, 0, 0),
+            ControlMsg::Gamepad(None),
+        ];
+        for event in &events {
+            tx.try_send(event.clone()).unwrap();
+        }
+        assert_eq!(tx.snapshot().coalesced, 2);
+        drop(tx);
+        for i in [0, 2, 3, 4, 5, 7, 8, 9, 10] {
+            assert_eq!(rx.recv().await.unwrap().message, events[i]);
         }
         assert!(rx.recv().await.is_none());
     }

@@ -32,6 +32,9 @@ targets:
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
+        GCSupportsControllerUserInteraction: true
+        GCSupportedGameControllers:
+          - ProfileName: ExtendedGamepad
         CADisableMinimumFrameDurationOnPhone: true
         NSLocalNetworkUsageDescription: Find and connect to your computers on the local network.
         NSBonjourServices: ["_removent._udp", "_rfb._tcp", "_rdp._tcp", "_ms-wbt-server._tcp"]

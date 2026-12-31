@@ -11,6 +11,8 @@ use std::{
 };
 mod applications;
 pub use applications::apps;
+mod focus;
+pub use focus::text_input_focus;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {

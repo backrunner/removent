@@ -14,6 +14,34 @@ fn item(msg: ControlMsg) -> ControlItem {
 }
 
 #[test]
+fn gamepad_copy_cannot_skip_a_press_or_repeat_a_release() {
+    let mut order = Order::default();
+    let down = ControlMsg::Gamepad(Some(removent_proto::GamepadState {
+        buttons: 0x1000,
+        rx: 12000,
+        ..Default::default()
+    }));
+    let up = ControlMsg::Gamepad(Some(Default::default()));
+    let early_up = input_copy::encode(2, std::slice::from_ref(&up)).unwrap();
+    order.accept(&early_up);
+    assert_eq!(order.early(), None);
+    assert_eq!(
+        order.original(item(down.clone())).unwrap(),
+        Some(item(down))
+    );
+    order.accept(&early_up);
+    assert_eq!(order.early(), Some(item(up.clone())));
+    order.accept(&early_up);
+    assert_eq!(order.early(), None);
+    assert_eq!(order.original(item(up)).unwrap(), None);
+    let detach = ControlMsg::Gamepad(None);
+    assert_eq!(
+        order.original(item(detach.clone())).unwrap(),
+        Some(item(detach))
+    );
+}
+
+#[test]
 fn copies_require_high_base_rtt_or_recent_loss_on_a_non_local_path() {
     let ms = Duration::from_millis;
     assert!(!needs_copy(ms(3), ms(5), true));

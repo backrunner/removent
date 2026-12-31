@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 mod accessibility;
+pub use accessibility::text_input_focus;
 mod input;
 pub(super) mod monitor;
 mod screen;

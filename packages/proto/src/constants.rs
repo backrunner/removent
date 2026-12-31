@@ -117,5 +117,11 @@ pub mod feature_bits {
     pub const VIDEO_TRANSPORT: u64 = VIDEO_DATAGRAM | VIDEO_DELIVERY | VIDEO_REPAIR;
     /// A viewer may send bounded duplicate QUIC datagrams for sparse input.
     pub const INPUT_COPY: u64 = 1 << 28;
+    /// Host accepts an explicit subscription to text input focus on the shared display.
+    pub const TEXT_INPUT_FOCUS: u64 = 1 << 29;
+    /// The host can accept a separate virtual controller.
+    pub const GAMEPAD: u64 = 1 << 30;
+    /// The host can mirror a locally attached controller on request.
+    pub const LOCAL_GAMEPAD: u64 = 1 << 31;
     pub const INTERACTIVE_TRANSPORT: u64 = VIDEO_TRANSPORT | INPUT_COPY;
 }

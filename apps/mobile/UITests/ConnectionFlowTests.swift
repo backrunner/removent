@@ -85,6 +85,28 @@ final class ConnectionFlowTests: XCTestCase {
         }
     }
 
+    func testChineseKeyboardPreferenceAtLargestTextSize() {
+        let app = launch(chinese: true, large: true)
+        app.buttons["设置"].tap()
+        // A long device name can push both switches outside the lazy list.
+        let list = app.collectionViews["settingsList"]
+        XCTAssertTrue(list.waitForExistence(timeout: 5))
+        for id in ["automaticRemoteKeyboard", "keepRemoteInputVisible"] {
+            let control = app.switches[id]
+            for _ in 0..<6 {
+                if control.exists && control.isHittable && control.frame.maxY < list.frame.maxY - 16 { break }
+                let start = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+                start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -155)),
+                            withVelocity: .slow, thenHoldForDuration: 0.15)
+            }
+            XCTAssertTrue(control.isHittable)
+            XCTAssertGreaterThan(control.frame.height, 44)
+            XCTAssertGreaterThanOrEqual(control.frame.minY, app.navigationBars["设置"].frame.maxY)
+            XCTAssertLessThanOrEqual(control.frame.maxY, list.frame.maxY)
+            capture("Chinese \(id) at largest text size")
+        }
+    }
+
     func testChineseCloudStatusExplainsUnavailableSyncAtLargestTextSize() {
         let app = launch(chinese: true, large: true)
         app.buttons["设置"].tap()

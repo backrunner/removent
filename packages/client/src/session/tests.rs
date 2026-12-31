@@ -15,6 +15,44 @@ struct Peer {
     source: ControlSource,
 }
 
+#[test]
+fn gamepad_inbox_preserves_short_taps_between_ui_ticks_and_stays_bounded() {
+    let inbox = GamepadInbox::default();
+    let report = |buttons, lx| {
+        Some(removent_proto::GamepadState {
+            buttons,
+            lx,
+            ..Default::default()
+        })
+    };
+    for pad in [
+        report(0, 10),
+        report(0, 100),
+        report(1, 100),
+        report(0, 100),
+        report(0, 0),
+        None,
+    ] {
+        inbox.push(pad);
+    }
+    for pad in [
+        report(0, 100),
+        report(1, 100),
+        report(0, 100),
+        report(0, 0),
+        None,
+    ] {
+        assert_eq!(inbox.pop(), Some(pad));
+    }
+    assert_eq!(inbox.pop(), None);
+    for i in 0..100 {
+        inbox.push(report(i, 0));
+    }
+    assert_eq!(inbox.pop(), Some(report(68, 0)));
+    inbox.clear();
+    assert_eq!(inbox.pop(), None);
+}
+
 async fn fixture(
     caps: Caps,
     clip: Option<Arc<dyn removent_core::TextClipboard>>,

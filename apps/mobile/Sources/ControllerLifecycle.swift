@@ -65,6 +65,7 @@ extension ControllerModel {
             clipboardSync.handleScenePhase(.background)
             background()
         case .inactive:
+            gameInput.stop()
             clipboardSync.handleScenePhase(.inactive)
             if !isBackgrounded && ready && !recovering {
                 pollEventsOnly()
@@ -78,6 +79,7 @@ extension ControllerModel {
     }
 
     func background() {
+        gameInput.stop()
         clipboardSync.updateForegroundState(.backgroundOrReturning)
         guard !isBackgrounded else { return }
         isBackgrounded = true

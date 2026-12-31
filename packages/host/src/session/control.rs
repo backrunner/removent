@@ -1,4 +1,6 @@
 use super::*;
+use crate::gamepad::{Request as PadRequest, Worker as PadWorker};
+use removent_proto::feature_bits as features;
 
 mod types;
 
@@ -64,6 +66,14 @@ pub fn spawn_control_pump_with_pause(
             let mut input_geometry: Option<(u32, u32)> = None;
             let mut sample_tick = tokio::time::interval(Duration::from_millis(250));
             sample_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut watch_focus = false;
+            let mut focus_revision = 0u64;
+            let mut last_focus = None;
+            let mut focus_queries = tokio::task::JoinSet::new();
+            let pad_features = deps.gamepad_features();
+            let mut gamepad: Option<PadWorker> = None;
+            let mut watch_pad = false;
+            let mut pad_paused = false;
             // Injection failures (e.g. Accessibility permission revoked mid-session)
             // are logged at most once per 5s to avoid flooding at 600 events/s.
             let mut last_inject_warn: Option<std::time::Instant> = None;
@@ -84,6 +94,25 @@ pub fn spawn_control_pump_with_pause(
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
+                    reply = async { gamepad.as_mut().unwrap().replies.recv().await },
+                        if gamepad.is_some() && writer.accepts_commands() => {
+                        let Some(reply) = reply else {break};
+                        if matches!(reply,ControlMsg::GamepadUnavailable) {
+                            cleanup.tracker.gamepad_held = false;
+                            if begin_manual(&deps.automation, cleanup.tracker.has_held_input()).await.is_err() {break;}
+                        } else if !watch_pad { continue; }
+                        if writer.enqueue(reply).is_err() { break; }
+                    }
+                    Some(result) = focus_queries.join_next(), if !focus_queries.is_empty() => {
+                        if let Ok((revision, Some(focus))) = result
+                            && watch_focus && revision == focus_revision && last_focus != Some(focus)
+                            && writer.accepts_commands()
+                            && !media_paused.as_ref().is_some_and(|tx| *tx.borrow())
+                        {
+                            last_focus = Some(focus);
+                            if writer.enqueue(ControlMsg::TextInputFocus(focus)).is_err() { break; }
+                        }
+                    }
                     Some(train) = probe_rx.recv(), if !writer.has_pending() && deps.delivery.is_some() => {
                         if let Some(ts_us) = deps.delivery.as_ref().and_then(|d| d.probe_ping(train))
                             && writer.enqueue(ControlMsg::Ping { ts_us }).is_err() { break; }
@@ -110,6 +139,38 @@ pub fn spawn_control_pump_with_pause(
                                     }
                                 }
                                 match *m {
+                                ControlMsg::Gamepad(_) | ControlMsg::WatchGamepad { .. } => {
+                                    if pad_features == 0 || pad_paused {continue;}
+                                    let (request, _manual) = match *m {
+                                        ControlMsg::Gamepad(state) if pad_features & features::GAMEPAD != 0 => {
+                                            if state.is_some_and(|s| !s.valid()) {continue;}
+                                            if !transition_bucket.try_take() {break;}
+                                            cleanup.tracker.gamepad_held = state.is_some_and(|s| s != Default::default());
+                                            let Ok(manual) = begin_manual(&deps.automation, cleanup.tracker.has_held_input()).await else { break; };
+                                            if let Some(d) = &deps.delivery { d.note_continuous_input(); }
+                                            (PadRequest::Write(state), manual)
+                                        }
+                                        ControlMsg::WatchGamepad {enabled} if pad_features & features::LOCAL_GAMEPAD != 0 => {
+                                            if enabled == watch_pad {continue;}
+                                            if !transition_bucket.try_take() {break;}
+                                            watch_pad = enabled;
+                                            (PadRequest::Watch(enabled), None)
+                                        }
+                                        _ => continue,
+                                    };
+                                    if gamepad.is_none() {
+                                        let Some(sink) = deps.input.clone() else { continue; };
+                                        let Ok(worker) = PadWorker::start(sink) else {break};
+                                        gamepad = Some(worker);
+                                    }
+                                    if !gamepad.as_ref().unwrap().send(request) {break;}
+                                }
+                                ControlMsg::WatchTextInput { enabled } => {
+                                    watch_focus = enabled && deps.caps.input
+                                        && deps.input.as_ref().is_some_and(|sink| sink.supports_text_focus());
+                                    focus_revision = focus_revision.wrapping_add(1);
+                                    last_focus = None;
+                                }
                                 ControlMsg::VideoDelivery(report) => {
                                     if let Some(d) = &deps.delivery { d.observe_delivery(report); }
                                 }
@@ -208,6 +269,12 @@ pub fn spawn_control_pump_with_pause(
                                         && let Err(e) = input.mouse(display_id, x_px, y_px, buttons, kind)
                                     {
                                         note_inject_err("mouse", e);
+                                    }
+                                    // Tapping the same field again after dismissing the keyboard
+                                    // needs a fresh confirmation, even if its bounds didn't change.
+                                    if watch_focus && kind == MouseKind::LeftUp {
+                                        focus_revision = focus_revision.wrapping_add(1);
+                                        last_focus = None;
                                     }
                                 }
                                 ControlMsg::KeyEvent { vk_code, modifiers, kind, unicode } => {
@@ -390,6 +457,13 @@ pub fn spawn_control_pump_with_pause(
                                     }
                                 }
                                 ControlMsg::MediaPause { paused } => {
+                                    pad_paused = paused;
+                                    if paused {
+                                        gamepad = None;
+                                        watch_pad = false;
+                                        if std::mem::take(&mut cleanup.tracker.gamepad_held)
+                                            && begin_manual(&deps.automation, cleanup.tracker.has_held_input()).await.is_err() {break;}
+                                    }
                                     if let Some(d) = &deps.delivery { d.reset_path(); }
                                     remote_sample = None;
                                     tracing::info!(paused, "client media pause updated");
@@ -475,6 +549,12 @@ pub fn spawn_control_pump_with_pause(
                                 controller.lock().unwrap().pause_recovery();
                             }
                             continue;
+                        }
+                        // Never block input or accumulate OS calls behind an unresponsive app.
+                        if watch_focus && focus_queries.is_empty() && writer.accepts_commands()
+                            && let Some(input) = deps.input.clone()
+                        {
+                            focus_queries.spawn_blocking(move || (focus_revision, input.text_input_focus()));
                         }
                         let elapsed = sample_elapsed_ms(&mut last_sample_at);
                         let snap = deps

@@ -51,4 +51,5 @@ core-foundation = { workspace = true }
 core-graphics = { workspace = true }
 core-video = { version = "0.5.2", features = ["metal"] }
 objc2 = { workspace = true }
+objc2-app-kit = { workspace = true, features = ["NSRunningApplication"] }
 raw-window-handle = "0.6"

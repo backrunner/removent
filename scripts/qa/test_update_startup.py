@@ -26,8 +26,18 @@ def health(data):
     raise AssertionError('Host did not return update health')
 
 
+def verify_dock_policy(policy, roles):
+    # AppKit is observable even when a hosted runner's Launch Services
+    # session does not enumerate the process. Reject any foreground sample.
+    samples = policy.split()
+    assert len(samples) == 2 and set(samples) <= {'accessory', 'prohibited'}, (
+        f'Expected Dock-free AppKit policies at first frame and exit, saw {samples}')
+    assert roles <= {'UIElement', 'BackgroundOnly'}, f'Unexpected Launch Services roles: {roles}'
+    print(f'AppKit policies {samples}, Launch Services roles {sorted(roles)}', flush=True)
+
+
 def desktop_smoke(bundle, data, env):
-    """Check the process's actual Launch Services role, not just window visibility."""
+    """Check AppKit at first frame and exit, plus any visible Launch Services roles."""
     log = data / 'desktop-output.log'
     with log.open('w') as output:
         desktop = subprocess.Popen([bundle / 'Contents/MacOS/removent', '--update-smoke'],
@@ -44,7 +54,7 @@ def desktop_smoke(bundle, data, env):
                     roles.add(match[1])
                 time.sleep(0.25)
             assert desktop.returncode == 0, log.read_text()[-2000:]
-            assert roles == {'UIElement'}, f'Expected a Dock-free startup probe, saw {roles}'
+            verify_dock_policy((data / 'run/update-smoke-policy').read_text(), roles)
         finally:
             if desktop.poll() is None:
                 desktop.kill()

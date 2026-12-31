@@ -48,7 +48,7 @@ Custom server installations outside `/Applications` or `~/Applications` can expl
 
 ## Verifying a release on macOS
 
-Run the [signed recovery and startup checks](../validation/automatic-update-2026-11-07.md). The startup check also inspects the Launch Services role during rendering. It requires the update probe to stay out of the Dock.
+Run the [signed recovery and startup checks](../validation/automatic-update-2026-11-07.md). The startup check reads the app's actual AppKit activation policy at the first frame and again before exit. It also checks any process roles reported by Launch Services during rendering. Both AppKit samples are required even on a hosted runner where Launch Services returns no process information. A foreground sample fails the check.
 
 For a cross-version test, point the first variable at a signed older application and the second at the signed candidate. The test starts a copy of the older host with disposable data and sharing disabled. It checks the replacement host, device identity, sharing state and backup after the observation period.
 

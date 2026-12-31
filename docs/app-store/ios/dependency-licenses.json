@@ -2,7 +2,7 @@
   "platform": "aarch64-apple-ios",
   "root": "removent-mobile",
   "scope": "cargo tree --locked -p removent-mobile --target aarch64-apple-ios --edges normal,build",
-  "cargo_lock_sha256": "3e263bfed29681305c4def5ac707cd91063df6c0a3332aa86ad5444cf22d6486",
+  "cargo_lock_sha256": "10ae2be34720e71080a1feb74ef34876df483d235bc4a9a2329cd2852d0f4b87",
   "packages": [
     {
       "name": "addchain",

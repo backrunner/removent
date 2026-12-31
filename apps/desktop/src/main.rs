@@ -21,6 +21,20 @@ use ui::viewer::{ViewerEscape, ViewerToggleFullscreen, ViewerToggleInfo};
 
 rust_i18n::i18n!("locales");
 
+// Launch Services can omit running applications on hosted macOS runners.
+// Sample AppKit on the UI thread without changing the policy under test.
+#[cfg(target_os = "macos")]
+fn probe_activation_policy() -> &'static str {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy as Policy};
+    let main = objc2::MainThreadMarker::new().expect("startup probe must run on the main thread");
+    match NSApplication::sharedApplication(main).activationPolicy() {
+        Policy::Accessory => "accessory",
+        Policy::Prohibited => "prohibited",
+        Policy::Regular => "regular",
+        _ => "unknown",
+    }
+}
+
 fn main() -> Result<()> {
     let paths = DataPaths::resolve();
     logging::init_logging(&paths);
@@ -221,10 +235,20 @@ fn run(paths: DataPaths) -> Result<()> {
                         window.on_next_frame(move |_, cx| {
                             if smoke {
                                 let receipt = paths.run_dir().join("update-smoke-ok");
+                                #[cfg(target_os = "macos")]
+                                let initial_policy = (!visible_smoke).then(probe_activation_policy);
                                 cx.spawn(async move |cx| {
                                     cx.background_executor()
                                         .timer(std::time::Duration::from_secs(10))
                                         .await;
+                                    #[cfg(target_os = "macos")]
+                                    if let Some(initial) = initial_policy {
+                                        let final_policy = probe_activation_policy();
+                                        let _ = std::fs::write(
+                                            receipt.with_file_name("update-smoke-policy"),
+                                            format!("{initial} {final_policy}"),
+                                        );
+                                    }
                                     let _ = std::fs::write(receipt, env!("CARGO_PKG_VERSION"));
                                     cx.update(|cx| cx.quit());
                                 })

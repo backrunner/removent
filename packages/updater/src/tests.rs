@@ -37,6 +37,9 @@ fn fetch_distinguishes_http_failures_with_the_same_curl_exit_code() {
 
 #[test]
 fn fetch_retries_interrupted_transfers_but_rejects_certificate_failures() {
+    let framing =
+        decode_fetch_output(fetch_output(16, b"", "HTTP/2 framing error\n\n000")).unwrap_err();
+    assert!(framing.is_transient());
     let interrupted = decode_fetch_output(fetch_output(
         18,
         b"{\"version\":",
@@ -110,7 +113,7 @@ fn release_requirement_is_accepted_as_inline_source() {
     );
 }
 
-fn manifest() -> UpdateManifest {
+pub(super) fn manifest() -> UpdateManifest {
     UpdateManifest {
         version: "0.1.1".into(),
         url: "https://example.com/Removent-0.1.1-macos-arm64.zip".into(),
@@ -193,6 +196,89 @@ fn release(version: &str, prerelease: bool) -> serde_json::Value {
     })
 }
 
+fn platform_release(platform: &str, version: &str, prerelease: bool) -> serde_json::Value {
+    let mut item = release(version, prerelease);
+    let tag = format!("{platform}-v{version}");
+    item["tag_name"] = serde_json::json!(tag);
+    item["assets"][0]["browser_download_url"] = serde_json::json!(format!(
+        "https://github.com/backrunner/removent/releases/download/{tag}/latest.json"
+    ));
+    item
+}
+
+#[test]
+fn desktop_releases_follow_the_selected_channel_across_independent_tags() {
+    let signing = SigningKey::from_bytes(&[7; 32]);
+    for (channel, expected) in [
+        (UpdateChannel::Stable, "0.2.8"),
+        (UpdateChannel::Beta, "0.2.9-beta.1"),
+    ] {
+        let policy = UpdatePolicy {
+            channel,
+            endpoint: String::new(),
+        };
+        let found = fetch_update(&policy, "0.2.6", &signing.verifying_key(), |url| {
+            if url.starts_with(RELEASES_API) {
+                Ok(serde_json::json!([
+                    platform_release("android", "0.3.3", false),
+                    platform_release("relay", "0.3.2", false),
+                    platform_release("ios", "0.3.1", false),
+                    platform_release("desktop", "0.2.9-beta.1", true),
+                    release("0.2.6", false),
+                    platform_release("desktop", "0.2.8", false),
+                    platform_release("desktop", "0.2.7", false)
+                ])
+                .to_string())
+            } else if url == DEFAULT_MANIFEST_URL {
+                Ok(signed_manifest("0.2.6", &signing))
+            } else {
+                assert!(url.ends_with(&format!("/desktop-v{expected}/latest.json")));
+                Ok(signed_manifest(expected, &signing))
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(found.version, expected);
+    }
+}
+
+#[test]
+fn stable_fallback_is_signed_and_never_masks_a_bad_desktop_manifest() {
+    let signing = SigningKey::from_bytes(&[7; 32]);
+    let policy = UpdatePolicy::from_settings(&Settings::default());
+    let check = |online: bool, body: &str| {
+        fetch_update(&policy, "0.2.2", &signing.verifying_key(), |url| {
+            if url.starts_with(RELEASES_API) {
+                if !online {
+                    return Err("rate limited".into());
+                }
+                return Ok(
+                    serde_json::json!([platform_release("desktop", "0.2.8", false)]).to_string(),
+                );
+            }
+            assert_eq!(url == DEFAULT_MANIFEST_URL, !online);
+            Ok(body.into())
+        })
+    };
+    let stable = signed_manifest("0.2.6", &signing);
+    assert_eq!(check(false, &stable).unwrap().unwrap().version, "0.2.6");
+    assert!(
+        check(false, &signed_manifest("0.2.8-beta.1", &signing))
+            .unwrap()
+            .is_none()
+    );
+    assert!(check(true, &stable).is_err());
+    for online in [true, false] {
+        assert!(
+            check(
+                online,
+                &signed_manifest("0.2.8", &SigningKey::from_bytes(&[8; 32]))
+            )
+            .is_err()
+        );
+    }
+}
+
 fn signed_manifest(version: &str, signing: &SigningKey) -> String {
     let mut m = manifest();
     m.version = version.into();
@@ -224,10 +310,13 @@ fn beta_discovery_filters_drafts_other_prereleases_and_untrusted_asset_urls() {
     ];
     let releases: Vec<GithubRelease> = serde_json::from_value(serde_json::json!(entries)).unwrap();
     assert_eq!(
-        release_candidate(&releases, "0.1.2").unwrap().0.to_string(),
+        release_candidate(&releases, "0.1.2", UpdateChannel::Beta)
+            .unwrap()
+            .0
+            .to_string(),
         "0.1.3"
     );
-    assert!(release_candidate(&releases, "0.1.3").is_none());
+    assert!(release_candidate(&releases, "0.1.3", UpdateChannel::Beta).is_none());
 }
 
 #[test]
@@ -241,7 +330,7 @@ fn beta_fetch_paginates_and_verifies_the_selected_manifest() {
     let found = fetch_update(&policy, "0.1.2", &signing.verifying_key(), |url| {
         requests.push(url.to_string());
         if url.ends_with("page=1") {
-            Ok(serde_json::json!(vec![release("0.1.3-beta.2", true); 100]).to_string())
+            Ok(serde_json::json!(vec![release("0.1.3-beta.2", true); 50]).to_string())
         } else if url.ends_with("page=2") {
             Ok(serde_json::json!([release("0.1.3-beta.10", true)]).to_string())
         } else {
@@ -444,20 +533,23 @@ fn queued_actions_do_not_survive_switching_channels_and_back() {
 }
 
 #[test]
-#[ignore = "Read-only HTTPS check against the published GitHub beta feed"]
-fn live_beta_feed_has_signed_upgrade_from_previous_stable() {
-    let m = fetch_update(
-        &UpdatePolicy {
-            channel: UpdateChannel::Beta,
-            endpoint: String::new(),
-        },
-        "0.1.2",
-        &release_verifying_key().unwrap(),
-        curl_get,
-    )
-    .unwrap()
-    .unwrap();
-    assert!(eligible_upgrade(UpdateChannel::Beta, &m.version, "0.1.2"));
+#[ignore = "Read-only HTTPS check against the published GitHub release feeds"]
+fn live_feeds_have_signed_upgrade_from_previous_stable() {
+    for channel in [UpdateChannel::Stable, UpdateChannel::Beta] {
+        let m = fetch_update(
+            &UpdatePolicy {
+                channel,
+                endpoint: String::new(),
+            },
+            "0.1.2",
+            &release_verifying_key().unwrap(),
+            curl_get,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(eligible_upgrade(channel, &m.version, "0.1.2"));
+        println!("{channel:?} verified signed upgrade to {}", m.version);
+    }
 }
 
 #[test]

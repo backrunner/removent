@@ -432,7 +432,31 @@ impl HomeView {
                 let auto_install = matches!(&st, UpdateStatus::ReadyToInstall { .. })
                     && !self.engine.session_active();
                 if matches!(&st, UpdateStatus::Relaunching) {
-                    cx.quit();
+                    // The agent handoff runs asynchronously. A connection may
+                    // have arrived since the initial ready-to-install check.
+                    if self.can_relaunch_for_update() {
+                        cx.quit();
+                    } else {
+                        cx.spawn(async move |this, cx| {
+                            loop {
+                                cx.background_executor().timer(Duration::from_secs(1)).await;
+                                let waiting = this.update(cx, |this, cx| {
+                                    if this.engine.update_status() != UpdateStatus::Relaunching {
+                                        return false;
+                                    }
+                                    if this.can_relaunch_for_update() {
+                                        cx.quit();
+                                        return false;
+                                    }
+                                    true
+                                });
+                                if !matches!(waiting, Ok(true)) {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                    }
                 }
                 self.update_status = st;
                 if auto_install {
@@ -444,19 +468,21 @@ impl HomeView {
         cx.notify();
     }
 
+    pub(super) fn can_relaunch_for_update(&self) -> bool {
+        self.connecting.is_none() && self.admission.is_none() && !self.engine.session_active()
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn can_yield_for_update(&self, cx: &App) -> bool {
         let settings = self.engine.settings();
         settings.update_auto_install
             && settings.update_check_enabled
             && !self.engine.startup_settings().busy
-            && !self.engine.session_active()
+            && self.can_relaunch_for_update()
             && !self.engine.update_status().is_busy()
             && cx.windows().len() == 1
-            && self.connecting.is_none()
             && self.connection_dialog.is_none()
             && self.connection_save_task.is_none()
-            && self.admission.is_none()
             && self.pin_dialog.is_none()
             && self.save_warning.is_none()
             && !self.auth_password_pending

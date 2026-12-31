@@ -51,11 +51,13 @@ jobs:
           if [ "$PLATFORM" = "all" ]; then
             INCLUDE_RELAY=1
           fi
-          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-          echo "platform=$PLATFORM" >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "semver_tag=$SEMVER_TAG" >> "$GITHUB_OUTPUT"
-          echo "include_relay=$INCLUDE_RELAY" >> "$GITHUB_OUTPUT"
+          {
+            echo "tag=$RELEASE_TAG"
+            echo "platform=$PLATFORM"
+            echo "version=$VERSION"
+            echo "semver_tag=$SEMVER_TAG"
+            echo "include_relay=$INCLUDE_RELAY"
+          } >> "$GITHUB_OUTPUT"
 
   relay-macos-intel:
     needs: [resolve]
@@ -297,7 +299,9 @@ jobs:
   update-homebrew-tap:
     name: Update Homebrew tap
     needs: [resolve, release]
-    if: ${{ !contains(needs.resolve.outputs.version, '-') }}
+    # Desktop-only releases intentionally skip the relay builds. Evaluate the
+    # publication result explicitly instead of inheriting the skipped jobs.
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.release.result == 'success' && !contains(needs.resolve.outputs.version, '-') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read

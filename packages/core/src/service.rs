@@ -87,9 +87,13 @@ impl Service {
             // registration must not terminate an active remote session.
             launch_at_login: self.login_file.is_file(),
             managed: self.launchctl(&["print", &self.target()])?.status.success(),
-            reachable: std::os::unix::net::UnixStream::connect(self.paths.daemon_socket()).is_ok(),
+            reachable: self.reachable(),
             stopped_by_user: crate::service_intent::is_stopped(&self.paths)?,
         })
+    }
+
+    fn reachable(&self) -> bool {
+        std::os::unix::net::UnixStream::connect(self.paths.daemon_socket()).is_ok()
     }
 
     fn lock(&self) -> Result<DataDirLock> {
@@ -142,6 +146,11 @@ impl Service {
     }
 
     fn start_locked(&self) -> Result<()> {
+        self.launch_locked()?;
+        self.wait_for_ipc(Duration::from_secs(10))
+    }
+
+    fn launch_locked(&self) -> Result<()> {
         let status = self.status()?;
         if status.reachable {
             return Ok(());
@@ -162,10 +171,17 @@ impl Service {
                 transient.to_str().context("Invalid plist path")?,
             ])?;
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if self.status()?.reachable {
+        Ok(())
+    }
+
+    fn wait_for_ipc(&self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.reachable() || crate::service_intent::is_stopped(&self.paths)? {
                 return Ok(());
+            }
+            if Instant::now() >= deadline {
+                break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -277,11 +293,16 @@ impl Service {
     }
 
     pub fn resume_after_update(&self, _lease: &crate::update_gate::MaintenanceLease) -> Result<()> {
-        let _lock = self.lock()?;
-        if !crate::service_intent::is_stopped(&self.paths)? {
-            self.start_locked()?;
+        let lock = self.lock()?;
+        if crate::service_intent::is_stopped(&self.paths)? {
+            return Ok(());
         }
-        Ok(())
+        self.launch_locked()?;
+        // Maintenance excludes competing starts. Leave explicit stop available
+        // while waiting through launchd's ten-second throttle and a full retry.
+        drop(lock);
+        self.wait_for_ipc(Duration::from_secs(25))
+            .context("Resuming the host after application replacement")
     }
 
     fn stop_locked(&self) -> Result<()> {
@@ -299,11 +320,22 @@ impl Service {
             let mut reply = String::new();
             BufReader::new(socket).take(1 << 20).read_line(&mut reply)?;
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // bootout can return before launchd has retired the job. A new
+        // bootstrap must not see the old label and kickstart the outgoing job.
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            if let Ok(lock) = DataDirLock::acquire_at(&self.paths.daemon_lock_file()) {
-                drop(lock);
-                return Ok(());
+            match DataDirLock::acquire_at(&self.paths.daemon_lock_file()) {
+                Ok(lock) => {
+                    drop(lock);
+                    if !self.reachable()
+                        && (!status.managed
+                            || !self.launchctl(&["print", &self.target()])?.status.success())
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(crate::CoreError::AlreadyRunning) => {}
+                Err(error) => return Err(error.into()),
             }
             ensure!(
                 Instant::now() < deadline,
@@ -400,10 +432,13 @@ mod tests {
         std::fs::write(
             &exe,
             r#"#!/usr/bin/python3
-import fcntl, os, pathlib, signal, socket, sys
+import fcntl, os, pathlib, signal, socket, sys, time
 root = pathlib.Path(os.environ['REMOVENT_DATA_DIR'])
 lock = (root / '.daemon.lock').open('w')
 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+if (root / 'delay-start').exists():
+    (root / 'delay-start').unlink()
+    time.sleep(11)
 path = root / 'run/removentd.sock'
 path.unlink(missing_ok=True)
 server = socket.socket(socket.AF_UNIX)
@@ -481,6 +516,19 @@ while True:
         let restarted_pid = pid();
         service.ensure_running().unwrap();
         assert_eq!(pid(), restarted_pid);
+        // A launchd throttle plus IPC initialization exceeds the old ten
+        // second deadline. Only the update/rollback path gets the extra time.
+        let lease = crate::update_gate::MaintenanceLease::acquire(&paths).unwrap();
+        service.quiesce_for_update(&lease).unwrap();
+        assert!(!service.status().unwrap().managed);
+        std::fs::write(paths.root.join("delay-start"), "").unwrap();
+        service.resume_after_update(&lease).unwrap();
+        assert!(!paths.root.join("delay-start").exists());
+        assert_ne!(pid(), restarted_pid);
+        assert!(service.status().unwrap().reachable);
         service.stop().unwrap();
+        service.resume_after_update(&lease).unwrap();
+        assert!(!service.status().unwrap().managed);
+        assert!(service.status().unwrap().stopped_by_user);
     }
 }

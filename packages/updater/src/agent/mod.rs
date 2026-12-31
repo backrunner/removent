@@ -98,6 +98,12 @@ pub fn request_install(
     policy: &UpdatePolicy,
 ) -> Result<()> {
     // Fail in the visible UI before it quits if approval/permissions are needed.
+    verify_request_signature(manifest)?;
+    validate_request(paths, bundle, manifest, policy)?;
+    ensure!(
+        crate::bundle_version(staged).map_err(anyhow::Error::msg)? == manifest.version,
+        "Staged version does not match the request"
+    );
     preflight::installation(bundle, staged)?;
     registration::install(paths, bundle)?;
     io::save(
@@ -109,85 +115,34 @@ pub fn request_install(
     )
 }
 
-fn check(paths: &DataPaths, bundle: &Path, pending: &mut Option<Prepared>) -> Result<()> {
-    let settings = Settings::load_strict(paths)?;
-    let policy = UpdatePolicy::from_settings(&settings);
-    let dir = registration::directory(paths);
-    let last_check = dir.join("last-check.json");
-    let request_file = dir.join("request.json");
-    let request: Option<Request> = if request_file.exists() {
-        Some(io::load(&request_file)?)
-    } else {
-        None
-    };
-    if request.is_none() && (!settings.update_check_enabled || !settings.update_auto_install) {
-        if pending.take().is_some() {
-            io::remove(&last_check)?;
-            io::remove(&unattended::resume_path(paths))?;
-        }
-        return status(
-            paths,
-            "disabled",
-            None,
-            "Automatic installation is disabled",
-        );
-    }
-    // Manual requests are consumed only after the requesting desktop exits.
-    // Automatic discovery and staging must also work on always-open desktops.
-    if request.is_some() && !unattended::idle(paths, bundle)? {
-        return Ok(());
-    }
-    if request.is_none()
-        && let Some(prepared) = pending.take()
-    {
-        if prepared.policy == policy && now().saturating_sub(prepared.created) < CHECK_INTERVAL {
-            return prepared.try_install(paths, bundle, pending);
-        }
-        io::remove(&last_check)?;
-    }
-    let manual = request.is_some();
-    if !manual {
-        let last: u64 = io::load(&last_check).unwrap_or(0);
-        if now()
-            .checked_sub(last)
-            .is_some_and(|elapsed| elapsed < CHECK_INTERVAL)
-        {
-            return Ok(());
-        }
-    }
+fn verify_request_signature(manifest: &UpdateManifest) -> Result<()> {
+    let key = crate::release_verifying_key().context("Missing update trust key")?;
+    ensure!(
+        crate::verify_manifest_signature(manifest, &key),
+        "Invalid update signature"
+    );
+    Ok(())
+}
+
+fn validate_request(
+    paths: &DataPaths,
+    bundle: &Path,
+    manifest: &UpdateManifest,
+    policy: &UpdatePolicy,
+) -> Result<()> {
     let current = crate::bundle_version(bundle).map_err(anyhow::Error::msg)?;
-    let manifest = if let Some(request) = request {
-        *pending = None;
-        io::remove(&request_file)?;
-        io::remove(&unattended::resume_path(paths))?;
-        ensure!(
-            request.policy == policy,
-            "Update channel changed; request the update again"
-        );
-        let key = crate::release_verifying_key().context("Missing update trust key")?;
-        ensure!(
-            crate::verify_manifest_signature(&request.manifest, &key),
-            "Invalid update signature"
-        );
-        ensure!(
-            crate::manifest::eligible_upgrade(policy.channel, &request.manifest.version, &current),
-            "Requested version is not an upgrade"
-        );
-        Some(request.manifest)
-    } else {
-        let result = crate::check::fetch_update(
-            &policy,
-            &current,
-            &crate::release_verifying_key().context("Missing update trust key")?,
-            crate::curl_get,
-        );
-        // Back off after failures as well; no repeated busy feed polling.
-        io::save(&last_check, &now())?;
-        result.map_err(anyhow::Error::msg)?
-    };
-    let Some(manifest) = manifest else {
-        return status(paths, "up_to_date", None, "No newer release is available");
-    };
+    ensure!(
+        crate::manifest::eligible_upgrade(policy.channel, &manifest.version, &current),
+        "Requested version is not an upgrade"
+    );
+    ensure!(
+        UpdatePolicy::from_settings(&Settings::load_strict(paths)?) == *policy,
+        "Update channel changed; request the update again"
+    );
+    validate_candidate(paths, manifest)
+}
+
+fn validate_candidate(paths: &DataPaths, manifest: &UpdateManifest) -> Result<()> {
     ensure!(
         !rejected(paths, &manifest.version)?,
         "This release failed startup checks; waiting for a newer repair release"
@@ -196,35 +151,121 @@ fn check(paths: &DataPaths, bundle: &Path, pending: &mut Option<Prepared>) -> Re
         manifest.min_compatible_proto <= removent_proto::PROTO_VERSION,
         "This release requires a newer update protocol"
     );
+    Ok(())
+}
+
+fn check(paths: &DataPaths, bundle: &Path, pending: &mut Option<Prepared>) -> Result<()> {
+    let settings = Settings::load_strict(paths)?;
+    let policy = UpdatePolicy::from_settings(&settings);
+    let dir = registration::directory(paths);
+    let last_check = dir.join("last-check.json");
+    let request_file = dir.join("request.json");
+    // Keep a signed request through staging. A worker that dies before the
+    // journal is created can retry it after the desktop has already exited.
+    if request_file.try_exists()? {
+        if !unattended::idle(paths, bundle)? {
+            return Ok(());
+        }
+        let request: Request = io::load(&request_file)?;
+        if let Err(error) = verify_request_signature(&request.manifest) {
+            io::remove(&request_file)?;
+            return Err(error);
+        }
+        *pending = None;
+        io::remove(&unattended::resume_path(paths))?;
+        let result = install_manual(paths, bundle, &settings, &request);
+        return unattended::finish_relaunch(paths, bundle, &request.manifest.version, true, result);
+    }
+    if !settings.update_check_enabled || !settings.update_auto_install {
+        if pending.take().is_some() {
+            io::remove(&last_check)?;
+        }
+        io::remove(&unattended::resume_path(paths))?;
+        return status(
+            paths,
+            "disabled",
+            None,
+            "Automatic installation is disabled",
+        );
+    }
+    if let Some(prepared) = pending.take() {
+        if prepared.policy == policy && now().saturating_sub(prepared.created) < CHECK_INTERVAL {
+            return prepared.try_install(paths, bundle, pending);
+        }
+        io::remove(&last_check)?;
+        io::remove(&unattended::resume_path(paths))?;
+    }
+    let last: u64 = io::load(&last_check).unwrap_or(0);
+    if now()
+        .checked_sub(last)
+        .is_some_and(|elapsed| elapsed < CHECK_INTERVAL)
+    {
+        return Ok(());
+    }
+    let current = crate::bundle_version(bundle).map_err(anyhow::Error::msg)?;
+    let result = crate::check::fetch_update(
+        &policy,
+        &current,
+        &crate::release_verifying_key().context("Missing update trust key")?,
+        crate::curl_get,
+    );
+    // Back off after failures as well. Avoid repeated busy feed polling.
+    io::save(&last_check, &now())?;
+    let Some(manifest) = result.map_err(anyhow::Error::msg)? else {
+        io::remove(&unattended::resume_path(paths))?;
+        return status(paths, "up_to_date", None, "No newer release is available");
+    };
+    validate_candidate(paths, &manifest)?;
+    let staged = stage_candidate(paths, &settings, &manifest, false)?;
+    preflight::installation(bundle, &staged)?;
+    Prepared {
+        staged,
+        policy,
+        version: manifest.version,
+        created: now(),
+    }
+    .try_install(paths, bundle, pending)
+}
+
+fn stage_candidate(
+    paths: &DataPaths,
+    settings: &Settings,
+    manifest: &UpdateManifest,
+    manual: bool,
+) -> Result<PathBuf> {
+    let cache = DataPaths {
+        root: registration::directory(paths).join("download"),
+    };
+    cache.ensure_layout()?;
+    if manual && let Some(app) = crate::download::stage_cached_archive(paths, &cache, manifest)? {
+        return Ok(app);
+    }
     status(
         paths,
         "downloading",
         Some(&manifest.version),
         "Downloading and verifying update",
     )?;
-    let cache = DataPaths {
-        root: registration::directory(paths).join("download"),
-    };
-    cache.ensure_layout()?;
-    let shared = crate::UpdateShared::new(&settings);
+    let shared = crate::UpdateShared::new(settings);
     let (events, _receiver) = std::sync::mpsc::channel();
-    let staged = crate::download::download_and_stage(&cache, &manifest, &shared, &events)
-        .map_err(anyhow::Error::msg)?;
-    if !manual {
-        preflight::installation(bundle, &staged)?;
-        return Prepared {
-            staged,
-            policy,
-            version: manifest.version,
-            created: now(),
-        }
-        .try_install(paths, bundle, pending);
-    }
+    crate::download::download_and_stage(&cache, manifest, &shared, &events)
+        .map_err(anyhow::Error::msg)
+}
+
+fn install_manual(
+    paths: &DataPaths,
+    bundle: &Path,
+    settings: &Settings,
+    request: &Request,
+) -> Result<()> {
+    let Request { manifest, policy } = request;
+    validate_request(paths, bundle, manifest, policy)?;
+    let staged = stage_candidate(paths, settings, manifest, true)?;
     // Re-read persistent user choice after the download and again inside the
     // admission gate; channel changes and opt-out cancel pending installation.
     let latest = Settings::load_strict(paths)?;
     ensure!(
-        UpdatePolicy::from_settings(&latest) == policy,
+        UpdatePolicy::from_settings(&latest) == *policy,
         "Update preferences changed; installation cancelled"
     );
     status(
@@ -233,7 +274,7 @@ fn check(paths: &DataPaths, bundle: &Path, pending: &mut Option<Prepared>) -> Re
         Some(&manifest.version),
         "Checking startup before installation",
     )?;
-    transaction::install(paths, bundle, &staged, &manifest.version, true, &policy)
+    transaction::install(paths, bundle, &staged, &manifest.version, true, policy)
 }
 
 fn serve(paths: &DataPaths, bundle: &Path) -> Result<()> {
@@ -265,6 +306,12 @@ fn serve(paths: &DataPaths, bundle: &Path) -> Result<()> {
     // staging directory or spend six hours waiting on a stale ready signal.
     if read_status(paths).is_ok_and(|s| s.state == "staged") {
         io::remove(&dir.join("last-check.json"))?;
+        status(
+            paths,
+            "checking",
+            None,
+            "Rechecking the update after agent restart",
+        )?;
     }
     let mut pending = None;
     let mut sequence = 0u64;

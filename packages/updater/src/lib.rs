@@ -23,7 +23,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Stable manifest URL (the `latest.json` asset of the newest GitHub Release).
+/// Stable fallback when GitHub's release index is unavailable.
 pub const DEFAULT_MANIFEST_URL: &str =
     "https://github.com/backrunner/removent/releases/latest/download/latest.json";
 const RELEASES_API: &str = "https://api.github.com/repos/backrunner/removent/releases";

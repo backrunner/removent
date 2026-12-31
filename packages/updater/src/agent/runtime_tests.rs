@@ -186,6 +186,13 @@ int main(void) { char p[4096]; sleep(10); snprintf(p,sizeof(p),"%s/run/update-sm
         .is_err()
     );
     assert_eq!(crate::bundle_version(&fixture.bundle).unwrap(), "0.0.1");
+    assert!(
+        !fixture
+            .bundle
+            .with_extension("app.update-incoming")
+            .exists()
+    );
+    assert!(!fixture.paths.run_dir().join("update-maintenance").exists());
     let recovered = health::read(&fixture.paths).unwrap();
     assert_ne!(recovered.pid, original.pid);
     assert_eq!(recovered.status.fp_short, original.status.fp_short);
@@ -205,6 +212,12 @@ int main(void) { char p[4096]; sleep(10); snprintf(p,sizeof(p),"%s/run/update-sm
     assert_eq!(healthy.version, repair);
     assert_eq!(healthy.status.fp_short, original.status.fp_short);
     assert!(fixture.bundle.with_extension("app.update-backup").exists());
+    assert!(
+        !fixture
+            .bundle
+            .with_extension("app.update-incoming")
+            .exists()
+    );
     assert!(!fixture.paths.run_dir().join("update-maintenance").exists());
     println!(
         "PASS: permission preflight preserves PID; host crash rolls back; higher real repair survives 60-second probation"
@@ -240,6 +253,99 @@ fn stopped_host_stays_stopped_after_real_update_and_probe() {
 }
 
 #[test]
+#[ignore = "requires a signed local test bundle and isolated launchd jobs"]
+fn explicit_stop_during_probation_keeps_the_update_and_host_stopped() {
+    let source = source();
+    let fixture = Fixture::new(&source);
+    let paths = &fixture.paths;
+    let policy = crate::UpdatePolicy::from_settings(&Settings::load_strict(paths).unwrap());
+    let version = crate::bundle_version(&source).unwrap();
+    fixture.service().start().unwrap();
+    let original = health::read(paths).unwrap();
+    let log = registration::directory(paths).join("journal.json");
+    std::thread::scope(|scope| {
+        let stop = scope.spawn(|| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(100);
+            loop {
+                if io::load::<journal::Journal>(&log)
+                    .is_ok_and(|j| j.phase == journal::Phase::Verifying)
+                    && health::read(paths)
+                        .is_ok_and(|h| h.pid != original.pid && h.version == version)
+                {
+                    fixture.service().stop().unwrap();
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "New host never started"
+                );
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        });
+        transaction::install(paths, &fixture.bundle, &source, &version, false, &policy).unwrap();
+        stop.join().unwrap();
+    });
+    let state = fixture.service().status().unwrap();
+    assert!(state.stopped_by_user && !state.reachable && !state.managed);
+    assert!(!rejected(paths, &version).unwrap());
+    assert_eq!(crate::bundle_version(&fixture.bundle).unwrap(), version);
+    assert_eq!(
+        io::load::<journal::Journal>(&log).unwrap().phase,
+        journal::Phase::Committed
+    );
+}
+
+#[test]
+#[ignore = "requires a signed local test bundle"]
+fn committed_recovery_checks_owner_and_finishes_worker_handoff_once() {
+    let fixture = Fixture::new(&source());
+    let paths = &fixture.paths;
+    let dir = registration::directory(paths);
+    let bundle = &fixture.bundle;
+    let mut tx = journal::Journal::new(bundle, "0.0.1", "0.0.0");
+    tx.phase = journal::Phase::Committed;
+    tx.save(&dir.join("journal.json")).unwrap();
+    let global = removent_core::update_gate::bundle_marker(bundle).unwrap();
+    let local = paths.run_dir().join("update-maintenance");
+    let pending = dir.join("pending-worker.json");
+    io::write(&local, b"committed").unwrap();
+    io::save(&global, &paths.root.join("another-profile")).unwrap();
+    assert!(transaction::recover(paths, bundle).is_err());
+    assert!(global.exists() && local.exists() && !pending.exists());
+    io::save(&global, &paths.root.canonicalize().unwrap()).unwrap();
+    transaction::recover(paths, bundle).unwrap();
+    assert!(!global.exists() && !local.exists() && pending.exists());
+    assert!(matches!(
+        read_status(paths).unwrap().state.as_str(),
+        "installed" | "needs_admin"
+    ));
+    io::remove(&pending).unwrap();
+    transaction::recover(paths, bundle).unwrap();
+    assert!(!pending.exists());
+    assert!(!rejected(paths, "0.0.1").unwrap());
+}
+
+#[test]
+#[ignore = "requires a signed local test bundle"]
+fn recovery_keeps_a_newer_external_installation_and_its_backup() {
+    let source = source();
+    let fixture = Fixture::new(&source);
+    let paths = &fixture.paths;
+    let mut tx = journal::Journal::new(&fixture.bundle, "0.0.2", "0.0.1");
+    tx.phase = journal::Phase::Verifying;
+    fs::rename(&fixture.bundle, &tx.backup).unwrap();
+    copy(&source, &fixture.bundle);
+    tx.save(&registration::directory(paths).join("journal.json"))
+        .unwrap();
+    assert!(transaction::recover(paths, &fixture.bundle).is_err());
+    assert_eq!(
+        crate::bundle_version(&fixture.bundle).unwrap(),
+        crate::bundle_version(&source).unwrap()
+    );
+    assert_eq!(crate::bundle_version(&tx.backup).unwrap(), "0.0.1");
+}
+
+#[test]
 #[ignore = "requires a GUI session, Developer ID identity and REMOVENT_UPDATE_TEST_BUNDLE; isolated launchd jobs only"]
 fn rollback_restarts_host_even_if_final_journal_write_fails() {
     let source = source();
@@ -266,4 +372,52 @@ fn rollback_restarts_host_even_if_final_journal_write_fails() {
     println!(
         "PASS: a failed final journal write does not prevent restoring and restarting the prior host"
     );
+}
+
+#[test]
+#[ignore = "requires a GUI session, Developer ID identity and REMOVENT_UPDATE_TEST_BUNDLE; isolated launchd jobs only"]
+fn interrupted_preflight_is_cleaned_without_stopping_the_installed_host() {
+    let source = source();
+    let fixture = Fixture::new(&source);
+    fixture.service().start().unwrap();
+    let pid = health::read(&fixture.paths).unwrap().pid;
+    let mut tx = journal::Journal::new(&fixture.bundle, "0.0.2", "0.0.1");
+    let log = registration::directory(&fixture.paths).join("journal.json");
+    copy(&source, &tx.incoming);
+    // A second agent cannot delete a copy that is still being prepared.
+    let lease =
+        removent_core::update_gate::BundleMaintenanceLease::acquire(&fixture.bundle).unwrap();
+    transaction::recover(&fixture.paths, &fixture.bundle).unwrap();
+    assert!(tx.incoming.is_dir());
+    drop(lease);
+    transaction::recover(&fixture.paths, &fixture.bundle).unwrap();
+    assert!(!tx.incoming.exists());
+
+    // Interrupted in the middle of ditto, before a signature is available.
+    use std::os::unix::fs::MetadataExt;
+    fs::create_dir(&tx.incoming).unwrap();
+    fs::write(tx.incoming.join("partial"), b"incomplete copy").unwrap();
+    let receipt = registration::directory(&fixture.paths).join("incoming-copy.json");
+    let meta = fs::symlink_metadata(&tx.incoming).unwrap();
+    io::save(&receipt, &(meta.dev(), meta.ino() + 1)).unwrap();
+    assert!(transaction::recover(&fixture.paths, &fixture.bundle).is_err());
+    assert!(tx.incoming.join("partial").is_file());
+    io::save(&receipt, &(meta.dev(), meta.ino())).unwrap();
+    transaction::recover(&fixture.paths, &fixture.bundle).unwrap();
+    assert!(!tx.incoming.exists());
+    assert!(!receipt.exists());
+
+    // Interrupted after marking maintenance but before the first rename.
+    copy(&source, &tx.incoming);
+    tx.resume_host = true;
+    tx.save(&log).unwrap();
+    let marker = fixture.paths.run_dir().join("update-maintenance");
+    io::write(&marker, b"recover").unwrap();
+    transaction::recover(&fixture.paths, &fixture.bundle).unwrap();
+    transaction::recover(&fixture.paths, &fixture.bundle).unwrap();
+    assert_eq!(health::read(&fixture.paths).unwrap().pid, pid);
+    assert_eq!(crate::bundle_version(&fixture.bundle).unwrap(), "0.0.1");
+    assert!(!marker.exists());
+    assert!(!tx.incoming.exists());
+    assert!(!rejected(&fixture.paths, &tx.version).unwrap());
 }

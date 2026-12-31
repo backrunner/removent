@@ -6,23 +6,29 @@ Installed applications register a user LaunchAgent backed by an independent sign
 
 ## When installation happens
 
-On macOS the agent accepts any higher compatible version on the selected channel, including jumps across minor and major versions. Stable follows final releases. Beta also accepts beta releases. Signed updates can download and pass preflight while the desktop is open or connected.
+On macOS the agent compares both combined (`v*`) and desktop-only (`desktop-v*`) releases by semantic version. Stable follows final releases. Beta also accepts `beta.N` releases. Both channels check the signed manifest against the selected tag. If the GitHub release index request fails, Stable can use the signed GitHub Latest manifest, which can lag behind a desktop-only release. Signature or version mismatches stop the check. A configured mirror still overrides discovery.
+
+Signed updates can download and pass preflight while the desktop is open or connected. The installer accepts any higher compatible version on the selected channel, including jumps across minor and major versions. Manual installation checks the candidate before quitting and waits for any connection started during preparation. The agent makes a private copy of the downloaded archive and checks its digest, signature and version again. It can fetch the archive if the cache is missing or stale. If installation fails, the agent reopens the verified application after recovery.
 
 The agent installs after connections finish. A closed desktop stays closed. An open desktop can exit for installation after five minutes in the background or five minutes without system input. It checks for active sessions, prompts and unsaved settings first. After installation it reopens in the background without requesting an administrator password. Closing the window yourself lets installation proceed sooner. Versions through 0.2.3 require the main window to close before the background agent checks for updates.
 
 Native connections, TLS handshakes, VNC, outgoing desktop connections and local sync operations participate in an admission gate. A second gate covers the same application opened with different data directories. The installer takes exclusive ownership before replacement; new connections are refused until installation or recovery finishes. Persistent markers keep admission closed if the installer dies.
 
-The download is checked against the signed manifest, SHA-256, release version, channel and every component's Developer ID identity. Before stopping the host, the agent verifies ownership, writable installation space, signatures, permission declarations, entitlements and protocol metadata; copies and flushes the candidate on the destination volume; then starts the actual desktop with disposable data. Its smoke mode must render a frame, remain alive for ten seconds, and exit cleanly. It does not start discovery, CloudKit, hosting, the tray or permission prompts.
+The agent checks the download against the signed manifest, SHA-256, release version, channel and every component's Developer ID identity. It also verifies ownership, writable installation space, permission declarations, entitlements and protocol metadata.
+
+Before stopping the host, the agent runs the verified desktop from the download cache with disposable data. The startup probe runs as a macOS accessory so it stays out of the Dock. It must render a frame, remain alive for ten seconds and exit cleanly. It does not start discovery, CloudKit, hosting, the tray or permission prompts.
+
+The agent then copies the app to the destination volume, verifies it again and flushes it to disk. The temporary `Removent.app.update-incoming` directory is only used for replacement. If copying is interrupted, the agent checks the directory's device and inode against its private receipt before removing the partial copy. Older copies without a matching receipt must pass signature verification before cleanup.
 
 Changed permissions, protocol compatibility, a read-only installation, a different owner, a legacy host without admission support, or an unmanaged development host defer the installation. Fix the reported issue or use an interactive installation. Settings corruption fails closed; it never silently enables automatic installation.
 
 ## Restart and recovery
 
-A durable journal is written before quiescing the host and tray. Same-volume renames retain `Removent.app.update-backup`. The replacement host must answer versioned IPC, retain its identity and existing screen/input grants, report its listener ready when sharing is enabled, and keep the same process ID throughout 60 seconds of observation. An explicitly stopped host stays stopped; its executable is checked using disposable data instead. No unattended TCC or administrator prompt is requested.
+A durable journal is written before quiescing the host and tray. The agent waits for the old launchd job and its IPC listener to exit before replacement. Same-volume renames retain `Removent.app.update-backup`. During replacement and rollback the host has 25 seconds to open its IPC socket, allowing for launchd's ten-second throttle. The replacement host must answer versioned IPC, retain its identity, sharing state and existing screen/input grants, report its listener ready when sharing is enabled, and keep the same process ID throughout 60 seconds of observation. An explicitly stopped host stays stopped, including when the user stops it during startup or observation. Its executable is checked using disposable data. No unattended TCC or administrator prompt is requested.
 
 An incomplete transaction or failed startup restores the verified previous bundle and restarts the user-session host according to the existing stop intent. The backup is verified before restoration, and remains available after success until a later healthy replacement. A failed release is recorded in `userdata/update-agent/rejected.json`; higher repair releases remain eligible. Settings writes are blocked during maintenance, and the daemon reads settings strictly. Recovery commands have deadlines and do not require temporary output files on a full disk. Failure to record the final rollback journal does not prevent restarting an already restored, verified host.
 
-The pinned supervisor does not live inside the replaceable application. It runs signed, immutable updater workers, observes their startup and heartbeat, and falls back when a worker crashes or stalls. A new worker is staged after the application passes its health checks. Worker promotion retains the prior worker; obsolete worker files are retired. The pinned executable remains the final recovery fallback. Future releases must preserve the journal, worker protocol, startup receipt and health-response compatibility or provide an explicitly reviewed migration.
+The pinned supervisor lives outside the replaceable application. It runs signed, immutable updater workers, observes their startup and heartbeat, and falls back when a worker crashes or stalls. After the application passes its health checks the agent commits the installation and stages the new worker. If interrupted with a committed journal and maintenance markers, the agent verifies the installed version and resumes the handoff. Worker promotion retains the prior worker and retires obsolete files. The pinned executable remains the final recovery fallback. Future releases must preserve the journal, worker protocol, startup receipt and health-response compatibility or provide an explicitly reviewed migration.
 
 ## macOS permission boundaries
 
@@ -40,4 +46,24 @@ Inspect independent status, even when the desktop is unavailable:
 
 Custom server installations outside `/Applications` or `~/Applications` can explicitly register the signed helper with `removent-update --install /path/to/Removent.app`, retaining the same `REMOVENT_DATA_DIR` used by that host. The updater's LaunchAgent belongs to the logged-in user, and macOS must allow its background execution.
 
-See [local acceptance evidence](../validation/automatic-update-2026-11-07.md). Startup checks and bounded observation reduce failure risk; they do not prove every remote-control, capture, audio or network path remains bug-free. The independent update channel is retained for those later repairs.
+## Verifying a release on macOS
+
+Run the [signed recovery and startup checks](../validation/automatic-update-2026-11-07.md). The startup check also inspects the Launch Services role during rendering. It requires the update probe to stay out of the Dock.
+
+For a cross-version test, point the first variable at a signed older application and the second at the signed candidate. The test starts a copy of the older host with disposable data and sharing disabled. It checks the replacement host, device identity, sharing state and backup after the observation period.
+
+```sh
+REMOVENT_TEST_PREVIOUS_BUNDLE="$PWD/previous/Removent.app" \
+REMOVENT_UPDATE_TEST_BUNDLE="$PWD/dist/Removent.app" \
+cargo test --locked -p removent-updater --lib upgrade_from_previous_signed_release -- --ignored --nocapture
+```
+
+To verify the manual handoff offline, put a published `latest.json` and its matching `Removent-<version>-macos-arm64.zip` in the same directory. The separate feed test makes read-only HTTPS requests to GitHub.
+
+```sh
+REMOVENT_TEST_RELEASE_DIR="$PWD/dist" \
+cargo test --locked -p removent-updater --lib manual_install_reverifies_real_cached_archive -- --ignored
+cargo test --locked -p removent-updater --lib live_feeds_have_signed_upgrade -- --ignored --nocapture
+```
+
+Older Stable clients that read GitHub Latest exclusively need a combined stable release or a manual install to pick up desktop-only release discovery.

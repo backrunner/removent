@@ -3,7 +3,7 @@ use super::{
     journal::{Journal, Phase},
     preflight, registration,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use removent_core::{
     DataPaths,
     service::Service,
@@ -18,17 +18,34 @@ fn marker(paths: &DataPaths) -> std::path::PathBuf {
     paths.run_dir().join("update-maintenance")
 }
 
-fn clear_markers(paths: &DataPaths, bundle: &Path) -> Result<()> {
+fn owned_marker(paths: &DataPaths, bundle: &Path) -> Result<Option<std::path::PathBuf>> {
     let global = bundle_marker(bundle)?;
-    if global.exists() {
-        let owner: std::path::PathBuf = io::load(&global)?;
-        ensure!(
-            owner == paths.root.canonicalize()?,
-            "Another data directory owns the recovery marker"
-        );
+    if !global.try_exists()? {
+        return Ok(None);
+    }
+    let owner: std::path::PathBuf = io::load(&global)?;
+    ensure!(
+        owner == paths.root.canonicalize()?,
+        "Another data directory owns the recovery marker"
+    );
+    Ok(Some(global))
+}
+
+fn clear_markers(paths: &DataPaths, bundle: &Path) -> Result<()> {
+    if let Some(global) = owned_marker(paths, bundle)? {
         io::remove(&global)?;
     }
     io::remove(&marker(paths))
+}
+
+fn verify_version(bundle: &Path, expected: &str) -> Result<()> {
+    preflight::verify(bundle)?;
+    ensure!(
+        crate::bundle_version(bundle).map_err(anyhow::Error::msg)? == expected,
+        "Unexpected application version at {}",
+        bundle.display()
+    );
+    Ok(())
 }
 
 pub(super) fn rollback(
@@ -39,32 +56,45 @@ pub(super) fn rollback(
 ) -> Result<()> {
     // Validate the recovery copy BEFORE deleting or stopping anything. A disk
     // error affecting the backup must never destroy a still-usable installation.
-    let restore_from = if tx.backup.exists() {
-        &tx.backup
-    } else {
-        &tx.bundle
-    };
-    preflight::verify(restore_from)?;
-    ensure!(
-        crate::bundle_version(restore_from).map_err(anyhow::Error::msg)? == tx.previous,
-        "Known-good rollback copy is unavailable; installation left untouched"
-    );
+    tx.validate(&tx.bundle)?;
+    let has_backup = tx.backup.try_exists()?;
+    let restore_from = if has_backup { &tx.backup } else { &tx.bundle };
+    verify_version(restore_from, &tx.previous)
+        .context("Known-good rollback copy is unavailable; installation left untouched")?;
     let service = service(paths, &tx.bundle)?;
-    service.quiesce_for_update(lease)?;
-    // Stop only our own tray. Its known launch path is unchanged after rename.
-    crate::tray::stop_tray(paths, &tx.bundle)?;
+    if has_backup {
+        if tx.bundle.try_exists()? {
+            // A renamed copy keeps its inode even if it no longer launches.
+            // For older workers without a receipt, verify the signed candidate.
+            if preflight::Incoming::owns_copy(&tx.bundle, &registration::directory(paths))? {
+                if let Ok(installed) = crate::bundle_version(&tx.bundle) {
+                    ensure!(
+                        installed == tx.version,
+                        "Another version was installed during recovery"
+                    );
+                }
+            } else {
+                verify_version(&tx.bundle, &tx.version)
+                    .context("Unrecognized installation at the recovery target")?;
+            }
+        }
+        service.quiesce_for_update(lease)?;
+        // Stop only our own tray. Its known launch path is unchanged after rename.
+        crate::tray::stop_tray(paths, &tx.bundle)?;
+    }
     let restored_journal = tx.restore(log);
     // Restoration must verify the prior known-good copy before running it.
-    preflight::verify(&tx.bundle)?;
-    ensure!(
-        crate::bundle_version(&tx.bundle).map_err(anyhow::Error::msg)? == tx.previous,
-        "Rollback version mismatch"
-    );
+    verify_version(&tx.bundle, &tx.previous)?;
     if tx.resume_host {
         service.resume_after_update(lease)?;
     }
+    if let Err(error) =
+        preflight::Incoming::discard_orphan(&tx.bundle, &registration::directory(paths))
+    {
+        tracing::warn!(%error, "could not clean up rolled-back update");
+    }
     clear_markers(paths, &tx.bundle)?;
-    if tx.resume_tray {
+    if tx.resume_tray && crate::tray::tray_process(paths, &tx.bundle)?.is_none() {
         crate::tray::start_tray(paths, &tx.bundle)?;
     }
     if let Err(error) = restored_journal {
@@ -79,49 +109,75 @@ pub(super) fn rollback(
 /// still finish restoring a transaction that already stopped the host.
 pub fn recover(paths: &DataPaths, bundle: &Path) -> Result<()> {
     let log = registration::directory(paths).join("journal.json");
-    if !log.exists() {
+    if !log.try_exists()? {
         ensure!(
-            !marker(paths).exists(),
+            !marker(paths).try_exists()?,
             "Update marker has no recovery journal"
         );
-        return Ok(());
+        return cleanup_if_idle(paths, bundle);
     }
     let mut tx: Journal = io::load(&log)?;
     tx.validate(bundle)?;
     if matches!(tx.phase, Phase::Committed | Phase::RolledBack)
-        && !marker(paths).exists()
-        && !bundle_marker(bundle)?.exists()
+        && !marker(paths).try_exists()?
+        && !bundle_marker(bundle)?.try_exists()?
     {
-        return Ok(());
+        return cleanup_if_idle(paths, bundle);
     }
-    let _bundle_lock = BundleMaintenanceLease::acquire(bundle)?;
-    if !tx.backup.exists()
-        && !marker(paths).exists()
-        && !bundle_marker(bundle)?.exists()
+    let bundle_lock = BundleMaintenanceLease::acquire(bundle)?;
+    let global = owned_marker(paths, bundle)?;
+    if tx.phase == Phase::Committed {
+        verify_version(bundle, &tx.version)?;
+        let result = finish_commit(paths, &tx, bundle_lock);
+        return super::unattended::finish_relaunch(paths, bundle, &tx.version, tx.reopen, result);
+    }
+    if !tx.backup.try_exists()?
+        && !marker(paths).try_exists()?
+        && global.is_none()
         && crate::bundle_version(bundle).ok().as_deref() == Some(tx.previous.as_str())
     {
         preflight::verify(bundle)?;
+        preflight::Incoming::discard_orphan(bundle, &registration::directory(paths))?;
+        if tx.phase == Phase::Verifying {
+            let _ = super::reject_version(paths, &tx.version);
+        }
         tx.phase = Phase::RolledBack;
-        let _ = tx.save(&log);
-        let _ = super::reject_version(paths, &tx.version);
-        return Ok(());
-    }
-    if tx.phase == Phase::Committed {
-        clear_markers(paths, &tx.bundle)?;
-        return Ok(());
-    }
-    if tx.phase == Phase::RolledBack && !marker(paths).exists() {
-        return Ok(());
+        tx.save(&log)?;
+        drop(bundle_lock);
+        return super::unattended::finish_relaunch(paths, bundle, &tx.version, tx.reopen, Ok(()));
     }
     let lease = MaintenanceLease::acquire(paths)?;
+    let replacing = tx.phase == Phase::Verifying
+        || (tx.phase == Phase::Installing && tx.backup.try_exists()?);
     rollback(paths, &mut tx, &log, &lease)?;
-    super::reject_version(paths, &tx.version)?;
-    super::status(
+    drop(lease);
+    drop(bundle_lock);
+    if replacing {
+        super::reject_version(paths, &tx.version)?;
+    }
+    let result = super::status(
         paths,
         "rolled_back",
         Some(&tx.version),
         "The previous version was restored. A newer repair update can still be installed.",
-    )?;
+    );
+    super::unattended::finish_relaunch(paths, bundle, &tx.version, tx.reopen, result)
+}
+
+fn cleanup_if_idle(paths: &DataPaths, bundle: &Path) -> Result<()> {
+    let incoming = bundle.with_extension("app.update-incoming");
+    let dir = registration::directory(paths);
+    if !incoming.try_exists()? && !dir.join("incoming-copy.json").try_exists()? {
+        return Ok(());
+    }
+    let _lock = match BundleMaintenanceLease::acquire(bundle) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if !bundle_marker(bundle)?.try_exists()? {
+        preflight::Incoming::discard_orphan(bundle, &dir)?;
+    }
     Ok(())
 }
 
@@ -133,32 +189,36 @@ pub fn install(
     reopen: bool,
     policy: &crate::UpdatePolicy,
 ) -> Result<()> {
-    // Expensive and permission-sensitive work happens before stopping anything.
+    // Serialize the baseline and permission comparison across data profiles.
+    let bundle_lock = BundleMaintenanceLease::acquire(bundle)?;
+    ensure!(
+        !bundle_marker(bundle)?.try_exists()? && !marker(paths).try_exists()?,
+        "Unfinished installation recovery"
+    );
     preflight::installation(bundle, staged)?;
     let current = crate::bundle_version(bundle).map_err(anyhow::Error::msg)?;
     ensure!(
         crate::is_newer(version, &current),
         "The installed app is already newer"
     );
-    let _bundle_lock = BundleMaintenanceLease::acquire(bundle)?;
-    ensure!(
-        !bundle_marker(bundle)?.try_exists()?,
-        "Another data directory has unfinished installation recovery"
-    );
     let dir = registration::directory(paths);
     let log = dir.join("journal.json");
     let mut tx = Journal::new(bundle, version, &current);
     tx.validate(bundle)?;
-    if tx.incoming.exists() {
-        fs::remove_dir_all(&tx.incoming)?;
-    }
-    preflight::copy(staged, &tx.incoming)?;
+    preflight::Incoming::discard_orphan(bundle, &dir)?;
+    // Launch only the verified .app in the download cache. Launch Services
+    // must never register the transient rename target as an application.
+    ensure!(
+        staged.extension().is_some_and(|ext| ext == "app")
+            && crate::bundle_version(staged).map_err(anyhow::Error::msg)? == version,
+        "Unexpected staged application or version"
+    );
+    health::desktop_smoke(staged, version)?;
+    let incoming = preflight::copy(staged, &tx.incoming, &dir)?;
     ensure!(
         crate::bundle_version(&tx.incoming).map_err(anyhow::Error::msg)? == version,
         "Copied candidate version changed"
     );
-    // Prove that the real desktop can render and remain alive before downtime.
-    health::desktop_smoke(&tx.incoming, version)?;
     let lease = MaintenanceLease::acquire(paths)?;
     let latest = removent_core::Settings::load_strict(paths)?;
     ensure!(
@@ -186,7 +246,11 @@ pub fn install(
         );
     }
     tx.resume_host = !before.stopped_by_user && (before.managed || before.reachable);
-    tx.baseline = health::read(paths).ok();
+    if before.reachable {
+        tx.baseline = Some(
+            health::read(paths).context("Cannot verify the running host before installation")?,
+        );
+    }
     if let Some(baseline) = &tx.baseline {
         ensure!(
             baseline.status.sessions.is_empty(),
@@ -218,13 +282,14 @@ pub fn install(
         baseline.status.pending_pin = None;
     }
     // Retire only a backup belonging to an already completed transaction.
-    if tx.backup.exists() {
+    if tx.backup.try_exists()? {
         let previous: Journal = io::load(&log)?;
         previous.validate(bundle)?;
         ensure!(
             previous.phase == Phase::Committed,
             "Previous recovery is unfinished"
         );
+        verify_version(&tx.backup, &previous.previous).context("Unrecognized update backup")?;
         fs::remove_dir_all(&tx.backup)?;
     }
     tx.save(&log)?;
@@ -234,44 +299,74 @@ pub fn install(
         svc.quiesce_for_update(&lease)?;
         crate::tray::stop_tray(paths, bundle)?;
         // Last verification after all application processes have quiesced.
-        preflight::verify(&tx.incoming)?;
+        tx.validate(bundle)?;
+        verify_version(bundle, &current)?;
+        verify_version(&tx.incoming, version)?;
         tx.publish(&log)?;
-        if tx.resume_host && !removent_core::service_intent::is_stopped(paths)? {
-            svc.resume_after_update(&lease)?;
-            health::probation(
-                paths,
-                version,
-                tx.baseline.as_ref(),
-                Duration::from_secs(60),
-            )?;
-        } else {
-            // Respect an explicit host stop; probe the executable on disposable data.
-            health::daemon_smoke(bundle, version)?;
-        }
+        verify_host(paths, &svc, &lease, &tx)?;
         tx.phase = Phase::Committed;
-        tx.save(&log)?;
-        clear_markers(paths, &tx.bundle)?;
-        Ok(())
+        tx.save(&log)
     })();
     if let Err(error) = attempt {
-        // Quarantine before recovery so a restart never loops over a bad version.
-        super::reject_version(paths, version)?;
-        rollback(paths, &mut tx, &log, &lease)?;
+        // Failure to persist the rejection must not strand a stopped host.
+        let rejection = if tx.phase == Phase::Verifying
+            || (tx.phase == Phase::Installing && tx.backup.exists())
+        {
+            super::reject_version(paths, version)
+        } else {
+            Ok(())
+        };
+        rollback(paths, &mut tx, &log, &lease)
+            .with_context(|| format!("Update failed ({error:#}); recovery still pending"))?;
+        rejection.context("Previous version restored but could not record failed update")?;
         return Err(error.context("Update failed; previous version restored"));
     }
-    // Restart optional UI only after the host has passed probation. A UI launch
-    // error cannot invalidate or stop an already verified host.
+    drop(incoming);
     drop(lease);
-    drop(_bundle_lock);
-    if tx.resume_tray {
+    finish_commit(paths, &tx, bundle_lock)
+}
+
+fn verify_host(
+    paths: &DataPaths,
+    svc: &Service,
+    lease: &MaintenanceLease,
+    tx: &Journal,
+) -> Result<()> {
+    if tx.resume_host && !removent_core::service_intent::is_stopped(paths)? {
+        let result = svc.resume_after_update(lease).and_then(|()| {
+            health::probation(
+                paths,
+                &tx.version,
+                tx.baseline.as_ref(),
+                Duration::from_secs(60),
+            )
+        });
+        if !removent_core::service_intent::is_stopped(paths)? {
+            return result;
+        }
+    }
+    // A stop can arrive during launch or probation. Keep the user host stopped
+    // and require the same disposable probe as a host stopped before install.
+    health::daemon_smoke(&tx.bundle, &tx.version)
+}
+
+// After the durable commit, an error must never roll back a healthy host.
+fn finish_commit(
+    paths: &DataPaths,
+    tx: &Journal,
+    bundle_lock: BundleMaintenanceLease,
+) -> Result<()> {
+    let bundle = &tx.bundle;
+    let version = &tx.version;
+    let staged = super::supervisor::stage(paths, bundle);
+    clear_markers(paths, bundle)?;
+    drop(bundle_lock);
+    if tx.resume_tray && crate::tray::tray_process(paths, bundle)?.is_none() {
         crate::tray::start_tray(paths, bundle)?;
     }
-    if reopen {
-        super::open_desktop(paths, bundle, false)?;
-    }
-    super::supervisor::stage(paths, bundle)?;
+    staged?;
     let system = removent_core::system_service::status()?;
-    if system.installed && system.version != version {
+    if system.installed && system.version != *version {
         super::status(
             paths,
             "needs_admin",

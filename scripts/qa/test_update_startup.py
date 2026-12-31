@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import signal
 import socket
 import subprocess
@@ -25,6 +26,31 @@ def health(data):
     raise AssertionError('Host did not return update health')
 
 
+def desktop_smoke(bundle, data, env):
+    """Check the process's actual Launch Services role, not just window visibility."""
+    log = data / 'desktop-output.log'
+    with log.open('w') as output:
+        desktop = subprocess.Popen([bundle / 'Contents/MacOS/removent', '--update-smoke'],
+                                   env=env, stdout=output, stderr=output)
+        try:
+            deadline = time.monotonic() + 40
+            roles = set()
+            while desktop.poll() is None:
+                assert time.monotonic() < deadline, 'Desktop startup probe timed out'
+                info = subprocess.run(['/usr/bin/lsappinfo', 'info', '-only', 'ApplicationType',
+                                       '-only', 'pid', str(desktop.pid)],
+                                      capture_output=True, text=True, timeout=5)
+                if match := re.search(r'type="([^"]+)"', info.stdout):
+                    roles.add(match[1])
+                time.sleep(0.25)
+            assert desktop.returncode == 0, log.read_text()[-2000:]
+            assert roles == {'UIElement'}, f'Expected a Dock-free startup probe, saw {roles}'
+        finally:
+            if desktop.poll() is None:
+                desktop.kill()
+                desktop.wait()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bundle', type=Path, default=Path('dist/Removent.app'))
@@ -35,11 +61,9 @@ def main():
         data = Path(temporary)
         (data / 'settings.toml').write_text('host_enabled = false\nupdate_check_enabled = false\nupdate_auto_install = false\n')
         env = dict(os.environ, REMOVENT_DATA_DIR=str(data))
-        result = subprocess.run([bundle / 'Contents/MacOS/removent', '--update-smoke'],
-                                env=env, capture_output=True, text=True, timeout=40)
-        assert result.returncode == 0, result.stderr
+        desktop_smoke(bundle, data, env)
         assert (data / 'run/update-smoke-ok').read_text().strip() == version
-        print(f'PASS: packaged desktop {version} rendered a frame, survived ten seconds, and exited cleanly', flush=True)
+        print(f'PASS: packaged desktop {version} rendered a frame without a Dock icon, survived ten seconds, and exited cleanly', flush=True)
         with (data / 'host-output.log').open('w') as log:
             host = subprocess.Popen([bundle / 'Contents/MacOS/removentd'], env=env, stdout=log, stderr=log)
             try:

@@ -77,7 +77,18 @@ fn run(paths: DataPaths) -> Result<()> {
 
     let engine_for_window = engine.clone();
     let theme_pref = engine.settings().theme;
-    gpui_platform::application()
+    let application = gpui_platform::application();
+    // The updater also runs the new executable from older installations that
+    // name the candidate *.app.update-incoming. Hiding the window alone still
+    // registers that directory in the Dock. Set accessory policy before AppKit
+    // starts, keeping the real window and first-frame check intact.
+    #[cfg(target_os = "macos")]
+    let application = if smoke && !visible_smoke {
+        application.with_windowing(gpui::WindowingRequest::Headless)
+    } else {
+        application
+    };
+    application
         .with_assets(assets::Assets)
         .run(move |cx: &mut gpui::App| {
             gpui_component::init(cx);

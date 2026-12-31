@@ -12,6 +12,11 @@ pub(super) struct Prepared {
 
 pub(super) fn idle(paths: &DataPaths, bundle: &Path) -> Result<bool> {
     // Probes only. The transaction takes both locks again before replacement.
+    if paths.run_dir().join("update-maintenance").try_exists()?
+        || removent_core::update_gate::bundle_marker(bundle)?.try_exists()?
+    {
+        return Ok(false);
+    }
     match BundleMaintenanceLease::acquire(bundle)
         .and_then(|_bundle| MaintenanceLease::acquire(paths))
     {
@@ -23,6 +28,81 @@ pub(super) fn idle(paths: &DataPaths, bundle: &Path) -> Result<bool> {
 
 pub(super) fn resume_path(paths: &DataPaths) -> PathBuf {
     registration::directory(paths).join("resume-desktop.json")
+}
+
+/// A foreground installation was requested explicitly. An unattended one
+/// may only reopen the desktop that volunteered for this particular version.
+pub(super) fn finish_relaunch(
+    paths: &DataPaths,
+    bundle: &Path,
+    version: &str,
+    manual: bool,
+    result: Result<()>,
+) -> Result<()> {
+    finish_with(paths, bundle, version, manual, result, |background| {
+        preflight::verify(bundle)?;
+        open_desktop(paths, bundle, background)
+    })
+}
+
+fn finish_with(
+    paths: &DataPaths,
+    bundle: &Path,
+    version: &str,
+    manual: bool,
+    result: Result<()>,
+    launch: impl FnOnce(bool) -> Result<()>,
+) -> Result<()> {
+    let resume = resume_path(paths);
+    if !manual && io::load::<String>(&resume).ok().as_deref() != Some(version) {
+        return result;
+    }
+    // Recovery owns the relaunch until the verified app is back and admission
+    // is open again. Never launch an unverified bundle on a failure path.
+    if paths.run_dir().join("update-maintenance").try_exists()?
+        || removent_core::update_gate::bundle_marker(bundle)?.try_exists()?
+    {
+        return result;
+    }
+    if manual {
+        io::remove(&registration::directory(paths).join("request.json"))?;
+    }
+    io::remove(&resume)?;
+    launch(!manual)?;
+    result
+}
+
+#[test]
+fn failure_reopens_the_requesting_desktop_and_consumes_handoff_once() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = DataPaths {
+        root: root.path().join("data"),
+    };
+    paths.ensure_layout().unwrap();
+    let dir = registration::directory(&paths);
+    io::private_dir(&dir).unwrap();
+    let bundle = root.path().join("Removent.app");
+    for manual in [true, false] {
+        let handoff = if manual {
+            dir.join("request.json")
+        } else {
+            resume_path(&paths)
+        };
+        io::save(&handoff, &"2.0.0").unwrap();
+        let mut launched = None;
+        let failure = Err(anyhow::anyhow!("startup failed"));
+        let result = finish_with(&paths, &bundle, "2.0.0", manual, failure, |background| {
+            launched = Some(background);
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "startup failed");
+        assert_eq!(launched, Some(!manual));
+        assert!(!handoff.exists());
+        finish_with(&paths, &bundle, "2.0.0", false, Ok(()), |_| {
+            panic!("duplicate launch")
+        })
+        .unwrap();
+    }
 }
 
 impl Prepared {
@@ -49,8 +129,6 @@ impl Prepared {
             *pending = Some(self);
             return Ok(());
         }
-        let resume = resume_path(paths);
-        let reopen = io::load::<String>(&resume).ok().as_ref() == Some(&self.version);
         status(
             paths,
             "verifying",
@@ -75,13 +153,7 @@ impl Prepared {
             *pending = Some(self);
             return Ok(());
         }
-        if reopen {
-            io::remove(&resume)?;
-            if !paths.run_dir().join("update-maintenance").exists() {
-                open_desktop(paths, bundle, true)?;
-            }
-        }
-        result
+        finish_relaunch(paths, bundle, &self.version, false, result)
     }
 }
 

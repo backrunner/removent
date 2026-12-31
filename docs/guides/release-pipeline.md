@@ -40,17 +40,17 @@ bash scripts/release/release.sh
 
 `RELEASE_BUILD_NUMBER` 是 Apple 的正整数构建号，应随发布递增；营销版本是 `0.1.2`，完整 SemVer 保存在 `RemoventReleaseVersion` 并用于更新验证。CI 使用 workflow run number。
 
-发布前提交源码并创建相同版本 tag。`scripts/release/publish_release.sh` 要求工作区干净、本地 tag / 远端 tag / HEAD 一致，并重新验证所有产物。CI 在 push `v*` tag 后自动发布；推送 tag 前应先配置并验证所有签名和公证凭据。不要同时运行本地发布与 CI 发布。
+发布前提交源码并创建相同版本 tag。`scripts/release/publish_release.sh` 要求工作区干净、本地 tag / 远端 tag / HEAD 一致，并重新验证所有产物。推送 `v*` 触发桌面端与 relay 联合发布，推送 `desktop-v*` 只发布桌面端。推送前应先配置并验证所有签名和公证凭据。不要同时运行本地发布与 CI 发布。
 
 ```sh
 bash scripts/release/publish_release.sh
 ```
 
-发布脚本接受 `MAJOR.MINOR.PATCH` 正式版和 `MAJOR.MINOR.PATCH-beta.N` 测试版。正式版设置 `--latest`；beta 设置 `--prerelease --latest=false`，不改变现有正式版本或 Stable 自动更新源。两者均完整执行签名、公证、跨平台 relay 打包和发布验收，使用不可变版本 tag，不覆盖已发布资产。Apple 营销版本保持数字格式，完整 beta SemVer 保存在 `RemoventReleaseVersion`。例如下一测试版为 `v0.1.3-beta.1`，变更说明位于 `docs/releases/v0.1.3-beta.1.md`。
+发布脚本接受 `MAJOR.MINOR.PATCH` 正式版和 `MAJOR.MINOR.PATCH-beta.N` 测试版。联合正式版设置 `--latest`。桌面端单独发布时使用 `--latest=false`，保留 GitHub Latest 中的 relay 资产。所有 beta 版本使用 `--prerelease --latest=false`。每次发布都执行签名、公证和发布验收，使用不可变版本 tag，不覆盖已发布资产。Apple 营销版本保持数字格式，完整 beta SemVer 保存在 `RemoventReleaseVersion`。
 
 ## 私有 relay 发布资产
 
-同一个正式或 beta tag 还必须包含对应完整版本号的 `removent-relay-vX.Y.Z-{linux-x86_64,linux-aarch64,macos-universal}.tar.gz`，每个包有独立的 `.sha256` 文件。Linux 使用原生 x86_64 / ARM64 runner 构建静态 musl 二进制，检查不依赖动态 ELF 解释器，运行 relay 测试与真实 systemd 生命周期验收。macOS relay 编译 ARM64 与 x86_64 两个 target，合并 Universal 二进制，再由 `scripts/release/release.sh` 完成 Developer ID 签名、真实 launchd 验收和公证后打包。构建机器需通过 rustup 安装 `aarch64-apple-darwin` 与 `x86_64-apple-darwin` 标准库；本机发布仍在 Apple Silicon 上运行。
+联合发布的正式或 beta tag 还必须包含对应完整版本号的 `removent-relay-vX.Y.Z-{linux-x86_64,linux-aarch64,macos-universal}.tar.gz`，每个包有独立的 `.sha256` 文件。Linux 使用原生 x86_64 / ARM64 runner 构建静态 musl 二进制，检查不依赖动态 ELF 解释器，运行 relay 测试与真实 systemd 生命周期验收。macOS relay 编译 ARM64 与 x86_64 两个 target，合并 Universal 二进制，再由 `scripts/release/release.sh` 完成 Developer ID 签名、真实 launchd 验收和公证后打包。构建机器需通过 rustup 安装 `aarch64-apple-darwin` 与 `x86_64-apple-darwin` 标准库。本机发布仍在 Apple Silicon 上运行。
 
 `scripts/release/package_relay.py` 校验版本、文件内容、架构与校验和。发布工作流收齐全部平台资产至 `dist/relay` 后，`scripts/release/publish_release.sh` 才会将它们与 App 一起发布；缺失资产会失败。本机发布时必须先取回相同 tag 的两个 Linux 包及校验文件并放入 `dist/relay`，不能用 macOS 产物替代。可执行 `python3 scripts/release/package_relay.py --version v0.1.2 --verify` 预先检查。
 
@@ -81,7 +81,7 @@ CI 使用 `macos-26` arm64 runner、锁定的 Cargo.lock、串行测试、失败
 
 - 桌面端启动 30 秒后检查，之后每 24 小时检查。自 0.1.12 起，独立后台更新器每 6 小时检查，可跨次版本和主版本安装所选渠道的兼容更新。0.2.3 及更早版本需要关闭主窗口。新逻辑也允许在主窗口退到后台 5 分钟或系统连续 5 分钟无输入后自动安装。仍有连接或未保存的编辑时会等待。自动安装默认开启，可关闭；已有的自动检查关闭设置继续生效。
 - 详见[自动更新与恢复](automatic-updates.md)。用户会话 host 更新后独立验收并自动回退；管理员维护的登录前 host 保留原副本，并在设置中提示授权更新。
-- 应用的 **设置 → 系统 → 软件更新** 提供 Stable / Beta 渠道，默认 Stable。Stable 使用 GitHub latest 正式版签名清单；Beta 分页读取官方发布列表，在正式版及 `MAJOR.MINOR.PATCH-beta.N` 中按 SemVer 优先级选择更高版本，再验证该不可变 tag 下的 `latest.json`。草稿、alpha/rc、缺少清单或资产地址不匹配的发布不参与选择。
+- 应用的 **设置 → 系统 → 软件更新** 提供 Stable / Beta 渠道，默认 Stable。两个渠道都分页读取官方发布列表，按 SemVer 比较 `v*` 和 `desktop-v*` 版本，验证所选 tag 下的 `latest.json` 签名与版本。Stable 只接受正式版，Beta 还接受 `MAJOR.MINOR.PATCH-beta.N`。草稿、alpha/rc、缺少清单或资产地址不匹配的发布不参与选择。仅当列表请求失败时，Stable 才回退到 GitHub Latest 的签名清单。清单验证失败会中止检查。
 - 渠道保存在 `settings.toml` 的 `update_channel = "stable"` / `"beta"`；旧配置默认 Stable。切换后立即重新检查，自动检查也遵循所选渠道。切换清除旧候选与待安装状态；检查、下载、验证和安装进行中不可切换。`update_endpoint` 自定义镜像仍覆盖官方发现地址，但不会绕过渠道、签名和版本规则。
 - 所有渠道都只升级：例如 `0.1.2 → 0.1.3-beta.1 → 0.1.3-beta.2 → 0.1.3`；`0.1.3-beta.2` 切回 Stable 时，若正式版仍是 `0.1.2`，保持当前安装，直到有更高正式版。`0.1.3 → 0.1.3-beta.3`、相同版本或仅 build metadata 不同均不安装。检查、下载、安装及替换前均执行版本约束，替换前另核对磁盘上实际安装版本及暂存包完整版本。
 - 渠道切换是 `v0.1.3-beta.1` 之后的客户端功能；此前已发布的客户端仍仅检查 Stable，需先手动安装包含渠道选择的版本。独立 relay 仍只跟随正式版，不受客户端渠道设置影响。

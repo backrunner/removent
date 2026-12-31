@@ -7,15 +7,25 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+struct GateLock(File);
+
+impl Drop for GateLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the open file description alive until
+        // exec. End this lease now, even if the child still holds a descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct ActivityLease {
-    _file: File,
-    _bundle: Option<File>,
+    _file: GateLock,
+    _bundle: Option<GateLock>,
 }
 pub struct MaintenanceLease {
-    _file: File,
+    _file: GateLock,
 }
 pub struct BundleMaintenanceLease {
-    _file: File,
+    _file: GateLock,
 }
 
 /// Same installation, different custom data roots: still one update boundary.
@@ -71,12 +81,12 @@ impl BundleMaintenanceLease {
     }
 }
 
-fn acquire(paths: &DataPaths, exclusive: bool) -> io::Result<File> {
+fn acquire(paths: &DataPaths, exclusive: bool) -> io::Result<GateLock> {
     std::fs::create_dir_all(paths.run_dir())?;
     acquire_file(&paths.run_dir().join("update-activity.lock"), exclusive)
 }
 
-fn acquire_file(path: &Path, exclusive: bool) -> io::Result<File> {
+fn acquire_file(path: &Path, exclusive: bool) -> io::Result<GateLock> {
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
@@ -106,14 +116,14 @@ fn acquire_file(path: &Path, exclusive: bool) -> io::Result<File> {
         std::fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::WouldBlock),
         std::fs::TryLockError::Error(e) => e,
     })?;
-    Ok(file)
+    Ok(GateLock(file))
 }
 
 impl ActivityLease {
     pub fn acquire(paths: &DataPaths) -> io::Result<Self> {
         let file = acquire(paths, false)?;
         let bundle = current_bundle()
-            .map(|bundle| -> io::Result<File> {
+            .map(|bundle| -> io::Result<GateLock> {
                 let file = acquire_file(&bundle_lock_file(&bundle)?, false)?;
                 if bundle_marker(&bundle)?.try_exists()? {
                     return Err(io::Error::new(
@@ -201,6 +211,19 @@ mod tests {
         assert!(crate::Settings::default().save(&paths).is_err());
         std::fs::remove_file(paths.run_dir().join("update-maintenance")).unwrap();
         assert!(crate::Settings::default().save(&paths).is_ok());
+    }
+
+    #[test]
+    fn inherited_descriptor_does_not_extend_a_finished_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("gate.lock");
+        for exclusive in [true, false] {
+            let lease = acquire_file(&path, exclusive).unwrap();
+            let _inherited = lease.0.try_clone().unwrap();
+            assert!(acquire_file(&path, true).is_err());
+            drop(lease);
+            assert!(acquire_file(&path, true).is_ok());
+        }
     }
 
     #[test]

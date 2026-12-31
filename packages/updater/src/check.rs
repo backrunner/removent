@@ -99,14 +99,21 @@ pub(super) struct GithubAsset {
 pub(super) fn release_candidate(
     releases: &[GithubRelease],
     local: &str,
+    channel: UpdateChannel,
 ) -> Option<(semver::Version, String)> {
     releases
         .iter()
         .filter_map(|r| {
-            let version = parse_version(&r.tag_name)?;
+            // Only combined and desktop releases carry desktop updates. Keep
+            // tag parsing separate from versions in manifests and settings.
+            let number = r
+                .tag_name
+                .strip_prefix("desktop-v")
+                .or_else(|| r.tag_name.strip_prefix('v'))?;
+            let version = semver::Version::parse(number).ok()?;
             if r.draft
                 || r.prerelease == version.pre.is_empty()
-                || !eligible_upgrade(UpdateChannel::Beta, &r.tag_name, local)
+                || !eligible_upgrade(channel, number, local)
             {
                 return None;
             }
@@ -130,27 +137,41 @@ pub(super) fn fetch_update(
 ) -> Result<Option<UpdateManifest>, String> {
     let (endpoint, expected_version) = if !policy.endpoint.is_empty() {
         (policy.endpoint.clone(), None)
-    } else if policy.channel == UpdateChannel::Stable {
-        (DEFAULT_MANIFEST_URL.into(), None)
     } else {
         let mut candidate: Option<(semver::Version, String)> = None;
-        // Paginate instead of assuming GitHub's publish order is SemVer order.
-        // Bound API work and fail closed if the history exceeds this limit.
-        for page in 1..=10 {
-            let body = fetch(&format!("{RELEASES_API}?per_page=100&page={page}"))?;
+        // Combined releases own GitHub Latest. A newer desktop-only release
+        // can appear anywhere in the index. Keep pages below the curl byte cap.
+        const PAGE_SIZE: usize = 50;
+        const MAX_PAGES: usize = 1000 / PAGE_SIZE;
+        for page in 1..=MAX_PAGES {
+            let body = match fetch(&format!("{RELEASES_API}?per_page={PAGE_SIZE}&page={page}")) {
+                Ok(body) => body,
+                // Anonymous API access may be rate limited. Only fall back on
+                // transport errors, never on a bad signature or tag mismatch.
+                Err(_) if policy.channel == UpdateChannel::Stable => {
+                    return validate_manifest(
+                        policy,
+                        local,
+                        key,
+                        &fetch(DEFAULT_MANIFEST_URL)?,
+                        None,
+                    );
+                }
+                Err(error) => return Err(error),
+            };
             let releases: Vec<GithubRelease> = serde_json::from_str(&body)
                 .map_err(|e| t!("update.err.bad_manifest", err = e.to_string()).to_string())?;
-            if let Some(next) = release_candidate(&releases, local)
+            if let Some(next) = release_candidate(&releases, local, policy.channel)
                 && candidate
                     .as_ref()
                     .is_none_or(|old| next.0.cmp_precedence(&old.0).is_gt())
             {
                 candidate = Some(next);
             }
-            if releases.len() < 100 {
+            if releases.len() < PAGE_SIZE {
                 break;
             }
-            if page == 10 {
+            if page == MAX_PAGES {
                 return Err(t!(
                     "update.err.bad_manifest",
                     err = "release history exceeds lookup limit"
@@ -163,8 +184,17 @@ pub(super) fn fetch_update(
         };
         (url, Some(version))
     };
-    let body = fetch(&endpoint)?;
-    let m: UpdateManifest = serde_json::from_str(&body)
+    validate_manifest(policy, local, key, &fetch(&endpoint)?, expected_version)
+}
+
+fn validate_manifest(
+    policy: &UpdatePolicy,
+    local: &str,
+    key: &VerifyingKey,
+    body: &str,
+    expected_version: Option<semver::Version>,
+) -> Result<Option<UpdateManifest>, String> {
+    let m: UpdateManifest = serde_json::from_str(body)
         .map_err(|e| t!("update.err.bad_manifest", err = e.to_string()).to_string())?;
     // Signature before anything else: a tampered or unsigned manifest is
     // rejected before any download is even considered (release.md §3.2).

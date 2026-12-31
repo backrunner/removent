@@ -92,24 +92,73 @@ pub(super) fn download_and_stage(
         stale_resume_retry = false;
         // Loop back: the .part is gone, so the retry downloads from scratch.
     }
+    stage_archive(&dir, &zip, m)
+}
+
+/// The desktop already downloaded the archive for a manual install. Snapshot
+/// it privately and check the exact bytes we unpack, even if the UI reopens.
+#[cfg(target_os = "macos")]
+pub(super) fn stage_cached_archive(
+    desktop: &DataPaths,
+    cache: &DataPaths,
+    m: &UpdateManifest,
+) -> anyhow::Result<Option<PathBuf>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    const LIMIT: u64 = 1 << 30; // Same maximum as curl_download.
+    let archive = desktop.update_cache().join("update.zip");
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(archive)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = file.metadata()?;
+    anyhow::ensure!(
+        meta.is_file() && meta.len() <= LIMIT,
+        "Invalid cached update archive"
+    );
+    let dir = cache.update_cache();
+    let mut snapshot = tempfile::NamedTempFile::new_in(&dir)?;
+    let copied = std::io::copy(&mut file.take(LIMIT + 1), &mut snapshot)?;
+    if copied != meta.len()
+        || !sha256_file(snapshot.path())
+            .map_err(anyhow::Error::msg)?
+            .eq_ignore_ascii_case(m.sha256.trim())
+    {
+        return Ok(None);
+    }
+    stage_archive(&dir, snapshot.path(), m)
+        .map(Some)
+        .map_err(anyhow::Error::msg)
+}
+
+fn stage_archive(dir: &Path, zip: &Path, m: &UpdateManifest) -> Result<PathBuf, String> {
     // Verification (2/3): re-check the release signature over the payload
     // (covers version/url/sha256, so the hash we just matched is authentic).
     let key = release_verifying_key().ok_or_else(|| t!("update.err.signature").to_string())?;
     if !verify_manifest_signature(m, &key) {
-        let _ = std::fs::remove_file(&zip);
+        let _ = std::fs::remove_file(zip);
         return Err(t!("update.err.signature").to_string());
     }
 
     // Verification (3/3): unpack and check the Apple code signature.
     let stage = dir.join("stage");
-    let _ = std::fs::remove_dir_all(&stage);
-    std::fs::create_dir_all(&stage)
+    if let Err(e) = std::fs::remove_dir_all(&stage)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(t!("update.err.unpack", err = e.to_string()).to_string());
+    }
+    std::fs::create_dir(&stage)
         .map_err(|e| t!("update.err.unpack", err = e.to_string()).to_string())?;
     let unpacked = removent_core::process::run_bounded(
         Command::new("/usr/bin/ditto")
             .arg("-x")
             .arg("-k")
-            .arg(&zip)
+            .arg(zip)
             .arg(&stage),
         Duration::from_secs(180),
     )

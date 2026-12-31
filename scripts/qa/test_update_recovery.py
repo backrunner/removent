@@ -142,6 +142,7 @@ def main():
             wait_for(lambda: not alive(old_health['pid']), 'Old fixture host did not stop')
             backup = bundle.with_suffix('.app.update-backup')
             incoming = bundle.with_suffix('.app.update-incoming')
+            run('/usr/bin/ditto', str(source), str(incoming))
             write(directory / 'journal.json', dict(phase='Installing', version='9.9.1', previous=version,
                   bundle=str(bundle), incoming=str(incoming), backup=str(backup), resume_host=True,
                   resume_tray=False, reopen=False, baseline=old_health))
@@ -155,6 +156,7 @@ def main():
             assert restored['version'] == version and restored['pid'] != old_health['pid']
             assert restored['status']['fp_short'] == old_health['status']['fp_short']
             assert not global_marker.exists()
+            assert not incoming.exists() and not backup.exists()
             assert '9.9.1' in read(directory / 'rejected.json', [])
             print('PASS: killed installer with app path missing restores signed backup, identity and running host', flush=True)
 

@@ -40,6 +40,14 @@ pub fn install(paths: &DataPaths, bundle: &Path) -> Result<()> {
     io::private_dir(&directory)?;
     let _lock = DataDirLock::acquire_at(&directory.join("registration.lock"))?;
     let bundle = bundle.canonicalize()?;
+    let config = directory.join("installation.json");
+    if config.try_exists()? {
+        let registered: PathBuf = io::load(&config)?;
+        ensure!(
+            registered == bundle,
+            "A different installation owns this updater; remove the old registration first"
+        );
+    }
     preflight::verify(&bundle)?;
     let executable = directory.join("removent-update");
     if !executable.try_exists()? {
@@ -55,20 +63,15 @@ pub fn install(paths: &DataPaths, bundle: &Path) -> Result<()> {
         Command::new(&executable).arg("--self-test"),
         Duration::from_secs(10),
     )?;
-    if !removent_core::update_gate::bundle_marker(&bundle)?.exists() {
+    if !removent_core::update_gate::bundle_marker(&bundle)?.try_exists()?
+        && !paths.run_dir().join("update-maintenance").try_exists()?
+    {
         super::supervisor::stage(paths, &bundle)?;
     }
     let label = label(paths)?;
     let domain = format!("gui/{}", unsafe { libc::getuid() });
     let target = format!("{domain}/{label}");
-    let config = directory.join("installation.json");
-    if config.exists() {
-        let registered: PathBuf = io::load(&config)?;
-        ensure!(
-            registered == bundle,
-            "A different installation owns this updater; remove the old registration first"
-        );
-    } else {
+    if !config.try_exists()? {
         io::save(&config, &bundle)?;
     }
     let home = PathBuf::from(std::env::var_os("HOME").context("HOME is unavailable")?);

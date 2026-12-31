@@ -64,6 +64,11 @@ pub fn validate(current: &Health, version: &str, previous: Option<&Health>) -> R
         "Host permissions are unavailable; open System Settings before updating"
     );
     if let Some(before) = previous {
+        // A certificate-only baseline (pid 0) carries no live sharing state.
+        ensure!(
+            before.pid == 0 || before.status.running == current.status.running,
+            "Host sharing state changed during update"
+        );
         ensure!(
             before.status.fp_short == current.status.fp_short,
             "Host identity changed during update"
@@ -88,6 +93,10 @@ pub fn probation(
 ) -> Result<()> {
     let ready_deadline = Instant::now() + Duration::from_secs(20);
     let first = loop {
+        ensure!(
+            !removent_core::service_intent::is_stopped(paths)?,
+            "Host stopped by user"
+        );
         match read(paths).and_then(|h| {
             validate(&h, version, previous)?;
             Ok(h)
@@ -100,6 +109,10 @@ pub fn probation(
     let until = Instant::now() + duration;
     while Instant::now() < until {
         std::thread::sleep(Duration::from_secs(1));
+        ensure!(
+            !removent_core::service_intent::is_stopped(paths)?,
+            "Host stopped by user"
+        );
         let h = read(paths)?;
         validate(&h, version, previous)?;
         ensure!(
@@ -217,6 +230,19 @@ mod tests {
             assert!(validate(&h, "2.0.0", Some(&old)).is_err());
         }
         assert!(validate(&healthy(), "2.0.0", Some(&old)).is_ok());
+    }
+
+    #[test]
+    fn sharing_must_be_preserved_in_both_directions() {
+        let enabled = healthy();
+        let mut disabled = healthy();
+        disabled.status.running = false;
+        disabled.status.host_ready = false;
+        assert!(validate(&disabled, "2.0.0", Some(&enabled)).is_err());
+        assert!(validate(&enabled, "2.0.0", Some(&disabled)).is_err());
+        assert!(validate(&disabled, "2.0.0", Some(&disabled)).is_ok());
+        disabled.pid = 0;
+        assert!(validate(&enabled, "2.0.0", Some(&disabled)).is_ok());
     }
 
     #[test]

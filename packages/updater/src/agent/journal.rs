@@ -54,11 +54,13 @@ impl Journal {
             "Update journal points outside this installation"
         );
         for path in [&self.bundle, &self.incoming, &self.backup] {
-            if let Ok(meta) = fs::symlink_metadata(path) {
-                ensure!(
+            match fs::symlink_metadata(path) {
+                Ok(meta) => ensure!(
                     meta.is_dir(),
                     "Update bundle is a symlink or not a directory"
-                );
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(())

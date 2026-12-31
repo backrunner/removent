@@ -134,9 +134,12 @@ fn unattended_updates_wait_for_edits_and_connections(cx: &mut TestAppContext) {
     cx.update(|window, cx| {
         home.update(cx, |home, cx| {
             assert!(home.can_yield_for_update(cx));
+            assert!(home.can_relaunch_for_update());
             home.connecting = Some("remote".into());
             assert!(!home.can_yield_for_update(cx));
+            assert!(!home.can_relaunch_for_update());
             home.connecting = None;
+            assert!(home.can_relaunch_for_update());
             home.auth_password_pending = true;
             assert!(!home.can_yield_for_update(cx));
             home.auth_password_pending = false;

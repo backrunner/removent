@@ -16,7 +16,7 @@ impl FetchError {
         // not more requests (GitHub also reports API rate limits with 403).
         matches!(
             self.exit_code,
-            Some(5 | 6 | 7 | 18 | 28 | 52 | 55 | 56 | 92)
+            Some(5 | 6 | 7 | 16 | 18 | 28 | 52 | 55 | 56 | 92)
         ) || (self.exit_code == Some(22)
             && matches!(self.http_status, Some(408 | 429 | 500 | 502 | 503 | 504)))
     }

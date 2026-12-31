@@ -12,6 +12,12 @@ impl Engine {
         let activity = removent_core::update_gate::ActivityLease::acquire(&self.paths)
             .map_err(|_| anyhow::anyhow!(t!("update.err.installing").to_string()))?;
         let mut sessions = self.client_sessions.lock().unwrap();
+        if matches!(
+            self.update_status(),
+            UpdateStatus::Swapping { .. } | UpdateStatus::Relaunching
+        ) {
+            anyhow::bail!(t!("update.err.installing").to_string());
+        }
         sessions.retain(sessions::ClientSlot::is_live);
         let target = sessions::ClientTarget::new(&request);
         if sessions.iter().any(|slot| slot.target.overlaps(&target)) {

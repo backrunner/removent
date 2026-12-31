@@ -1,4 +1,4 @@
-Removent 0.2.1 (6), com.alkinum.removent.mobile
+Removent 0.2.1 (7), com.alkinum.removent.mobile
 Removent is a free iPhone and iPad controller for computers the user owns or has permission to use. It mirrors the computer's desktop, including applications already running there. The app has no Removent account, paid content or in-app purchases.
 
 Try the native connection on a local network
@@ -7,6 +7,9 @@ Try the native connection on a local network
 3. Compare the computer identity, tap Trust and connect, and enter the six-digit PIN displayed on the Mac. If the host displays an incoming control request, approve it on the Mac.
 4. Tap a target in the document. If the controls are hidden, tap the down arrow at the top right. Open the keyboard and type. Rotate to landscape, pinch to zoom, and open Session actions to select Fit to screen or Trackpad. The session uses the iOS system keyboard and forwards committed text, including text composed with an input method.
 5. Disconnect, then reopen the saved computer. Settings contains Privacy policy and Support. Text clipboard is on by default. For a clipboard test, use sample text on both devices, then turn Text clipboard off before reconnecting to stop sharing it. iOS may ask permission to paste. Native audio is playback from a supported host.
+
+Keyboard and game controls
+Tap the keyboard icon to type. With Removent 0.2.8 on macOS, enable Automatic keyboard in Session actions > Control and click an editable field. Keep input visible can be switched off separately. Game mode lets you use an on-screen or paired controller for the connected computer. Try keyboard mapping on Mac, or native controller input on a Windows host with ViGEmBus or Linux with uinput. The app does not provide or download games.
 
 Other connection options
 A configured VNC or Windows RDP server can be entered manually. RDP uses its own authentication and certificate checks and provides display and input. A user-managed relay is optional for native connections across networks. No relay or iCloud account is needed for the steps above. Optional saved-connection sync uses the user's private CloudKit database. Remote notifications support sync changes.

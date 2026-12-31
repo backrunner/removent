@@ -1,5 +1,5 @@
-Connect to a computer running Removent 0.2.7. Scroll a document, drag a window and type over Wi-Fi and cellular. Check how quickly the computer responds when bandwidth drops and how the picture recovers when the connection improves.
+Connect to Removent 0.2.8. Tap the keyboard icon once and type in a field near the bottom of the desktop. Try rotating the device. On Mac, test Automatic keyboard by switching between editable fields and the desktop. Turn Keep input visible off and on.
 
-Try typing continuously, holding modifier keys and clicking repeatedly. Watch for missed, repeated or stuck keys and mouse buttons. Reconnect after changing networks.
+Enable Game mode in Session actions. Try the on-screen controls and a paired controller. On compatible Windows and Linux hosts, hold both triggers, move the sticks and leave Game mode. Check that all controls release. Test keyboard mapping on Mac. If the computer has its own controller, turn on Show computer controller input and check that its actions appear only once.
 
 Please include your device, OS version, connection type, network conditions and steps to reproduce any issue. Leave out credentials and private screen content.

@@ -156,7 +156,6 @@ impl HomeView {
                     relay,
                     tx,
                 });
-                self.set_status(t!("trust.waiting").to_string(), StatusTone::Info);
                 window.focus(&self.focus, cx);
             }
             UiEvent::ClientNeedsPin { tx, mode, .. } => {
@@ -302,7 +301,10 @@ impl HomeView {
                 }
                 // Keep the red connect-failure message just shown from being overwritten by
                 // the subsequent close event.
-                if !matches!(self.status_tone, StatusTone::Err) {
+                if !matches!(
+                    self.status.as_ref().map(|notice| notice.tone),
+                    Some(StatusTone::Err)
+                ) {
                     self.set_status(t!("status.session_ended", reason = r), StatusTone::Info);
                 }
             }
@@ -351,14 +353,7 @@ impl HomeView {
             }
             UiEvent::HostStateChanged(on) => {
                 self.host_on = on;
-                self.set_status(
-                    if on {
-                        t!("status.host_running").to_string()
-                    } else {
-                        t!("status.host_stopped").to_string()
-                    },
-                    if on { StatusTone::Ok } else { StatusTone::Info },
-                );
+                self.finish_host_transition();
             }
             UiEvent::DaemonOnline(on) => {
                 self.daemon_online = on;
@@ -369,7 +364,7 @@ impl HomeView {
                     // A dead daemon can no longer resolve a pending admission request;
                     // drop it so the dialog does not hang forever.
                     self.admission = None;
-                    self.set_status(t!("status.daemon_offline").to_string(), StatusTone::Warn);
+                    self.finish_host_transition();
                 }
             }
             #[cfg(target_os = "macos")]
@@ -378,12 +373,13 @@ impl HomeView {
                 if let Some(error) = &state.error {
                     self.set_status(error.clone(), StatusTone::Warn);
                 } else if !state.busy
-                    && self
-                        .startup_error
-                        .as_ref()
-                        .is_some_and(|error| self.status == *error)
+                    && self.startup_error.as_ref().is_some_and(|error| {
+                        self.status
+                            .as_ref()
+                            .is_some_and(|notice| notice.text == *error)
+                    })
                 {
-                    self.set_status(t!("status.ready").to_string(), StatusTone::Info);
+                    self.status = None;
                 }
                 if !state.busy {
                     self.startup_error = state.error;

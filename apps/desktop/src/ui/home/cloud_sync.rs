@@ -41,19 +41,16 @@ impl HomeView {
             _ => "sync.error",
         };
         let mut group = form_group(cx).child(
-            div()
-                .flex()
-                .items_center()
-                .gap_4()
-                .p_5()
+            settings_row()
                 .child(div().flex_1().child(setting_label(
                     t!("sync.enabled").to_string(),
-                    t!("sync.description").to_string(),
+                    t!("sync.subtitle").to_string(),
                     cx,
                 )))
                 .child(
                     div().debug_selector(|| "cloud-sync-toggle".into()).child(
                         Switch::new("cloud-sync-enabled")
+                            .accessibility_label(t!("sync.enabled").to_string())
                             .checked(enabled)
                             .on_click(cx.listener(|this, checked, _, cx| {
                                 this.update_cloud_sync(Command::Enable { enabled: *checked }, cx);
@@ -61,6 +58,14 @@ impl HomeView {
                     ),
                 ),
         );
+        let last = self.cloud_sync_status["last_success"]
+            .as_u64()
+            .and_then(|last| local_clock_time(last, &chrono::Local));
+        // An off switch already communicates this state. Keep the last
+        // successful sync time if there is one to show.
+        if !enabled && last.is_none() {
+            return group;
+        }
         let colors = cx.theme().colors;
         let healthy = enabled && code == "ready" && pending == 0;
         let issue = enabled && !matches!(code, "off" | "ready" | "waiting" | "syncing" | "offline");
@@ -88,15 +93,8 @@ impl HomeView {
                 badge.child(icon_16("check").size(px(12.)).text_color(tone))
             })
             .child(t!(if issue { "sync.attention" } else { label }).to_string());
-        let last = self.cloud_sync_status["last_success"]
-            .as_u64()
-            .and_then(|last| local_clock_time(last, &chrono::Local));
-        group = group.child(Divider::horizontal()).child(
-            div()
-                .flex()
-                .items_center()
-                .gap_4()
-                .p_5()
+        group = group.child(settings_divider(cx)).child(
+            settings_row()
                 .child(
                     div()
                         .flex_1()
@@ -225,12 +223,13 @@ impl HomeView {
                     }
                     parts.join("\n")
                 };
-                group = group.child(Divider::horizontal()).child(
+                group = group.child(settings_divider(cx)).child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .p_5()
+                        .px_4()
+                        .py_3()
                         .child(
                             t!("sync.local_version", value = describe(&conflict["local"]))
                                 .to_string(),
@@ -274,17 +273,6 @@ impl HomeView {
                 );
             }
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .w_full()
-            .child(section_header(
-                "cloud",
-                t!("sync.title").to_string(),
-                t!("sync.subtitle").to_string(),
-                cx,
-            ))
-            .child(group)
+        group
     }
 }

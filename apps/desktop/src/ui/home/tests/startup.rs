@@ -51,6 +51,7 @@ fn startup_setup_blocks_duplicate_actions_and_clears_resolved_errors(cx: &mut Te
             (true, false, false, "refresh-system-approval"),
             (false, true, false, "refresh-system-approval"),
             (true, false, true, "refresh-system-approval"),
+            (true, true, true, "refresh-system-approval"),
         ] {
             let mut system = SystemServiceStatus {
                 installed: true,
@@ -85,6 +86,40 @@ fn startup_setup_blocks_duplicate_actions_and_clears_resolved_errors(cx: &mut Te
             cx.run_until_parked();
             let bounds = cx.debug_bounds(selector).unwrap();
             assert!(bounds.right() <= px(860.) && bounds.top() >= px(0.));
+            assert!(cx.debug_bounds("language-row").unwrap().bottom() < px(568.));
+            let details = cx.debug_bounds("system-approval-details").unwrap();
+            assert!(details.right() <= bounds.left());
+            assert!(cx.debug_bounds("system-approval-list").is_none());
+            cx.simulate_click(details.center(), Default::default());
+            cx.run_until_parked();
+            let list = cx.debug_bounds("system-approval-list").unwrap();
+            assert!(list.top() >= details.bottom() && list.right() <= px(860.));
+            assert_eq!(
+                cx.debug_bounds("open-security-for-pairing").is_some(),
+                !pending && !upgrade
+            );
+            cx.simulate_click(details.center(), Default::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("system-approval-list").is_none());
+            if !pending && !upgrade {
+                let name_row = cx.debug_bounds("device-name-row");
+                let auth = control.settings().authentication.mode;
+                let security = cx.debug_bounds("open-security-for-pairing").unwrap();
+                cx.simulate_click(security.center(), Default::default());
+                cx.run_until_parked();
+                assert!(cx.debug_bounds("authentication-picker").is_some());
+                assert_eq!(control.settings().authentication.mode, auth);
+
+                // Return while the existing snapshot is refreshing.
+                let mut refreshing = control.startup_settings();
+                refreshing.busy = true;
+                control.set_startup_settings_for_test(refreshing);
+                let general = cx.debug_bounds("settings-nav-0").unwrap();
+                cx.simulate_click(general.center(), Default::default());
+                cx.run_until_parked();
+                assert!(cx.debug_bounds("startup-in-progress").is_some());
+                assert_eq!(cx.debug_bounds("device-name-row"), name_row);
+            }
         }
         control.set_startup_settings_for_test(StartupSettings {
             busy: true,
@@ -100,14 +135,17 @@ fn startup_setup_blocks_duplicate_actions_and_clears_resolved_errors(cx: &mut Te
                 ..Default::default()
             });
             view.handle_event(UiEvent::StartupChanged, window, cx);
-            assert_eq!(view.status, "Synthetic startup failure");
+            assert_eq!(
+                view.status.as_ref().unwrap().text,
+                "Synthetic startup failure"
+            );
             control.set_startup_settings_for_test(StartupSettings {
                 launch_at_login: Some(true),
                 system: Some(SystemServiceStatus::default()),
                 ..Default::default()
             });
             view.handle_event(UiEvent::StartupChanged, window, cx);
-            assert_eq!(view.status, t!("status.ready").to_string());
+            assert!(view.status.is_none());
         })
     });
 }

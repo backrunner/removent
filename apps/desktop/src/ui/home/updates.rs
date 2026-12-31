@@ -226,7 +226,7 @@ impl HomeView {
                     cx.notify();
                 }))
         };
-        let summary = div().flex().items_center().gap_4().px_4().py_4();
+        let summary = settings_row().child(icon_tile("update", 36., colors.accent));
         let summary = match &self.update_status {
             UpdateStatus::Available { version, .. } => summary
                 .child(
@@ -301,7 +301,7 @@ impl HomeView {
                                 .child(check_button(cx).ghost()),
                         )
                     })
-                    .child(Divider::horizontal())
+                    .child(settings_divider(cx))
                     .child(
                         div()
                             .debug_selector(|| "update-channel-row".into())
@@ -359,83 +359,65 @@ impl HomeView {
                                     ))
                             }),
                     )
-                    .child(Divider::horizontal())
+                    .child(settings_divider(cx))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .px_4()
-                            .py_3()
+                        settings_row()
+                            .child(setting_title(t!("update.auto_check").to_string()).flex_1())
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .child(t!("update.auto_install").to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(colors.muted_foreground)
-                                            .child(t!("update.auto_install_hint").to_string())
-                                            .when_some(
-                                                background.as_ref().filter(|s| {
-                                                    matches!(
-                                                        s.state.as_str(),
-                                                        "deferred"
-                                                            | "rolled_back"
-                                                            | "needs_admin"
-                                                            | "agent_recovered"
-                                                    )
-                                                }),
-                                                |this, status| {
-                                                    this.child(div().pt_1().child(format!(
-                                                        "{} {}",
-                                                        t!("update.background_attention"),
-                                                        status.detail
-                                                    )))
-                                                },
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("update-auto-install")
-                                    .small()
-                                    .checked(settings.update_auto_install)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let on = !this.engine.settings().update_auto_install;
-                                        this.persist_settings(|s| s.update_auto_install = on);
+                                Switch::new("update-auto-check")
+                                    .accessibility_label(t!("update.auto_check").to_string())
+                                    .checked(auto_check)
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        this.persist_settings(|s| {
+                                            s.update_check_enabled = *checked
+                                        });
                                         cx.notify();
                                     })),
                             ),
                     )
-                    .child(Divider::horizontal())
+                    .child(settings_divider(cx))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .px_4()
-                            .py_3()
+                        settings_row()
                             .child(
                                 div()
-                                    .text_size(px(13.))
-                                    .child(t!("update.auto_check").to_string()),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(setting_title(t!("update.auto_install").to_string()))
+                                    .when_some(
+                                        background.as_ref().filter(|s| {
+                                            matches!(
+                                                s.state.as_str(),
+                                                "deferred"
+                                                    | "rolled_back"
+                                                    | "needs_admin"
+                                                    | "agent_recovered"
+                                            )
+                                        }),
+                                        |row, status| {
+                                            row.child(
+                                                setting_note(
+                                                    format!(
+                                                        "{} {}",
+                                                        t!("update.background_attention"),
+                                                        status.detail
+                                                    ),
+                                                    cx,
+                                                )
+                                                .text_color(colors.warning),
+                                            )
+                                        },
+                                    ),
                             )
                             .child(
-                                Switch::new("update-auto-check")
-                                    .small()
-                                    .checked(auto_check)
-                                    .on_click(cx.listener(|this, _checked, _w, cx| {
-                                        let on = !this.engine.settings().update_check_enabled;
-                                        this.persist_settings(|s| s.update_check_enabled = on);
+                                Switch::new("update-auto-install")
+                                    .accessibility_label(t!("update.auto_install").to_string())
+                                    .tooltip(t!("update.auto_install_hint").to_string())
+                                    .checked(settings.update_auto_install)
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        this.persist_settings(|s| s.update_auto_install = *checked);
                                         cx.notify();
                                     })),
                             ),

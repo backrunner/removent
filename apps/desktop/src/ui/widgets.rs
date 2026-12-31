@@ -9,7 +9,16 @@ use gpui_component::{
     ActiveTheme, Disableable, Icon, Sizable,
     input::{Input, InputState},
 };
+use removent_client::connection::ConnectionProtocol;
 use std::rc::Rc;
+
+pub fn protocol_color(protocol: ConnectionProtocol, colors: &gpui_component::ThemeColor) -> Hsla {
+    match protocol {
+        ConnectionProtocol::Removent => colors.accent,
+        ConnectionProtocol::Vnc => colors.success,
+        ConnectionProtocol::Rdp => colors.accent.blend(gpui::rgba(0xAC60ED99).into()),
+    }
+}
 
 /// Segmented selector callback.
 pub type SelectHandler = Rc<dyn Fn(usize, &ClickEvent, &mut Window, &mut App)>;
@@ -21,16 +30,6 @@ pub fn icon(name: &'static str) -> Icon {
 
 pub fn icon_16(name: &'static str) -> Icon {
     icon(name).small()
-}
-
-/// 8px round status indicator.
-pub fn dot(color: Hsla) -> Div {
-    div()
-        .w(px(8.))
-        .h(px(8.))
-        .rounded_full()
-        .flex_shrink_0()
-        .bg(color)
 }
 
 /// Small section label (12px, secondary color).
@@ -80,7 +79,7 @@ pub fn segmented_with_disabled(
         .fold(px(0.), |width, next| width.max(next))
         + px(24.);
     // Related choices remain grouped, with equal widths measured from their labels.
-    let track = t.background;
+    let track = t.tab_bar_segmented;
     let mut row = div()
         .flex()
         .w_auto()
@@ -88,11 +87,9 @@ pub fn segmented_with_disabled(
         .items_center()
         .gap(px(2.))
         .p(px(2.))
-        .border_1()
-        .border_color(t.border)
-        .rounded(px(7.))
+        .rounded(px(8.))
         .bg(track);
-    row.style().align_self = Some(gpui::AlignSelf::FlexStart);
+    row = row.flex_shrink_0();
     for (i, label) in options.iter().enumerate() {
         let active = i == selected;
         let cb = on_select.clone();
@@ -102,7 +99,7 @@ pub fn segmented_with_disabled(
             .ghost()
             .small()
             .w(segment_width)
-            .h(px(28.))
+            .h(px(24.))
             .rounded(px(6.))
             .segment(active)
             .disabled(disabled)
@@ -161,54 +158,48 @@ pub fn group_title(text: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .pb_1()
         .text_size(px(13.))
-        .font_weight(gpui::FontWeight::MEDIUM)
+        .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(cx.theme().foreground)
         .child(text.into())
 }
 
-/// Section identity uses a monochrome symbol and a clear title/description hierarchy.
-pub fn section_header(name: &'static str, title: String, description: String, cx: &App) -> Div {
+/// A settings row grows vertically for translated labels and keeps controls aligned.
+pub fn settings_row() -> Div {
     div()
         .flex()
         .items_center()
-        .gap_3()
+        .gap_4()
+        .px_4()
+        .py_2()
+        .min_h(px(46.))
         .w_full()
         .min_w_0()
-        .min_h(px(40.))
-        .flex_shrink_0()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(28.))
-                .flex_shrink_0()
-                .child(
-                    icon(name)
-                        .size(px(22.))
-                        .text_color(cx.theme().muted_foreground),
-                ),
-        )
-        .child(
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .text_size(px(16.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(description),
-                ),
-        )
+}
+
+pub fn compact_input(state: &Entity<InputState>) -> Input {
+    Styled::h(form_input(state), px(30.)).rounded(px(7.))
+}
+
+/// Keep separators inside the rounded edges of grouped settings.
+pub fn settings_divider(cx: &App) -> Div {
+    div().mx_4().h(px(1.)).flex_shrink_0().bg(cx.theme().border)
+}
+
+pub fn setting_title(title: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(13.))
+        .line_height(px(19.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .child(title.into())
+}
+
+pub fn setting_note(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .min_w_0()
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
 }
 
 pub fn setting_label(title: String, description: String, cx: &App) -> Div {
@@ -217,16 +208,6 @@ pub fn setting_label(title: String, description: String, cx: &App) -> Div {
         .flex_col()
         .gap_1()
         .min_w_0()
-        .child(
-            div()
-                .text_size(px(13.))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .child(title),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(cx.theme().muted_foreground)
-                .child(description),
-        )
+        .child(setting_title(title))
+        .child(setting_note(description, cx))
 }

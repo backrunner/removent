@@ -93,6 +93,11 @@ pub(super) fn apply_status(
     sessions: &Arc<AtomicUsize>,
 ) {
     let prev = running.swap(report.running, Ordering::SeqCst);
+    // Reconcile the session count with the daemon's authoritative list: the
+    // SessionStarted/Ended increments alone drift when the app starts with
+    // sessions already running or the UDS link drops and reconnects, and a
+    // false "no session" would let an update install kill a live session.
+    sessions.store(report.sessions.len(), Ordering::SeqCst);
     let _ = events.send(UiEvent::DaemonPower {
         enabled: report.prevent_idle_sleep,
         active: report.idle_sleep_prevented,
@@ -101,11 +106,6 @@ pub(super) fn apply_status(
     if prev != report.running {
         let _ = events.send(UiEvent::HostStateChanged(report.running));
     }
-    // Reconcile the session count with the daemon's authoritative list: the
-    // SessionStarted/Ended increments alone drift when the app starts with
-    // sessions already running or the UDS link drops and reconnects, and a
-    // false "no session" would let an update install kill a live session.
-    sessions.store(report.sessions.len(), Ordering::SeqCst);
     // Notify only on change: status is polled every few seconds.
     let snap = (
         report.screen_recording_granted,

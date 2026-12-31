@@ -17,7 +17,7 @@ enum Tone {
     Primary,
     Ghost,
     Surface,
-    Tab(bool),
+    Indicator(gpui::Hsla),
     Sidebar(bool),
     Segment(bool),
     Destructive,
@@ -45,7 +45,13 @@ impl Button {
         }
     }
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
-        self.label = Some(label.into());
+        let label = label.into();
+        self.inner = self.inner.accessibility_label(label.clone());
+        self.label = Some(label);
+        self
+    }
+    pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.inner = self.inner.accessibility_label(label);
         self
     }
     pub fn icon(mut self, icon: impl Into<Icon>) -> Self {
@@ -76,16 +82,18 @@ impl Button {
         self.tone = Tone::Surface;
         self
     }
-    pub fn tab(mut self, selected: bool) -> Self {
-        self.tone = Tone::Tab(selected);
+    pub fn indicator(mut self, color: gpui::Hsla) -> Self {
+        self.tone = Tone::Indicator(color);
         self
     }
     pub fn sidebar(mut self, selected: bool) -> Self {
         self.tone = Tone::Sidebar(selected);
+        self.inner = self.inner.toggled(selected);
         self
     }
     pub fn segment(mut self, selected: bool) -> Self {
         self.tone = Tone::Segment(selected);
+        self.inner = self.inner.toggled(selected);
         self
     }
     pub fn destructive(mut self) -> Self {
@@ -140,7 +148,6 @@ impl RenderOnce for Button {
         let align_start = self.inner.style().justify_content == Some(JustifyContent::Start);
         let t = cx.theme();
         let clear = t.transparent;
-        let _dark = t.is_dark();
         let (normal, hover, pressed, foreground, border, raised) = match self.tone {
             Tone::Primary => (
                 t.primary,
@@ -151,7 +158,7 @@ impl RenderOnce for Button {
                 true,
             ),
             Tone::Secondary => (
-                t.group_box,
+                t.secondary,
                 t.secondary_hover,
                 t.secondary_active,
                 t.foreground,
@@ -166,7 +173,7 @@ impl RenderOnce for Button {
                 t.border,
                 false,
             ),
-            Tone::Ghost | Tone::Tab(false) | Tone::Segment(false) => (
+            Tone::Ghost | Tone::Segment(false) => (
                 clear,
                 t.list_hover,
                 t.secondary_active,
@@ -174,16 +181,24 @@ impl RenderOnce for Button {
                 clear,
                 false,
             ),
-            Tone::Tab(true) => (
+            Tone::Indicator(color) => (
                 t.group_box,
-                t.secondary_hover,
-                t.secondary_active,
-                t.foreground,
+                t.group_box.blend(color.opacity(0.07)),
+                t.group_box.blend(color.opacity(0.13)),
+                color,
                 t.border,
-                true,
+                false,
             ),
-            Tone::Sidebar(selected) => (
-                if selected { t.sidebar_accent } else { clear },
+            Tone::Sidebar(true) => (
+                t.sidebar_accent,
+                t.sidebar.blend(t.sidebar_accent).blend(t.list_hover),
+                t.sidebar.blend(t.sidebar_accent).blend(t.list_active),
+                t.sidebar_accent_foreground,
+                clear,
+                false,
+            ),
+            Tone::Sidebar(false) => (
+                clear,
                 t.list_hover,
                 t.list_active,
                 t.sidebar_foreground,
@@ -191,11 +206,11 @@ impl RenderOnce for Button {
                 false,
             ),
             Tone::Segment(true) => (
-                t.group_box,
-                t.secondary_hover,
-                t.secondary_active,
+                t.tab_active,
+                t.tab_active,
+                t.tab_active.blend(t.list_active),
                 t.foreground,
-                t.border,
+                clear,
                 true,
             ),
             Tone::Destructive => (
@@ -211,7 +226,7 @@ impl RenderOnce for Button {
             (t.muted_foreground, t.muted_foreground)
         } else {
             let hover_fg = match self.tone {
-                Tone::Ghost | Tone::Tab(false) | Tone::Segment(false) => t.foreground,
+                Tone::Ghost | Tone::Segment(false) => t.foreground,
                 Tone::Primary => t.primary_foreground,
                 _ => foreground,
             };

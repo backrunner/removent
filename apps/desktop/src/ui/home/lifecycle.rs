@@ -207,8 +207,8 @@ impl HomeView {
             _subscriptions: subscriptions,
             devices: BTreeMap::new(),
             selected: None,
-            status: t!("status.ready").to_string(),
-            status_tone: StatusTone::Info,
+            status: None,
+            sharing_open: false,
             save_warning: None,
             host_on: false,
             daemon_online: false,
@@ -216,6 +216,8 @@ impl HomeView {
             daemon_power: None,
             #[cfg(target_os = "macos")]
             startup_error: None,
+            #[cfg(target_os = "macos")]
+            startup_details_open: false,
             #[cfg(target_os = "macos")]
             inactive_since: (!window.is_window_active()).then(std::time::Instant::now),
             connecting: None,
@@ -237,6 +239,7 @@ impl HomeView {
             connection_dialog: None,
             connection_subscription: None,
             connection_save_task: None,
+            sidebar_hidden: false,
             settings_open: false,
             settings_section: 0,
             dialog_seq: 0,

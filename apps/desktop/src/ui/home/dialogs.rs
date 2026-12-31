@@ -1,44 +1,6 @@
 use super::*;
 
 impl HomeView {
-    pub(super) fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.theme().colors;
-        let tone = match self.status_tone {
-            StatusTone::Err => colors.danger,
-            StatusTone::Warn => colors.warning,
-            StatusTone::Ok => colors.success,
-            StatusTone::Info => colors.muted_foreground,
-        };
-        div()
-            .min_h(px(32.))
-            .flex_shrink_0()
-            .px_4()
-            .py_2()
-            .flex()
-            .items_center()
-            .gap_2()
-            .bg(colors.sidebar)
-            .border_t_1()
-            .border_color(colors.border)
-            .when_some(self.save_warning.clone(), |el, warning| {
-                el.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(colors.warning)
-                        .child(warning),
-                )
-            })
-            .child(dot(tone))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(11.))
-                    .text_color(tone)
-                    .child(self.status.clone()),
-            )
-    }
-
     pub(super) fn render_pin_dialog(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let dialog = self.pin_dialog.as_ref()?;
         let colors = cx.theme().colors;

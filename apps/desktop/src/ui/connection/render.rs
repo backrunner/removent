@@ -7,14 +7,9 @@ impl Render for ConnectionDialog {
         let mut body = div().flex().flex_col().gap_4().p_6();
         match self.step {
             Step::Protocol => {
-                body = body.child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(colors.muted_foreground)
-                        .child(t!("connection.subtitle").to_string()),
-                );
                 body = body.gap(px(12.));
                 for (i, protocol) in ConnectionProtocol::ALL.into_iter().enumerate() {
+                    let tone = crate::ui::widgets::protocol_color(protocol, &colors);
                     let description = match protocol {
                         ConnectionProtocol::Removent => "connection.removent_hint",
                         ConnectionProtocol::Vnc => "connection.vnc_hint",
@@ -41,16 +36,14 @@ impl Render for ConnectionDialog {
                                     .child(
                                         div()
                                             .debug_selector(move || format!("protocol-icon-{i}"))
-                                            .size(px(24.))
+                                            .size(px(36.))
+                                            .rounded(px(10.))
+                                            .bg(tone.opacity(0.12))
                                             .flex_shrink_0()
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .child(
-                                                icon("monitor")
-                                                    .size(px(20.))
-                                                    .text_color(colors.muted_foreground),
-                                            ),
+                                            .child(icon("monitor").size(px(20.)).text_color(tone)),
                                     )
                                     .child(
                                         div()
@@ -342,9 +335,6 @@ impl Render for ConnectionDialog {
                 if protocol == ConnectionProtocol::Vnc {
                     body = body.child(
                         div()
-                            .p_3()
-                            .rounded(px(10.))
-                            .bg(colors.accent.opacity(0.08))
                             .text_size(px(12.))
                             .text_color(colors.muted_foreground)
                             .child(t!("connection.credentials_hint").to_string()),

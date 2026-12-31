@@ -37,7 +37,72 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-gpui::actions!(home, [HomeEscape, HomeSettings, HomeConnect, HomeSearch]);
+gpui::actions!(
+    home,
+    [
+        HomeEscape,
+        HomeSettings,
+        HomeConnect,
+        HomeSearch,
+        HomeToggleSidebar,
+        HomeBack
+    ]
+);
+
+pub(crate) fn bind_commands(cx: &mut App) {
+    use gpui::KeyBinding;
+
+    cx.bind_keys([
+        KeyBinding::new("escape", HomeEscape, Some("Home")),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "ctrl-cmd-s"
+            } else {
+                "ctrl-shift-s"
+            },
+            HomeToggleSidebar,
+            Some("Home"),
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-["
+            } else {
+                "alt-left"
+            },
+            HomeBack,
+            Some("Home"),
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-,"
+            } else {
+                "ctrl-,"
+            },
+            HomeSettings,
+            Some("Home"),
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-l"
+            } else {
+                "ctrl-l"
+            },
+            HomeConnect,
+            Some("Home"),
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-f"
+            } else {
+                "ctrl-f"
+            },
+            HomeSearch,
+            Some("Home"),
+        ),
+    ]);
+    #[cfg(target_os = "macos")]
+    app_menu::init(cx);
+}
 
 // Sidebar headings, search, cards, and unselected item content share a grid.
 // Reserve the 1px focus/selection border in every interaction state.
@@ -63,6 +128,7 @@ enum Selection {
 #[derive(Clone, Copy)]
 enum StatusTone {
     Info,
+    HostTransition,
     Ok,
     Warn,
     Err,
@@ -98,8 +164,8 @@ pub struct HomeView {
     /// Saved connection bookmarks (connections.json), refreshed on save/remove.
     saved: Vec<SavedConnection>,
     selected: Option<Selection>,
-    status: String,
-    status_tone: StatusTone,
+    status: Option<status::Notice>,
+    sharing_open: bool,
     save_warning: Option<String>,
     host_on: bool,
     daemon_online: bool,
@@ -109,6 +175,8 @@ pub struct HomeView {
     daemon_power: Option<(bool, bool, Option<String>)>,
     #[cfg(target_os = "macos")]
     startup_error: Option<String>,
+    #[cfg(target_os = "macos")]
+    startup_details_open: bool,
     #[cfg(target_os = "macos")]
     inactive_since: Option<std::time::Instant>,
     /// Controlling in progress: waiting for SessionReady to open the viewer (stores the peer name).
@@ -137,6 +205,7 @@ pub struct HomeView {
     connection_dialog: Option<Entity<ConnectionDialog>>,
     connection_subscription: Option<gpui::Subscription>,
     connection_save_task: Option<gpui::Task<()>>,
+    sidebar_hidden: bool,
     settings_open: bool,
     settings_section: usize,
     device_name_input: Entity<InputState>,
@@ -163,7 +232,7 @@ fn group_pin(pin: &str) -> String {
 }
 
 /// Consistent device glyph; names carry identity instead of decorative avatars.
-fn icon_tile(name: &'static str, size: f32, colors: &gpui_component::ThemeColor) -> Div {
+fn icon_tile(name: &'static str, size: f32, tone: gpui::Hsla) -> Div {
     div()
         .w(px(size))
         .h(px(size))
@@ -172,14 +241,14 @@ fn icon_tile(name: &'static str, size: f32, colors: &gpui_component::ThemeColor)
         .flex()
         .items_center()
         .justify_center()
-        .bg(colors.accent.opacity(0.12))
+        .bg(tone.opacity(0.12))
         .border_1()
-        .border_color(colors.accent.opacity(0.2))
-        .child(icon(name).size(px(size * 0.5)).text_color(colors.accent))
+        .border_color(tone.opacity(0.2))
+        .child(icon(name).size(px(size * 0.55)).text_color(tone))
 }
 
 fn device_glyph(size: f32, colors: &gpui_component::ThemeColor) -> Div {
-    icon_tile("monitor", size, colors)
+    icon_tile("monitor", size, colors.accent)
 }
 
 /// Each device source has its own heading and filtered result count.
@@ -207,8 +276,8 @@ fn list_group_label(text: String, count: usize, cx: &App) -> Div {
                 .items_center()
                 .justify_center()
                 .line_height(px(14.))
-                .rounded(px(6.))
-                .bg(cx.theme().secondary_hover)
+                .rounded_full()
+                .bg(cx.theme().muted_foreground.opacity(0.10))
                 .child(count.to_string()),
         )
 }
@@ -261,7 +330,23 @@ fn sidebar_labels(width: f32, title: String, protocol: &str, address: String, cx
         )
 }
 
-/// Device kind and sharing state remain separate, readable labels.
+fn status_tag(text: String, tone: gpui::Hsla) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .rounded_full()
+        .h(px(22.))
+        .px_2()
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(tone)
+        .bg(tone.opacity(0.09))
+        .child(text)
+}
+
+/// Compact labels for device types and protocol names.
 fn sidebar_tag(text: String, active: bool, cx: &App) -> Div {
     let colors = cx.theme().colors;
     div()
@@ -294,11 +379,11 @@ fn saved_glyph(
     colors: &gpui_component::ThemeColor,
 ) -> Div {
     let name = match protocol {
-        ConnectionProtocol::Removent => "wifi",
+        ConnectionProtocol::Removent => "remote",
         ConnectionProtocol::Vnc => "monitor",
-        ConnectionProtocol::Rdp => "copy",
+        ConnectionProtocol::Rdp => "windows",
     };
-    icon_tile(name, size, colors)
+    icon_tile(name, size, protocol_color(protocol, colors))
 }
 
 impl Drop for HomeView {
@@ -368,6 +453,8 @@ pub fn apply_theme_pref(pref: ThemePref, window: &mut Window, cx: &mut gpui::App
 
 mod actions;
 mod admission;
+#[cfg(target_os = "macos")]
+pub(crate) mod app_menu;
 mod cloud_sync;
 mod connections;
 mod details;
@@ -378,8 +465,12 @@ mod preferences;
 mod render;
 mod settings;
 mod sidebar;
+mod status;
 #[cfg(test)]
 mod tests;
 mod timestamps;
+mod toolbar;
+#[cfg(target_os = "macos")]
+pub use toolbar::HOME_TOOLBAR_HEIGHT;
 mod updates;
 mod wake;

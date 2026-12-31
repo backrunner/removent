@@ -168,12 +168,9 @@ impl HomeView {
                                     match this.engine.connect_request(request) {
                                         Ok(engine) => {
                                             this.engine = engine;
-                                            this.connecting = Some(name.clone());
+                                            this.connecting = Some(name);
                                             this.connection_stage = ConnectionStage::Resolving;
-                                            this.set_status(
-                                                t!("status.connecting", name = name),
-                                                StatusTone::Info,
-                                            );
+                                            this.status = None;
                                             dialog.update(cx, |form, cx| {
                                                 form.set_connecting(true, None, cx)
                                             });

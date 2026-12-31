@@ -21,7 +21,7 @@ pub(super) fn theme_preview(cx: &App) -> Div {
             .child(icon("monitor").size(px(12.)).flex_shrink_0())
             .child(div().min_w_0().truncate().child(name))
     };
-    let window = div()
+    div()
         .w(px(360.))
         .max_w_full()
         .flex()
@@ -37,30 +37,42 @@ pub(super) fn theme_preview(cx: &App) -> Div {
             div()
                 .flex()
                 .items_center()
-                .gap(px(4.))
-                .h(px(28.))
-                .px_3()
-                .border_b_1()
-                .border_color(c.border)
+                .h(px(30.))
                 .child(
                     div()
-                        .size(px(5.))
-                        .rounded_full()
-                        .bg(c.muted_foreground.opacity(0.35)),
+                        .w(px(106.))
+                        .h_full()
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .bg(c.sidebar)
+                        .border_r_1()
+                        .border_color(c.border)
+                        .children((0..3).map(|_| {
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(c.muted_foreground.opacity(0.35))
+                        }))
+                        .child(div().flex_1())
+                        .child(icon("sidebar").size(px(12.)).text_color(c.muted_foreground)),
                 )
                 .child(
                     div()
-                        .size(px(5.))
-                        .rounded_full()
-                        .bg(c.muted_foreground.opacity(0.35)),
+                        .ml_3()
+                        .flex_1()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("Removent"),
                 )
+                .child(icon("broadcast").size(px(12.)).text_color(c.success))
                 .child(
-                    div()
-                        .size(px(5.))
-                        .rounded_full()
-                        .bg(c.muted_foreground.opacity(0.35)),
-                )
-                .child(div().ml_2().child("Removent")),
+                    div().mx_3().child(
+                        icon("settings")
+                            .size(px(12.))
+                            .text_color(c.muted_foreground),
+                    ),
+                ),
         )
         .child(
             div()
@@ -82,7 +94,7 @@ pub(super) fn theme_preview(cx: &App) -> Div {
                                 .px(px(6.))
                                 .py_1()
                                 .text_color(c.muted_foreground)
-                                .child(t!("device.section").to_string()),
+                                .child(t!("saved.section").to_string()),
                         )
                         .child(sample_row(device.clone(), true))
                         .child(sample_row(t!("device.this_mac").to_string(), false)),
@@ -141,7 +153,7 @@ pub(super) fn theme_preview(cx: &App) -> Div {
                                     div()
                                         .px(px(5.))
                                         .py(px(2.))
-                                        .rounded(px(4.))
+                                        .rounded_full()
                                         .bg(c.success.opacity(0.12))
                                         .text_color(c.success)
                                         .whitespace_nowrap()
@@ -161,12 +173,5 @@ pub(super) fn theme_preview(cx: &App) -> Div {
                                 .child(t!("action.connect").to_string()),
                         ),
                 ),
-        );
-    div()
-        .flex()
-        .flex_col()
-        .items_start()
-        .gap_2()
-        .child(section_label(t!("settings.preview_hint").to_string(), cx))
-        .child(window)
+        )
 }

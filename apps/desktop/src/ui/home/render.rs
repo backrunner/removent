@@ -18,6 +18,10 @@ impl Render for HomeView {
                 form.set_obscured(!connection_visible, &self.focus, window, cx)
             });
         }
+        let modal_open = !connection_visible || self.connection_dialog.is_some();
+        if modal_open {
+            self.sharing_open = false;
+        }
         let colors = cx.theme().colors;
         let detail = if self.settings_open {
             self.render_settings(window, cx).into_any_element()
@@ -37,40 +41,39 @@ impl Render for HomeView {
             }
         };
 
-        div()
-            .key_context("Home")
+        let root = div();
+        #[cfg(target_os = "macos")]
+        let root = app_menu::window_commands(root, modal_open || self.sharing_open);
+        root.key_context("Home")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &HomeSettings, window, cx| {
-                if this.pin_dialog.is_none()
-                    && this.admission.is_none()
-                    && this.connection_dialog.is_none()
-                {
-                    this.reset_authentication_form(window, cx);
-                    this.settings_open = !this.settings_open;
-                    #[cfg(target_os = "macos")]
-                    this.engine.refresh_startup_settings();
-                    window.focus(&this.focus, cx);
-                    cx.notify();
-                }
-            }))
-            .on_action(cx.listener(|this, _: &HomeConnect, window, cx| {
-                if this.pin_dialog.is_none()
-                    && this.admission.is_none()
-                    && this.connecting.is_none()
-                {
-                    this.open_connection_dialog(None, window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &HomeSearch, window, cx| {
-                if this.pin_dialog.is_none()
-                    && this.admission.is_none()
-                    && this.connection_dialog.is_none()
-                {
+            .when(!modal_open, |root| {
+                root.on_action(cx.listener(|this, _: &HomeSettings, window, cx| {
+                    this.open_settings(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &HomeToggleSidebar, window, cx| {
+                    this.toggle_sidebar(window, cx);
+                }))
+                .when(self.settings_open, |root| {
+                    root.on_action(cx.listener(|this, _: &HomeBack, window, cx| {
+                        this.set_settings_open(false, window, cx);
+                    }))
+                })
+                .when(self.connecting.is_none(), |root| {
+                    root.on_action(cx.listener(|this, _: &HomeConnect, window, cx| {
+                        this.open_connection_dialog(None, window, cx);
+                    }))
+                })
+                .on_action(cx.listener(|this, _: &HomeSearch, window, cx| {
+                    if this.settings_open {
+                        this.set_settings_open(false, window, cx);
+                    }
+                    this.sharing_open = false;
+                    this.sidebar_hidden = false;
                     this.search_input
                         .update(cx, |input, cx| input.focus(window, cx));
                     cx.notify();
-                }
-            }))
+                }))
+            })
             // Esc closes the topmost dialog first, matching the render order
             // below (admission renders after the PIN dialog, hence sits on
             // top): admission = deny (the safe default for a connection
@@ -89,11 +92,12 @@ impl Render for HomeView {
                     cx.notify();
                 } else if let Some(dialog) = &this.connection_dialog {
                     dialog.update(cx, |form, cx| form.back(window, cx));
-                } else if this.settings_open {
-                    this.reset_authentication_form(window, cx);
-                    this.settings_open = false;
+                } else if this.sharing_open {
+                    this.sharing_open = false;
                     window.focus(&this.focus, cx);
                     cx.notify();
+                } else if this.settings_open {
+                    this.set_settings_open(false, window, cx);
                 }
             }))
             .flex()
@@ -101,81 +105,29 @@ impl Render for HomeView {
             .size_full()
             .bg(cx.theme().transparent)
             .text_color(colors.foreground)
-            .child(self.render_title_bar(cx))
-            .when(
-                self.connecting.is_some() && self.connection_dialog.is_none(),
-                |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .px_5()
-                            .py_2()
-                            .flex_shrink_0()
-                            .bg(colors.accent.opacity(0.08))
-                            .border_b_1()
-                            .border_color(colors.border)
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .child(Spinner::new().icon(icon_16("loader-circle")).small()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(13.))
-                                            .whitespace_nowrap()
-                                            .child(crate::ui::connection::stage_label(
-                                                self.connection_stage,
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .text_size(px(12.))
-                                            .text_color(colors.muted_foreground)
-                                            .truncate()
-                                            .child(self.connecting.clone().unwrap_or_default()),
-                                    ),
-                            )
-                            .child(
-                                Button::new("cancel-pending-session")
-                                    .small()
-                                    .outline()
-                                    .flex_shrink_0()
-                                    .label(t!("connection.cancel_attempt").to_string())
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.cancel_connection(cx)),
-                                    ),
-                            ),
-                    )
-                },
-            )
+            .child(self.render_title_bar(window, cx))
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .overflow_hidden()
-                    .child(self.render_sidebar(window, cx))
+                    .when(!self.sidebar_hidden, |row| {
+                        row.child(self.render_sidebar(window, cx))
+                    })
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .bg(colors.background)
                             .overflow_hidden()
-                            .child(detail),
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .children(self.render_connection_progress(cx))
+                            .child(div().flex_1().min_h_0().overflow_hidden().child(detail))
+                            .when(!modal_open, |el| el.children(self.render_notices(cx))),
                     ),
             )
-            .child(self.render_status_bar(cx))
             .children(
                 self.connection_dialog
                     .as_ref()
@@ -234,5 +186,64 @@ impl Render for HomeView {
                     cx,
                 ))
             })
+    }
+}
+
+impl HomeView {
+    fn render_connection_progress(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let name = self
+            .connecting
+            .as_ref()
+            .filter(|_| self.connection_dialog.is_none())?;
+        let colors = cx.theme().colors;
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_5()
+                .py_2()
+                .flex_shrink_0()
+                .bg(colors.accent.opacity(0.08))
+                .border_b_1()
+                .border_color(colors.border)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(Spinner::new().icon(icon_16("loader-circle")).small()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(13.))
+                                .whitespace_nowrap()
+                                .child(crate::ui::connection::stage_label(self.connection_stage)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .text_color(colors.muted_foreground)
+                                .truncate()
+                                .child(name.clone()),
+                        ),
+                )
+                .child(
+                    Button::new("cancel-pending-session")
+                        .small()
+                        .outline()
+                        .flex_shrink_0()
+                        .label(t!("connection.cancel_attempt").to_string())
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_connection(cx))),
+                ),
+        )
     }
 }

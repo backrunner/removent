@@ -22,7 +22,7 @@ impl HomeView {
             return;
         }
         if self.persist_settings(|s| s.device_name = name) {
-            self.set_status(t!("status.settings_saved").to_string(), StatusTone::Ok);
+            self.set_status(t!("status.device_name_saved").to_string(), StatusTone::Ok);
         }
         cx.notify();
     }
@@ -60,6 +60,8 @@ impl HomeView {
             return;
         }
         rust_i18n::set_locale(removent_core::resolve_locale(lang));
+        #[cfg(target_os = "macos")]
+        app_menu::update_labels(cx);
         for (input, key) in [
             (&self.search_input, "home.search_placeholder"),
             (&self.pin_input, "home.pin_placeholder"),
@@ -76,8 +78,7 @@ impl HomeView {
         }
         // Status strings are cached translations: reset them, otherwise they keep the
         // previous language until the next status change.
-        self.status = t!("status.ready").to_string();
-        self.status_tone = StatusTone::Info;
+        self.status = None;
         cx.notify();
     }
 }
@@ -92,9 +93,7 @@ impl HomeView {
         self.otp_secret_visible = false;
         self.otp_setup_error = false;
         self.auth_password_pending = false;
-        if self.auth_password_error.take().is_some() {
-            self.set_status(t!("status.ready").to_string(), StatusTone::Info);
-        }
+        self.auth_password_error = None;
         let password = self.engine.settings().authentication.password;
         self.auth_password_input.update(cx, |input, cx| {
             input.set_value(password, window, cx);
@@ -136,14 +135,12 @@ impl HomeView {
             auth.otp_secret = removent_core::AuthenticationSettings::generate_otp_secret();
         }
         let saved = if auth.validate().is_err() {
-            let message = t!(if auth.password.len() > 1024 {
-                "auth.password_too_long"
+            if mode == removent_core::AuthenticationMode::Password {
+                // The editor displays this error next to the field.
+                self.auth_password_error = Some(AuthenticationFormError::InvalidPassword);
             } else {
-                "auth.password_required"
-            })
-            .to_string();
-            self.auth_password_error = Some(AuthenticationFormError::InvalidPassword);
-            self.set_status(message, StatusTone::Warn);
+                self.set_status(t!("auth.otp_invalid").to_string(), StatusTone::Err);
+            }
             false
         } else if self.persist_settings(|s| {
             s.authentication = auth;
@@ -156,7 +153,12 @@ impl HomeView {
             self.set_status(t!("status.settings_saved").to_string(), StatusTone::Ok);
             true
         } else {
-            self.auth_password_error = Some(AuthenticationFormError::Save(self.status.clone()));
+            if mode == removent_core::AuthenticationMode::Password {
+                self.auth_password_error = self
+                    .status
+                    .take()
+                    .map(|notice| AuthenticationFormError::Save(notice.text));
+            }
             false
         };
         cx.notify();

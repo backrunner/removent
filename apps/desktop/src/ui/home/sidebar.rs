@@ -1,6 +1,22 @@
 use super::*;
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 
+fn device_selection(
+    row: gpui::Stateful<Div>,
+    selected: bool,
+    colors: &gpui_component::ThemeColor,
+) -> gpui::Stateful<Div> {
+    if selected {
+        let base = colors.sidebar.blend(colors.sidebar_accent);
+        row.bg(base)
+            .hover(|s| s.bg(base.blend(colors.list_hover)))
+            .active(|s| s.bg(base.blend(colors.list_active)))
+    } else {
+        row.hover(|s| s.bg(colors.list_hover))
+            .active(|s| s.bg(colors.list_active))
+    }
+}
+
 impl HomeView {
     pub(super) fn saved_discovery_match(&self, row: &DeviceRow) -> Option<&SavedConnection> {
         let address = removent_client::connection::ConnectionAddress::from_socket(row.addr);
@@ -18,50 +34,6 @@ impl HomeView {
         }
     }
 
-    pub(super) fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        TitleBar::new()
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .child("Removent"),
-            )
-            .child(
-                div()
-                    .pr_2()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Button::new("add-connection")
-                            .icon(icon_16("plus"))
-                            .label(t!("connection.add").to_string())
-                            .outline()
-                            .small()
-                            .tooltip(t!("connection.add").to_string())
-                            .disabled(self.connecting.is_some())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_connection_dialog(None, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("open-settings")
-                            .icon(icon_16("settings"))
-                            .ghost()
-                            .small()
-                            .tooltip(t!("settings.title").to_string())
-                            .tab(self.settings_open)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reset_authentication_form(window, cx);
-                                this.settings_open = !this.settings_open;
-                                #[cfg(target_os = "macos")]
-                                this.engine.refresh_startup_settings();
-                                cx.notify();
-                            })),
-                    ),
-            )
-    }
-
     pub(super) fn render_device_row(
         &self,
         fp: &str,
@@ -75,7 +47,7 @@ impl HomeView {
             !self.settings_open && matches!(&self.selected, Some(Selection::Device(s)) if s == fp);
         let fp_sel = fp.to_string();
         let fp_dbl = fp.to_string();
-        let mut el = div()
+        let el = div()
             .id(gpui::ElementId::Name(format!("dev-{fp}").into()))
             .debug_selector({
                 let id = fp.to_string();
@@ -120,29 +92,7 @@ impl HomeView {
                         .text_color(colors.muted_foreground),
                 )
             });
-        if selected {
-            el = el
-                .bg(colors.accent.opacity(0.15))
-                .border_color(colors.accent.opacity(0.3))
-                .hover(|s| {
-                    s.bg(colors.accent.opacity(0.22))
-                        .border_color(colors.accent.opacity(0.35))
-                })
-                .active(|s| {
-                    s.bg(colors.accent.opacity(0.28))
-                        .border_color(colors.accent.opacity(0.4))
-                });
-        } else {
-            el = el
-                .hover(|s| {
-                    s.bg(colors.list_hover)
-                        .border_color(colors.border.opacity(0.5))
-                })
-                .active(|s| {
-                    s.bg(colors.list_active)
-                        .border_color(colors.border.opacity(0.8))
-                });
-        }
+        let el = device_selection(el, selected, &colors);
         let target = self.discovered_wake_target(row);
         let home = cx.weak_entity();
         el.context_menu(move |menu, _, _| HomeView::wake_menu(menu, target.clone(), home.clone()))
@@ -159,7 +109,7 @@ impl HomeView {
             && matches!(&self.selected, Some(Selection::Saved(id)) if id == &entry.id);
         let id_sel = entry.id.clone();
         let id_dbl = entry.id.clone();
-        let mut el = div()
+        let el = div()
             .id(gpui::ElementId::Name(format!("saved-{}", entry.id).into()))
             .debug_selector({
                 let id = entry.id.clone();
@@ -197,29 +147,7 @@ impl HomeView {
                 entry.address().to_string(),
                 cx,
             ));
-        if selected {
-            el = el
-                .bg(colors.accent.opacity(0.15))
-                .border_color(colors.accent.opacity(0.3))
-                .hover(|s| {
-                    s.bg(colors.accent.opacity(0.22))
-                        .border_color(colors.accent.opacity(0.35))
-                })
-                .active(|s| {
-                    s.bg(colors.accent.opacity(0.28))
-                        .border_color(colors.accent.opacity(0.4))
-                });
-        } else {
-            el = el
-                .hover(|s| {
-                    s.bg(colors.list_hover)
-                        .border_color(colors.border.opacity(0.5))
-                })
-                .active(|s| {
-                    s.bg(colors.list_active)
-                        .border_color(colors.border.opacity(0.8))
-                });
-        }
+        let el = device_selection(el, selected, &colors);
         let target = entry.clone();
         let home = cx.weak_entity();
         el.context_menu(move |menu, _, cx| {
@@ -273,11 +201,7 @@ impl HomeView {
             return self.render_settings_sidebar(window, cx);
         }
         let colors = cx.theme().colors;
-        let sidebar_width = if window.viewport_size().width < px(1000.) {
-            228.
-        } else {
-            256.
-        };
+        let sidebar_width = self.sidebar_width(window);
         // Explicit widths also let GPUI remeasure one-line labels after resizing.
         let row_text_width = sidebar_width - 1. - 2. * SIDEBAR_INSET - 32. - 12.;
         let discovery = self.engine.settings().discovery;
@@ -342,8 +266,7 @@ impl HomeView {
             .flex_col()
             .flex_shrink_0()
             .gap_1()
-            .mt_3()
-            .child(div().mx(px(SIDEBAR_ROW_INSET)).h(px(1.)).bg(colors.border))
+            .mt_2()
             .child(list_group_label(
                 t!("device.nearby").to_string(),
                 rows.len(),
@@ -353,12 +276,7 @@ impl HomeView {
             nearby_section = nearby_section.child(
                 div()
                     .mx(px(SIDEBAR_ROW_INSET))
-                    .p_3()
-                    .mt_1()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.group_box)
+                    .py_2()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -369,31 +287,15 @@ impl HomeView {
                             .items_center()
                             .gap_2()
                             .child(
-                                div()
-                                    .size(px(32.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(8.))
-                                    .bg(colors.secondary_hover)
-                                    .child(
-                                        icon_16(if !query.is_empty() {
-                                            "search"
-                                        } else if discovering {
-                                            "wifi"
-                                        } else {
-                                            "wifi-off"
-                                        })
-                                        .size(px(20.))
-                                        .text_color(
-                                            if discovering && query.is_empty() {
-                                                colors.accent
-                                            } else {
-                                                colors.muted_foreground
-                                            },
-                                        ),
-                                    ),
+                                icon(if !query.is_empty() {
+                                    "search"
+                                } else if discovering {
+                                    "wifi"
+                                } else {
+                                    "wifi-off"
+                                })
+                                .size(px(16.))
+                                .text_color(colors.muted_foreground),
                             )
                             .child(
                                 div()
@@ -486,19 +388,11 @@ impl HomeView {
             .border_r_1()
             .border_color(colors.border)
             .bg(colors.sidebar)
-            .child(
-                div()
-                    .px(px(SIDEBAR_INSET))
-                    .pt_5()
-                    .pb_3()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(section_label(t!("device.section").to_string(), cx)),
-            )
+            .debug_selector(|| "device-sidebar".into())
             .child(
                 div().px(px(SIDEBAR_INSET)).pb_3().child(
-                    form_input(&self.search_input)
+                    compact_input(&self.search_input)
+                        .rounded(px(10.))
                         .prefix(icon_16("search"))
                         .cleanable(true),
                 ),
@@ -534,45 +428,14 @@ impl HomeView {
                             .px(px(SIDEBAR_ROW_INSET - 1.))
                             .py_2()
                             .rounded(px(10.))
-                            .when(self.selected.is_none() && !self.settings_open, |el| {
-                                el.bg(colors.accent.opacity(0.15))
-                                    .border_color(colors.accent.opacity(0.3))
-                            })
-                            .hover(|el| {
-                                if self.selected.is_none() && !self.settings_open {
-                                    el.bg(colors.accent.opacity(0.22))
-                                        .border_color(colors.accent.opacity(0.35))
-                                } else {
-                                    el.bg(colors.list_hover)
-                                        .border_color(colors.border.opacity(0.5))
-                                }
-                            })
-                            .active(|el| {
-                                if self.selected.is_none() && !self.settings_open {
-                                    el.bg(colors.accent.opacity(0.28))
-                                        .border_color(colors.accent.opacity(0.4))
-                                } else {
-                                    el.bg(colors.list_active)
-                                        .border_color(colors.border.opacity(0.8))
-                                }
-                            })
+                            .map(|el| device_selection(el, self.selected.is_none(), &colors))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _w, cx| {
                                 this.selected = None;
                                 this.settings_open = false;
                                 cx.notify();
                             }))
-                            .child(
-                                div()
-                                    .size(px(32.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(8.))
-                                    .bg(colors.secondary_hover.opacity(0.45))
-                                    .child(icon_16("monitor").text_color(colors.muted_foreground)),
-                            )
+                            .child(device_glyph(32., &colors))
                             .child(
                                 div()
                                     .w(px(row_text_width))
@@ -590,28 +453,11 @@ impl HomeView {
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .child(self.engine.device_name()),
                                     )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .h(px(18.))
-                                            .items_center()
-                                            .gap_1()
-                                            .child(sidebar_tag(
-                                                t!("device.this_mac").to_string(),
-                                                false,
-                                                cx,
-                                            ))
-                                            .child(sidebar_tag(
-                                                t!(if self.host_on {
-                                                    "sharing.enabled"
-                                                } else {
-                                                    "sharing.disabled"
-                                                })
-                                                .to_string(),
-                                                self.host_on,
-                                                cx,
-                                            )),
-                                    ),
+                                    .child(div().flex().child(sidebar_tag(
+                                        t!("device.this_mac").to_string(),
+                                        false,
+                                        cx,
+                                    ))),
                             ),
                     ),
             )

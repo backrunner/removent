@@ -1,11 +1,6 @@
 use super::*;
 
 impl HomeView {
-    pub(super) fn set_status(&mut self, text: impl Into<String>, tone: StatusTone) {
-        self.status = text.into();
-        self.status_tone = tone;
-    }
-
     // ---- events and actions ----
 
     pub(super) fn toggle_host(&mut self, cx: &mut Context<Self>) {
@@ -23,7 +18,7 @@ impl HomeView {
             } else {
                 t!("status.host_stopping").to_string()
             },
-            StatusTone::Info,
+            StatusTone::HostTransition,
         );
         cx.notify();
     }
@@ -53,9 +48,9 @@ impl HomeView {
         match self.engine.connect_to(addr) {
             Ok(engine) => {
                 self.engine = engine;
-                self.connecting = Some(name.clone());
+                self.connecting = Some(name);
                 self.connection_stage = ConnectionStage::Connecting;
-                self.set_status(t!("status.connecting", name = name), StatusTone::Info);
+                self.status = None;
             }
             Err(e) => self.set_status(
                 t!("status.connect_failed", err = format!("{e:#}")),
@@ -93,9 +88,9 @@ impl HomeView {
         match self.engine.connect_request(request) {
             Ok(engine) => {
                 self.engine = engine;
-                self.connecting = Some(name.clone());
+                self.connecting = Some(name);
                 self.connection_stage = ConnectionStage::Connecting;
-                self.set_status(t!("status.connecting", name = name), StatusTone::Info);
+                self.status = None;
             }
             Err(e) => self.set_status(
                 t!("status.connect_failed", err = format!("{e:#}")),

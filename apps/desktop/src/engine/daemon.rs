@@ -1,6 +1,15 @@
 use super::*;
 
 impl Engine {
+    #[cfg(test)]
+    pub(crate) fn capture_daemon_requests(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<IpcRequest> {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        *self.daemon_req.lock().unwrap() = Some(sender);
+        receiver
+    }
+
     pub fn refresh_host_status(&self) {
         if let Some(tx) = self.daemon_req.lock().unwrap().as_ref() {
             let _ = tx.send(IpcRequest::Status);

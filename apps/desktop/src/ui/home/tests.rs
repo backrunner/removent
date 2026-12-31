@@ -7,6 +7,7 @@ mod power;
 mod sessions;
 #[cfg(target_os = "macos")]
 mod startup;
+mod toolbar;
 
 #[gpui::test]
 fn saved_context_menu_edits_and_removes_clicked_connection(cx: &mut TestAppContext) {
@@ -173,7 +174,7 @@ fn permissions_clear_during_restart_and_reappear_from_the_new_snapshot(cx: &mut 
         ] {
             for (selector, visible) in selectors.into_iter().zip([
                 grant == Some(true),
-                grant == Some(false),
+                grant == Some(false) && cfg!(target_os = "macos"),
                 grant.is_none(),
             ]) {
                 assert_eq!(cx.debug_bounds(selector).is_some(), visible);
@@ -225,7 +226,10 @@ fn quick_discovery_enable_persists_and_keeps_retry_available_on_save_failure(
     cx.update(|_, cx| {
         let state = view.read(cx);
         assert_eq!(state.engine.settings().discovery, before.discovery);
-        assert!(matches!(state.status_tone, StatusTone::Err));
+        assert!(matches!(
+            state.status.as_ref().unwrap().tone,
+            StatusTone::Err
+        ));
     });
     assert!(cx.debug_bounds("enable-discovery").is_some());
 
@@ -243,7 +247,10 @@ fn quick_discovery_enable_persists_and_keeps_retry_available_on_save_failure(
     cx.update(|_, cx| {
         let state = view.read(cx);
         assert_eq!(state.engine.settings().discovery, saved.discovery);
-        assert!(matches!(state.status_tone, StatusTone::Ok));
+        assert!(matches!(
+            state.status.as_ref().unwrap().tone,
+            StatusTone::Ok
+        ));
         assert!(!state.settings_open);
     });
 }
@@ -285,6 +292,7 @@ fn settings_sidebar_switches_sections_and_preserves_device_selection(cx: &mut Te
         (2, "settings-nav-2"),
         (3, "settings-nav-3"),
         (5, "settings-nav-5"),
+        #[cfg(target_os = "macos")]
         (6, "settings-nav-6"),
         (4, "settings-nav-4"),
         (0, "settings-nav-0"),
@@ -297,6 +305,11 @@ fn settings_sidebar_switches_sections_and_preserves_device_selection(cx: &mut Te
         cx.simulate_mouse_move(bounds.center(), None, Default::default());
         cx.simulate_click(bounds.center(), Default::default());
         cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds(selector),
+            Some(bounds),
+            "selection must not move the row"
+        );
         cx.update(|_, cx| {
             let state = view.read(cx);
             assert_eq!(state.settings_section, section);
@@ -315,6 +328,74 @@ fn settings_sidebar_switches_sections_and_preserves_device_selection(cx: &mut Te
         let state = view.read(cx);
         assert!(!state.settings_open);
         assert!(matches!(&state.selected, Some(Selection::Device(fp)) if fp == "office"));
+    });
+}
+
+#[gpui::test]
+fn home_actions_and_inline_name_editor_at_minimum_size(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        cx.bind_keys([gpui::KeyBinding::new("ctrl-f", HomeSearch, Some("Home"))]);
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let paths = removent_core::DataPaths {
+        root: directory.path().into(),
+    };
+    let (commands, _rx) = tokio::sync::mpsc::channel(1);
+    let engine = Engine::for_ui_test(paths.clone(), commands);
+    // Opening General normally starts a real macOS service status check.
+    // Pin its snapshot so this layout test measures only edits to the name.
+    #[cfg(target_os = "macos")]
+    engine.set_startup_settings_for_test(crate::engine::StartupSettings {
+        busy: true,
+        ..Default::default()
+    });
+    let mut home = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| HomeView::new(engine, window, cx));
+        home = Some(view.clone());
+        gpui_component::Root::new(AnyView::from(view), window, cx)
+    });
+    let view = home.unwrap();
+    cx.simulate_resize(gpui::size(px(860.), px(600.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("open-connection-form").is_some());
+    assert!(cx.debug_bounds("title-add-connection").is_none());
+    let settings = cx.debug_bounds("title-settings").unwrap();
+    cx.simulate_click(settings.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("open-connection-form").is_none());
+    assert!(cx.debug_bounds("title-add-connection").is_some());
+    assert!(cx.debug_bounds("save-device-name").is_none());
+    let row = cx.debug_bounds("device-name-row").unwrap();
+    let language = cx.debug_bounds("language-row").unwrap();
+    assert!(language.bottom() < px(568.));
+    assert_eq!(language.left(), row.left());
+    cx.update(|window, cx| {
+        view.read(cx)
+            .device_name_input
+            .clone()
+            .update(cx, |input, cx| input.set_value("Workstation", window, cx));
+    });
+    cx.run_until_parked();
+    let save = cx.debug_bounds("save-device-name").unwrap();
+    assert!(save.left() >= row.left() && save.right() <= row.right());
+    assert_eq!(cx.debug_bounds("device-name-row"), Some(row));
+    assert!(save.top() >= row.top() && save.bottom() <= row.bottom());
+    assert_eq!(cx.debug_bounds("language-row"), Some(language));
+    cx.simulate_click(save.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("save-device-name").is_none());
+    assert_eq!(
+        removent_core::Settings::load(&paths).unwrap().device_name,
+        "Workstation"
+    );
+    cx.simulate_keystrokes("ctrl-f");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let state = view.read(cx);
+        assert!(!state.settings_open);
+        assert!(state.search_input.focus_handle(cx).is_focused(window));
     });
 }
 

@@ -1,28 +1,29 @@
 # English (source locale) UI strings for the Removent app.
 _version: 1
-settings.launch_at_login: "Start the background service at login"
-settings.launch_at_login_hint: "On by default. Connections stay available after closing the window. Turning off startup keeps current sessions running."
-settings.startup_working: "Configuring the service. Complete any authorization shown by macOS."
+settings.local: "This device"
+settings.background_services: "Background services"
+settings.system_upgrade: "Update service and approvals"
+settings.system_pair_hint: "Choose Pairing code in Security. Connect from the other device, then return here to update approvals."
+settings.pair_device: "Open Security"
+settings.launch_at_login: "Start at login"
+settings.launch_at_login_hint: "Turning this off keeps the current session running."
+settings.startup_working: "Configuring…"
 settings.startup_external: "The development launcher manages this service."
 settings.startup_recheck: "Check again"
 settings.startup_failed: "Could not configure the background service: %{error}. Check the installation and system permissions, then retry."
 settings.system_startup: "Remote control before login"
-settings.system_startup_hint: "Connect when macOS reaches the login screen after startup. Installing the system service requires administrator authorization."
 settings.system_install: "Install and enable"
-settings.system_pending: "On by default after installation is completed."
-settings.system_registered: "Enabled. Approved controllers can connect at the next macOS login screen."
-settings.system_disabled: "Pre-login access is off. The service in your logged-in session is unaffected."
+settings.system_pending: "Installation requires administrator approval."
 settings.system_signed_required: "Use a signed and notarized release to configure the pre-login service"
-settings.system_no_devices: "No eligible controllers are paired with this Mac. Select Pairing code in Security, connect from the controller to pair, then return here to update approved devices."
-settings.system_approval_outdated: "Trusted devices changed. Update approved devices to apply pre-login access changes."
-settings.system_devices: "%{count} approved controllers"
-settings.system_refresh: "Update approved devices"
-settings.system_update_required: "The system service needs an update. Update approved devices to install the current version as well."
-settings.system_approval_hint: "Administrator approval installs the service. Pre-login connections also require an approved controller and macOS account authentication."
-settings.prevent_idle_sleep: "Prevent idle sleep while the background service runs"
-settings.prevent_idle_sleep_hint: "The display can still turn off. Stopping the service restores normal sleep behavior"
-settings.power_active: "Idle sleep prevention requested"
-settings.power_pending: "Waiting for the background service to apply this setting"
+settings.system_no_devices: "No approved devices"
+settings.system_approval_outdated: "Approvals changed"
+settings.system_devices: "Approved devices (%{count})"
+settings.system_refresh: "Update approvals"
+settings.system_update_required: "Update required"
+settings.system_approval_hint: "Before login, only approved devices can connect with a macOS account. Installing or updating the service requires administrator approval."
+settings.prevent_idle_sleep: "Prevent sleep while the service runs"
+settings.prevent_idle_sleep_hint: "The display can still turn off."
+settings.power_pending: "Waiting for the background service…"
 settings.power_failed: "Could not prevent sleep. Toggle this option again and check the service logs"
 
 app.name: Removent
@@ -33,19 +34,18 @@ home.search_placeholder: "Name or IP"
 home.manual_placeholder: "192.168.1.10"
 
 
-status.ready: Ready
-status.host_starting: Starting host service…
-status.daemon_starting: Starting removentd…
-status.host_stopping: Stopping host service…
+status.host_starting: Starting sharing…
+status.daemon_starting: Starting background service…
+status.host_stopping: Stopping sharing…
 status.connecting_other: Another connection is in progress…
-status.connecting: "Connecting to %{name}…"
 status.connect_failed: "Connection failed: %{err}"
 status.admission_allowed: "Allowed %{peer}"
 status.admission_denied: "Denied %{peer}"
 status.pin_submitted: PIN submitted, negotiating…
 status.pairing_cancelled: Pairing cancelled
 status.device_name_empty: Device name cannot be empty
-status.settings_saved: Settings saved (device name applies after restarting the host service)
+status.device_name_saved: Name saved. Restart the host service to apply.
+status.settings_saved: Settings saved
 status.settings_save_failed: "Failed to save settings: %{err}"
 status.pairing_busy: Pairing request received; finish the current PIN entry first
 status.pairing_done: "Paired with %{peer}"
@@ -58,8 +58,6 @@ status.session_ended: "Session ended: %{reason}"
 status.host_session_started: "%{peer} connected (%{codec})"
 status.host_session_ended: "Peer session ended: %{reason}"
 status.admission_expired: Admission request timed out or was handled elsewhere
-status.host_running: Host service running
-status.host_stopped: Host service stopped
 status.daemon_offline: "Screen sharing is unavailable"
 status.daemon_offline_short: Daemon not connected
 status.admission_mode_updated: Admission mode updated
@@ -85,9 +83,9 @@ manual.invalid_addr: Invalid address format, e.g. 192.168.1.10 or 192.168.1.10:7
 device.paired: Paired
 device.unpaired: Not paired
 device.searching: "No devices nearby"
-device.searching_hint: Check LAN discovery settings and make sure the remote service is running on this network.
+device.searching_hint: "Check that sharing is on at the other device."
 device.no_match: No matching devices
-device.online: Online · connectable
+device.online: "Online"
 device.info: Device Info
 device.address: Address
 device.fingerprint: Fingerprint
@@ -96,6 +94,9 @@ device.trust: Trust
 sharing.title: Share this computer
 sharing.enabled: Sharing on
 sharing.disabled: Sharing off
+sharing.unavailable: "Sharing unavailable"
+sharing.permissions_required: "Permissions needed"
+sharing.active: "Active sessions (%{count})"
 device.copy_fingerprint: Copy fingerprint
 
 
@@ -104,9 +105,9 @@ permissions.accessibility: Accessibility
 permissions.screen_capture_purpose: Capture this screen to share with peers
 permissions.accessibility_purpose: Receive keyboard and mouse control from peers
 permissions.open_settings: Open System Settings
-permissions.daemon_setup_hint: Allow Removent to record the screen and RemoventHost to control this Mac in System Settings. If macOS asks for a restart, use Restart Background Service in the menu bar app.
-permissions.accessibility_setup_hint: Allow RemoventHost to control this Mac in System Settings. If macOS asks for a restart, use Restart Background Service in the menu bar app.
-permissions.screen_capture_setup_hint: Allow Removent to record the screen in System Settings. If macOS asks for a restart, use Restart Background Service in the menu bar app.
+permissions.daemon_setup_hint: "Allow screen recording for Removent and control for RemoventHost. If prompted, restart the service from the menu bar."
+permissions.accessibility_setup_hint: "Allow control for RemoventHost. If prompted, restart the service from the menu bar."
+permissions.screen_capture_setup_hint: "Allow screen recording for Removent. If prompted, restart the service from the menu bar."
 permissions.checking: Checking
 permissions.daemon_unavailable: Service disconnected
 
@@ -115,24 +116,23 @@ settings.back_to_devices: Back to Devices
 settings.general: General
 settings.device_name: Device Name
 settings.appearance: Appearance
-settings.theme.system: Follow System
+settings.theme.system: "System"
 settings.theme.dark: Dark
 settings.theme.light: Light
 settings.language: Language
-settings.language.system: Follow System
+settings.language.system: "System"
 settings.security: Security
-settings.admission: Admission Control
+settings.admission: "Access"
 settings.admission.ask: "Ask each time"
 settings.admission.trusted: "Trusted devices"
 settings.admission.deny: "Block all"
 settings.vnc: Apple Remote Desktop / VNC
-settings.vnc_enabled: Enable VNC compatibility service
+settings.vnc_enabled: "Share this computer over VNC"
 settings.tcp_port: "TCP port"
 settings.vnc_password: VNC Password
 settings.vnc_password_placeholder: "Optional"
-settings.vnc_hint: This password is for sharing this computer over VNC (port 5900). Enter remote credentials in Add connection.
 settings.data: Data
-settings.data_dir: Data Directory
+settings.data_dir: "Data folder"
 
 update.section: Software Update
 update.current: Current Version
@@ -141,7 +141,7 @@ update.auto_check: Automatically check for updates
 update.channel: Update Channel
 update.channel_stable: Stable
 update.channel_beta: Beta
-update.channel_hint: Stable gets final releases; Beta includes test builds. Switching never downgrades.
+update.channel_hint: "Beta includes test builds. Switching never downgrades."
 update.checking: Checking for updates…
 update.up_to_date: No newer version in this channel
 update.last_checked: Last checked at %{time}
@@ -177,6 +177,28 @@ update.err.not_in_bundle: Automatic install only works from an installed .app (t
 update.err.session_active: A session is in progress; end it before installing
 update.err.busy: Wait for the current update operation before switching channels
 update.err.not_upgrade: This version is not a newer release in the selected channel; check for updates again
+
+menu.settings: "Settings…"
+menu.services: "Services"
+menu.hide: "Hide Removent"
+menu.hide_others: "Hide Others"
+menu.show_all: "Show All"
+menu.quit: "Quit Removent"
+menu.file: "File"
+menu.add_connection: "Add Connection…"
+menu.undo: "Undo"
+menu.redo: "Redo"
+menu.cut: "Cut"
+menu.copy: "Copy"
+menu.paste: "Paste"
+menu.select_all: "Select All"
+menu.find_device: "Find Device"
+menu.view: "View"
+menu.toggle_sidebar: "Toggle Sidebar"
+menu.full_screen: "Toggle Full Screen"
+menu.window: "Window"
+menu.minimize: "Minimize"
+menu.zoom: "Zoom"
 
 action.connect: Connect
 action.cancel: Cancel
@@ -261,6 +283,8 @@ device.section: "Devices"
 device.nearby: "LAN discovery"
 device.this_mac: "This computer"
 saved.section: "Saved"
+action.show_sidebar: "Show Sidebar"
+action.hide_sidebar: "Hide Sidebar"
 action.more: "More actions"
 saved.empty: "No saved connections"
 saved.no_match: "No matching saved connections"
@@ -284,36 +308,22 @@ connection.connecting: "Connecting..."
 connection.invalid_host: "Enter an IP address or hostname, with the port in its own field."
 connection.invalid_port: "Enter a port between 1 and 65535."
 connection.username_required: "Enter an RDP username."
-sharing.description: "Allow approved devices to view and control this screen."
+sharing.description: "Approved devices can view and control this screen."
 permissions.granted: "Allowed"
 
-settings.subtitle: "Make your connections and workspace feel at home."
 settings.sharing: "Sharing"
 settings.system: "System"
-settings.general_description: "Make this computer easy to find on your network."
-settings.device_name_hint: "The name other Removent devices see on your network."
-settings.language_hint: "Choose your interface language. Changes apply immediately."
-settings.appearance_description: "A comfortable view of your workspace."
-settings.color_mode: "Color mode"
-settings.theme_hint: "Follow the system or choose a light or dark appearance."
-settings.preview_hint: "Current appearance preview"
-settings.security_description: "Decide which devices can access this computer."
-settings.admission_hint: "Applies to connections using the Removent protocol."
-settings.admission.ask_hint: "Approve each connection on this computer. Recommended for most setups."
-settings.admission.trusted_hint: "Paired devices connect automatically. New devices still need approval."
-settings.admission.deny_hint: "Reject all new Removent connection requests."
-settings.sharing_description: "Share this computer with compatible clients."
-settings.sharing_scope_hint: "This switch controls the VNC server on this computer. To connect to another computer, choose VNC in Add Connection. Restart sharing after changing these settings."
-settings.system_description: "Local data, diagnostics, and application updates."
-settings.data_hint: "Settings, device identity, and diagnostic logs stay on this computer."
-connection.subtitle: "Choose the connection available on your remote device."
-connection.removent_hint: "Fast desktop connections with secure pairing"
-connection.vnc_hint: "macOS Screen Sharing · Standard VNC servers"
-connection.rdp_hint: "Windows Remote Desktop · RDP servers"
-connection.credentials_hint: "For macOS Screen Sharing, enter the remote Mac’s short account name and login password. Leave the username empty only when using a dedicated VNC password."
+settings.color_mode: "Theme"
+settings.admission.ask_hint: "Approve each connection locally."
+settings.admission.trusted_hint: "Only new devices need approval."
+settings.admission.deny_hint: "Reject new connection requests."
+settings.sharing_scope_hint: "Restart sharing to apply changes. Leave this off for outgoing connections."
+connection.removent_hint: "Devices running Removent"
+connection.vnc_hint: "macOS Screen Sharing or a VNC server"
+connection.rdp_hint: "Windows Remote Desktop"
+connection.credentials_hint: "Use the Mac account’s short name and login password. For a VNC password, leave the username blank."
 connection.welcome: "Connect to a device"
-connection.welcome_hint: "Connect to a Mac or PC on your local network and get to work."
-connection.lan_badge: "Local network"
+connection.welcome_hint: "Select a device in the sidebar or add a connection."
 
 connection.stage_resolving: "Resolving address…"
 connection.stage_connecting: "Connecting to remote device…"
@@ -338,15 +348,13 @@ connection.vnc_timeout: "VNC timed out during %{stage} after %{seconds} seconds.
 connection.vnc_auth_failed: "VNC authentication failed. Check the remote Mac account name and login password, or the dedicated VNC password."
 connection.vnc_refused: "The remote device refused the VNC connection. Check that Screen Sharing is enabled and the port is correct."
 
-settings.logs: "Local diagnostics"
-settings.logs_hint: "Connection stages, errors, and crash reports are saved on this computer. Logs rotate automatically; passwords, pairing PINs, and clipboard contents are excluded."
-settings.open_logs: "Open Logs Folder"
+settings.logs: "Diagnostic logs"
 settings.open_logs_failed: "Could not open the logs folder: %{err}"
 
 connection.use_relay: "Connect through relay"
 connection.relay_room: "Host room ID"
 connection.relay_credential: "Relay access password (optional)"
-connection.relay_trust_hint: "Only needed when the relay requires an access password. The first connection asks you to confirm the destination and remembers its identity."
+connection.relay_trust_hint: "Confirm the destination on first connection."
 connection.invalid_relay_pin: "The saved relay certificate is invalid. Recreate this connection."
 connection.invalid_host_fingerprint: "The saved computer certificate is invalid. Recreate this connection."
 connection.invalid_relay_credential: "Paste the full access password provided by your relay administrator, or leave empty."
@@ -360,20 +368,18 @@ connection.relay_websocket: "Cloudflare / HTTPS"
 connection.relay_quic: "VPS / QUIC"
 
 settings.discovery: LAN discovery
-settings.discovery_description: Choose which protocols appear in Nearby. Changes apply immediately.
-settings.discovery_hint: Uses Bonjour/mDNS service broadcasts without scanning ports. Unadvertised devices can be added manually. Sharing this computer is controlled separately.
+settings.discovery_hint: "Only devices advertising over Bonjour appear here. Add other devices manually."
 device.protocol: Protocol
 
 device.discovery_off: LAN discovery is off
-device.discovery_off_hint: Discover nearby Removent, VNC and RDP devices, or add a connection manually.
+device.discovery_off_hint: "Find nearby Removent, VNC and RDP devices."
 device.enable_discovery: Enable discovery
 device.discovery_enabled: LAN discovery enabled
 
 # Connection sync
 sync.title: "iCloud"
 sync.enabled: "Sync saved connections"
-sync.description: "Share connections with your devices using the same iCloud account."
-sync.subtitle: "Passwords, pairing and host settings stay on each device. Turning sync off keeps local connections."
+sync.subtitle: "Passwords and pairings stay on this device. Turning off sync keeps local connections."
 sync.off: "Off"
 sync.waiting: "Waiting to sync"
 sync.syncing: "Syncing…"
@@ -398,18 +404,17 @@ sync.relay: "Relay"
 sync.relay_fingerprint: "Relay fingerprint"
 sync.host_fingerprint: "Host fingerprint"
 
-auth.title: "Connection authentication"
-auth.hint: "System account is the default. Other authentication methods remain available."
+auth.title: "Authentication"
 auth.pairing: "Pairing code"
 auth.password: "Access password"
 auth.otp: "OTP"
 auth.none: "No authentication"
 auth.password_desc: "Enter the access password configured on the remote computer."
 auth.otp_desc: "Enter the current six-digit code from your authenticator."
-auth.password_hint: "Enter a non-empty password, up to 1024 bytes. Changes take effect after saving."
+auth.password_hint: "Required, up to 1024 bytes."
 auth.password_placeholder: "Enter a remote access password"
-auth.password_pending: "Password authentication is not enabled yet. %{mode} remains active."
-auth.password_unsaved: "Password changes are not saved. The current password remains active."
+auth.password_pending: "%{mode} remains active until you save."
+auth.password_unsaved: "Your existing password works until you save."
 auth.password_too_long: "The password exceeds 1024 bytes. Shorten it before saving."
 auth.password_required: "Set a non-empty access password first (at most 1024 bytes)."
 auth.use_password: "Save and enable"
@@ -420,21 +425,20 @@ auth.credentials_destination_changed: "The destination changed. Reopen the edit 
 auth.saved_credentials_invalid: "Enter valid credentials, or turn off credential storage before saving."
 auth.keychain_edit_failed: "Cannot read saved credentials. Check the system credential store permissions and reopen the edit form."
 auth.keychain_loading: "Loading saved credentials…"
-auth.saved_credentials_hint: "Credentials are stored in the system credential store and used automatically. Save to apply changes, or turn off the switch and save to remove them."
+auth.saved_credentials_hint: "Saved credentials are used automatically. Turn this off and save to remove them."
 auth.otp_setup: "Authenticator setup"
-auth.otp_setup_hint: "Six-digit codes refresh every 30 seconds and can be used only once."
+auth.otp_setup_hint: "Six-digit codes change every 30 seconds and work once."
 auth.copy_secret: "Copy setup secret"
-auth.none_hint: "Anyone who can reach this computer can connect and control it without credentials."
-auth.allow: "Allow connections"
-auth.allow_hint: "Accept connections using the selected authentication method without local approval."
+auth.none_hint: "Anyone who can reach this computer can control it without credentials."
+auth.allow: "Allow remote connections"
+auth.allow_hint: "Connect after authentication without local approval."
 
 # Pairing policy and proactive invitations
 pairing.policy: "Pairing policy"
-pairing.policy_hint: "Choose whether paired devices need a new code for each connection."
 pairing.remember: "Remember devices"
-pairing.every_connection: "Pair every connection"
+pairing.every_connection: "Pair each time"
 pairing.invitation: "Connection code"
-pairing.invitation_hint: "Enter this 12-digit code on a controller on the same LAN or relay. Valid for 5 minutes and one connection."
+pairing.invitation_hint: "Use once within 5 minutes on the same LAN or relay."
 pairing.generate: "Generate code"
 pairing.copy: "Copy code"
 pairing.revoke: "Revoke code"
@@ -455,7 +459,6 @@ trust.computer_title: "Trust this computer?"
 
 trust.description: "This is your first connection. Confirm this is the destination you want to trust. Its identity will be remembered for future connections."
 
-trust.waiting: "Confirm the first connection"
 
 trust.connect: "Trust and connect"
 permissions.request: Request permission
@@ -471,7 +474,8 @@ auth.otp_hide_qr: "Hide QR code"
 auth.otp_show_secret: "Show secret"
 auth.otp_hide_secret: "Hide secret"
 auth.otp_secret_hidden: "Setup secret is hidden"
-auth.otp_scan_hint: "Scan the code below with 1Password, Passwords, or another authenticator to add this computer."
+auth.otp_scan_hint: "Scan with your authenticator."
+auth.otp_invalid: "Cannot enable OTP with an invalid key."
 auth.otp_setup_failed: "Could not create the QR code. Copy the secret to set up your authenticator manually."
 
 sync.attention: "Needs attention"
@@ -480,11 +484,11 @@ auth.otp_qr_label: "Scan a QR code"
 auth.otp_expand: "Show"
 auth.otp_collapse: "Hide"
 auth.otp_manual_label: "Enter a setup key"
-auth.otp_manual_hint: "If you cannot scan, copy the key into your authenticator."
+auth.otp_manual_hint: "Copy the key into your authenticator."
 
 auth.system: "System account"
 auth.system_desc: "Enter the username and login password of the account running Removent on the remote computer."
-auth.system_hint: "Use the username and login password of the account running the sharing service. The remote operating system verifies it; the sharing service does not store the login password."
+auth.system_hint: "Use the account running the sharing service and its login password."
 auth.system_username: "System username"
 auth.system_password: "Login password"
 
@@ -502,9 +506,9 @@ connection.native_unreachable: "Cannot reach Removent at %{address}. Enable Remo
 update.err.installing: An update is being installed. Try connecting again shortly.
 
 update.auto_install: Install updates automatically
-update.auto_install_hint: With automatic checks on, all newer releases on your channel download automatically. Once sessions end, updates install when the window closes or is idle for 5 minutes. New permissions or administrator approval require your action.
+update.auto_install_hint: "Automatic checks download updates. After sessions end, installation starts when the window closes or sits idle for 5 minutes."
 
-update.background_attention: "Background update needs attention. Open Software Update or resolve the issue below:"
+update.background_attention: "Check the background update and try again."
 permissions.portable_capture: Screen capture
 permissions.portable_input: Remote input
 permissions.unavailable: Unavailable

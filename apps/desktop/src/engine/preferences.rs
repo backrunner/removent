@@ -127,13 +127,17 @@ impl Engine {
         Ok(())
     }
 
+    pub fn host_session_count(&self) -> usize {
+        self.host_sessions.load(Ordering::SeqCst)
+    }
+
     /// True while a controlling-side session (viewer open) or a controlled-side
     /// peer session is running — installs are deferred until it ends.
     pub fn session_active(&self) -> bool {
         let mut sessions = self.client_sessions.lock().unwrap();
         sessions.retain(sessions::ClientSlot::is_live);
         let client_live = !sessions.is_empty();
-        client_live || self.host_sessions.load(Ordering::SeqCst) > 0
+        client_live || self.host_session_count() > 0
     }
 
     pub fn background_update_status(&self) -> Option<removent_updater::AgentStatus> {

@@ -16,7 +16,6 @@ use gpui::{AppContext, KeyBinding};
 use gpui_component::TitleBar;
 use removent_core::{Theme as ThemePref, logging, paths::DataPaths};
 use ui::connection::{ConnectionTab, ConnectionTabPrev};
-use ui::home::{HomeConnect, HomeEscape, HomeSearch, HomeSettings};
 use ui::viewer::{ViewerEscape, ViewerToggleFullscreen, ViewerToggleInfo};
 
 rust_i18n::i18n!("locales");
@@ -160,37 +159,10 @@ fn run(paths: DataPaths) -> Result<()> {
                     ViewerToggleInfo,
                     Some("Viewer"),
                 ),
-                KeyBinding::new("escape", HomeEscape, Some("Home")),
-                KeyBinding::new(
-                    if cfg!(target_os = "macos") {
-                        "cmd-,"
-                    } else {
-                        "ctrl-,"
-                    },
-                    HomeSettings,
-                    Some("Home"),
-                ),
-                KeyBinding::new(
-                    if cfg!(target_os = "macos") {
-                        "cmd-l"
-                    } else {
-                        "ctrl-l"
-                    },
-                    HomeConnect,
-                    Some("Home"),
-                ),
-                KeyBinding::new(
-                    if cfg!(target_os = "macos") {
-                        "cmd-f"
-                    } else {
-                        "ctrl-f"
-                    },
-                    HomeSearch,
-                    Some("Home"),
-                ),
             ]);
+            ui::home::bind_commands(cx);
 
-            // Keep caption controls and the footer on small desktop displays.
+            // Keep the home window inside smaller displays.
             let window_size = cx.primary_display().map_or(
                 gpui::size(gpui::px(1040.), gpui::px(700.)),
                 |display| {
@@ -213,11 +185,16 @@ fn run(paths: DataPaths) -> Result<()> {
                         ))),
                         titlebar: Some(gpui::TitlebarOptions {
                             title: Some("Removent".into()),
+                            #[cfg(target_os = "macos")]
+                            traffic_light_position: Some(gpui::point(
+                                gpui::px(16.),
+                                gpui::px((ui::home::HOME_TOOLBAR_HEIGHT - 14.) / 2.),
+                            )),
                             ..TitleBar::title_bar_options()
                         }),
                         window_min_size: Some(gpui::size(gpui::px(860.), gpui::px(600.))),
                         window_background: gpui::WindowBackgroundAppearance::Opaque,
-                        ..Default::default()
+                        ..TitleBar::window_options()
                     },
                     move |window, cx| {
                         let _ = paths.ensure_layout();

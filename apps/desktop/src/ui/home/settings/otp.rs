@@ -104,7 +104,7 @@ impl HomeView {
                 t!("auth.otp_setup_hint").to_string(),
                 cx,
             )))
-            .child(Divider::horizontal())
+            .child(settings_divider(cx))
             .child(
                 div()
                     .flex()
@@ -150,7 +150,7 @@ impl HomeView {
                         )
                     }),
             )
-            .child(Divider::horizontal())
+            .child(settings_divider(cx))
             .child(
                 div()
                     .flex()
